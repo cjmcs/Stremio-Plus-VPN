@@ -60,6 +60,7 @@ public:
 	// player's IoHooks.
 	struct IoHooks {
 		std::vector<std::string> headers;
+		std::string credential_origin;
 		const std::atomic<bool>* abort = nullptr;
 		HttpRouting routing;
 		bool loopback = false;
@@ -109,7 +110,7 @@ private:
 	std::vector<std::string> headers_;
 	const std::atomic<bool>* abort_;
 	HttpRouting routing_;
-	bool loopback_ = false;
+	std::atomic<bool> loopback_{false};
 
 	std::mutex m_;
 	std::condition_variable cv_;

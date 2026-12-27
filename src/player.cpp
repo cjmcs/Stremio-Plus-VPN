@@ -327,6 +327,7 @@ void Player::demux_run() {
 	// HTTP(S) goes through libcurl (see netstream.h): the stream itself here,
 	// and whatever the demuxer opens later (HLS) through the hooks.
 	io_hooks_.headers = opts_.headers;
+	io_hooks_.credential_origin = opts_.url;
 	io_hooks_.abort = &abort_;
 	NetStream::install(fmt_, &io_hooks_);
 	dlog("player: opening %s", opts_.url.c_str());

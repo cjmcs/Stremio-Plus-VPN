@@ -264,6 +264,7 @@ bool ensure_sidecar_running_impl(bool respect_backoff) {
 		return false;
 	}
 	if (!state.handshake_fresh) {
+		store_result(false, "Waiting for a fresh WireGuard handshake");
 		const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
 		do {
 			std::this_thread::sleep_for(std::chrono::milliseconds(200));
@@ -276,6 +277,7 @@ bool ensure_sidecar_running_impl(bool respect_backoff) {
 		store_result(false, "Waiting for a fresh WireGuard handshake");
 		return false;
 	}
+	if (!g_enabled.load() || g_stop_monitor.load()) return false;
 	g_next_launch_attempt = {};
 	g_retry_delay = std::chrono::seconds(2);
 	store_result(true, "VPN connected");
@@ -286,17 +288,25 @@ void monitor_sidecar() {
 	while (!g_stop_monitor.load()) {
 		std::this_thread::sleep_for(std::chrono::seconds(1));
 		if (g_stop_monitor.load() || !g_enabled.load()) continue;
-		const Health state = query_health();
-		if (g_stop_monitor.load() || !g_enabled.load()) continue;
-		if (!state.reachable) {
-			store_result(false, "WireGuard sidecar is unreachable; retrying");
-			(void)ensure_sidecar_running_impl(true);
-		} else if (state.tunnel && state.handshake_fresh) {
-			store_result(true, "VPN connected");
-		} else {
-			store_result(false, state.reachable && !state.tunnel
-			    ? "WireGuard tunnel is down" : "Waiting for a fresh WireGuard handshake");
+		bool retry = false;
+		{
+			std::lock_guard attempt_lock(g_supervisor_mutex);
+			if (g_stop_monitor.load() || !g_enabled.load()) continue;
+			const Health state = query_health();
+			if (g_stop_monitor.load() || !g_enabled.load()) continue;
+			if (!state.reachable) {
+				store_result(false, "WireGuard sidecar is unreachable; retrying");
+				retry = true;
+			} else if (state.tunnel && state.handshake_fresh) {
+				g_next_launch_attempt = {};
+				g_retry_delay = std::chrono::seconds(2);
+				store_result(true, "VPN connected");
+			} else {
+				store_result(false, !state.tunnel
+				    ? "WireGuard tunnel is down" : "Waiting for a fresh WireGuard handshake");
+			}
 		}
+		if (retry) (void)ensure_sidecar_running_impl(true);
 	}
 }
 
@@ -322,7 +332,6 @@ void configure(bool should_enable, const std::string&, const std::string& app_di
 	const bool previous = g_enabled.exchange(should_enable);
 	g_desired.store(should_enable);
 	if (previous != should_enable) g_generation.fetch_add(1);
-	g_healthy.store(false);
 	store_result(false, should_enable ? "Starting VPN" : "VPN off");
 	if (!should_enable) {
 		g_stop_monitor.store(true);
@@ -373,3 +382,7 @@ void stop_sidecar() {
 }
 
 }  // namespace vpn
+
+extern "C" int vpn_native_dns_blocked() {
+	return vpn::enabled() ? 1 : 0;
+}

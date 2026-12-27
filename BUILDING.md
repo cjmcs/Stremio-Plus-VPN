@@ -324,6 +324,7 @@ python3 tests/run_metadata_storage_tests.py
 python3 tests/run_ps5_storage_tests.py
 python3 tests/run_download_directory_tests.py
 python3 tests/run_native_fcntl_tests.py
+python3 tests/run_console_dns_tests.py
 python3 tests/run_native_startup_tests.py
 python3 tests/run_native_diagnostics_tests.py
 python3 tests/run_native_heap_tests.py

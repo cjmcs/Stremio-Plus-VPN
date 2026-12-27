@@ -19,11 +19,10 @@ than 64 KiB. Input and key buffers are cleared when possible, but Go and
 WireGuard may keep copies; guaranteed secure erasure is not possible.
 
 The sidecar sends encrypted WireGuard packets to the configured peer outside
-the tunnel. If the peer endpoint is a hostname, resolving that hostname can
-also use the platform's DNS outside the tunnel before the connection is
-established. Use a numeric IPv4 endpoint if that initial DNS lookup is
-unacceptable. The sidecar's configured DNS servers are used inside the tunnel
-for proxied destination names.
+the tunnel. Its pinned WireGuard bind accepts a numeric IP endpoint, not a
+hostname; configure a numeric IPv4 endpoint to avoid a bootstrap DNS lookup.
+The sidecar's configured DNS servers are used inside the tunnel for proxied
+destination names.
 
 ## API and proxy
 
@@ -69,6 +68,11 @@ bounded to five seconds.
 A recent handshake alone does not establish that every application network
 path is protected; playback must remain disabled until the title's isolation
 and its native build have been verified.
+The title's console curl resolver rejects hostname lookups while VPN mode is
+effective, but this is not an outbound network boundary. Other DNS and socket
+APIs, native services such as `sceHttp`, operations already in flight, shared
+modules, and separate payloads are not covered by this check. Linker wrappers
+alone cannot intercept calls made inside shared modules or direct syscalls.
 
 ## Host checks
 

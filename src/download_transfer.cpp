@@ -529,6 +529,7 @@ struct HttpDownload {
 	Clock::time_point checkpoint_at = Clock::now();
 	TransferTimings timings{"http"};
 	bool ready = false, hls = false, restart = false, verified_existing = false;
+	bool loopback = false;
 	DownloadTransferStatus failure = DownloadTransferStatus::Error;
 	int storage_error = 0;
 	bool fail_storage(int code, const char* phase, const char* fallback = "Could not write the download to storage") {
@@ -612,7 +613,7 @@ struct HttpDownload {
 	}
 	static int progress_cb(void* opaque, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
 		auto& self = *static_cast<HttpDownload*>(opaque);
-		if (self.cancel.load() || !self.routing.valid(http_loopback_url(self.request.stream.url))) return 1;
+		if (self.cancel.load() || !self.routing.valid(self.loopback)) return 1;
 		if (self.ready) self.reporter.heartbeat();
 		return 0;
 	}
@@ -620,7 +621,7 @@ struct HttpDownload {
 		auto& self = *static_cast<HttpDownload*>(opaque);
 		if (size && n > SIZE_MAX / size) return 0;
 		const size_t bytes = size * n;
-		if (self.cancel.load() || !self.routing.valid(http_loopback_url(self.request.stream.url))) return 0;
+		if (self.cancel.load() || !self.routing.valid(self.loopback)) return 0;
 		if (!self.ready) return self.headers.status >= 300 && self.headers.status < 400 ? bytes : 0;
 		if (self.done == 0 && bytes >= 7 && (std::memcmp(data, "#EXTM3U", 7) == 0 || (bytes >= 10 && std::memcmp(data, "\xEF\xBB\xBF#EXTM3U", 10) == 0))) { self.hls = true; return 0; }
 		if (bytes > uint64_t(self.total - self.done) || (self.response_expected >= 0 && bytes > uint64_t(self.response_expected - self.response_bytes))) { self.error = "The source sent more bytes than its declared file length"; return 0; }
@@ -684,7 +685,18 @@ DownloadTransferResult transfer_http(const DownloadTransferRequest& request, con
 		curl_easy_setopt(curl.handle, CURLOPT_WRITEDATA, &run);
 		curl_easy_setopt(curl.handle, CURLOPT_XFERINFOFUNCTION, HttpDownload::progress_cb);
 		curl_easy_setopt(curl.handle, CURLOPT_XFERINFODATA, &run);
-		const CURLcode result = curl_easy_perform(curl.handle);
+		run.loopback = http_loopback_url(request.stream.url);
+		HttpCurlCallbacks callbacks;
+		callbacks.header = HttpDownload::header_cb;
+		callbacks.header_data = &run;
+		callbacks.write = HttpDownload::write_cb;
+		callbacks.write_data = &run;
+		callbacks.progress = [&](int64_t dt, int64_t dn, int64_t ut, int64_t un) {
+			return HttpDownload::progress_cb(&run, dt, dn, ut, un);
+		};
+		callbacks.on_hop = [&](bool local) { run.loopback = local; };
+		const CURLcode result = static_cast<CURLcode>(http_curl_perform(
+		    curl.handle, curl.routing, request.stream.url, curl.headers, callbacks));
 		if (run.hls) { run.file.close(); return transfer_hls(request, progress, cancel, run.routing); }
 		if (run.storage_error || (run.ready && !run.checkpoint()))
 			return {DownloadTransferStatus::Error, run.error, run.extension, run.done, run.total, run.storage_error};
@@ -1050,7 +1062,13 @@ struct HlsSet {
 		if (depth > 4 || snapshots.size() >= 96 || bytes >= kManifestSetLimit) { error = "This HLS playlist is too complex for an offline download"; return false; }
 		CurlHandle curl;
 		curl.routing = routing;
-		if (!setup_curl(curl, url, stream, cancel)) { error = "Could not open the HLS playlist"; status = DownloadTransferStatus::Error; return false; }
+		if (routing.vpn && !http_loopback_url(stream.url) && http_local_redirect_target(url)) {
+			error = "The HLS playlist references a local service"; status = DownloadTransferStatus::Error; return false;
+		}
+		Stream scoped_stream = stream;
+		if (!http_same_origin(stream.url, url))
+			scoped_stream.request_headers = http_transport_headers(stream.request_headers);
+		if (!setup_curl(curl, url, scoped_stream, cancel)) { error = "Could not open the HLS playlist"; status = DownloadTransferStatus::Error; return false; }
 		ManifestFetch fetch;
 		curl_easy_setopt(curl.handle, CURLOPT_HTTPHEADER, curl.headers);
 		curl_easy_setopt(curl.handle, CURLOPT_TIMEOUT, 30L);
@@ -1058,7 +1076,17 @@ struct HlsSet {
 		curl_easy_setopt(curl.handle, CURLOPT_HEADERDATA, &fetch);
 		curl_easy_setopt(curl.handle, CURLOPT_WRITEFUNCTION, ManifestFetch::write);
 		curl_easy_setopt(curl.handle, CURLOPT_WRITEDATA, &fetch);
-		const CURLcode code = curl_easy_perform(curl.handle);
+		HttpCurlCallbacks callbacks;
+		callbacks.header = ManifestFetch::header;
+		callbacks.header_data = &fetch;
+		callbacks.write = ManifestFetch::write;
+		callbacks.write_data = &fetch;
+		callbacks.progress = [&](int64_t dt, int64_t dn, int64_t ut, int64_t un) {
+			return cancel_curl(&curl, dt, dn, ut, un);
+		};
+		callbacks.on_hop = [&](bool local) { curl.loopback = local; };
+		const CURLcode code = static_cast<CURLcode>(http_curl_perform(curl.handle, curl.routing, url,
+		                                                                curl.headers, callbacks, 30, 30));
 		if (cancel.load()) { status = DownloadTransferStatus::Cancelled; return false; }
 		if (code != CURLE_OK || fetch.headers.status != 200 || fetch.too_large) { error = "Could not retrieve the complete HLS playlist"; status = DownloadTransferStatus::Error; return false; }
 		char* effective = nullptr; curl_easy_getinfo(curl.handle, CURLINFO_EFFECTIVE_URL, &effective);
@@ -1235,6 +1263,7 @@ DownloadTransferResult transfer_hls(const DownloadTransferRequest& request, cons
 		return {DownloadTransferStatus::Error, disk_error(code, "Could not save the HLS download checkpoint"), ".mkv", 0, -1, code};
 	}
 	HlsHooks hooks; hooks.manifests = &manifests; hooks.headers = request.stream.request_headers; hooks.abort = &cancel;
+	hooks.credential_origin = request.stream.url;
 	hooks.routing = manifests.routing;
 	AVFormatContext* input = avformat_alloc_context();
 	AVFormatContext* output = nullptr;

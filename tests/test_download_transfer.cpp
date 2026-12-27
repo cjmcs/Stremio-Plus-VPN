@@ -207,10 +207,6 @@ int main(int argc, char** argv) {
 		for (const std::string mode : {"hls-good.m3u8", "hls-master.m3u8", "hls-redirect.m3u8", "hls-alias"}) {
 			auto request = make_request(root, base, mode);
 			result = download_transfer(request, {}, cancel);
-			if (mode == "hls-redirect.m3u8" && std::getenv("STREMIO_TEST_VPN_PROXY")) {
-				check(result.status == DownloadTransferStatus::Error, "VPN rejects redirects rather than bypass proxy routing");
-				continue;
-			}
 			check(result.status == DownloadTransferStatus::Complete && result.extension == ".mkv", mode + " remuxes a finite HLS VOD into MKV: " + result.error);
 			check(result.done == int64_t(fs::file_size(request.partial_path)) && result.total == result.done, "HLS result reports actual final file bytes");
 			media_tracks(request.partial_path, 2, 0);

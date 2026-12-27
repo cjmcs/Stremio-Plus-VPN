@@ -53,7 +53,11 @@ int io_open_cb(AVFormatContext* s, AVIOContext** pb, const char* url, int flags,
 		return hooks->default_open(s, pb, url, flags, options);
 	}
 	std::string err;
-	*pb = NetStream::open_avio(url, hooks->headers, hooks->abort, &err);
+	if (hooks->routing.vpn && http_valid_url(hooks->credential_origin) && !http_loopback_url(hooks->credential_origin) &&
+	    http_local_redirect_target(url)) return AVERROR(EACCES);
+	const auto headers = http_same_origin(hooks->credential_origin, url)
+		? hooks->headers : http_transport_headers(hooks->headers);
+	*pb = NetStream::open_avio(url, headers, hooks->abort, &err);
 	if (!*pb) {
 		dlog("net: %s: %s", url, err.c_str());
 		return err == "cancelled" ? AVERROR_EXIT : AVERROR(EIO);
@@ -250,7 +254,9 @@ void NetStream::worker() {
 			slot.data.clear();
 		}
 		int64_t from = pick * kChunk, to = std::min(size_, from + kChunk) - 1;
-		std::string url = final_url_;
+		// Start at the original URL so credentials are filtered again on each
+		// cross-origin redirect, including for parallel range requests.
+		std::string url = url_;
 		lock.unlock();
 
 		std::vector<uint8_t> data;
@@ -286,7 +292,14 @@ void NetStream::worker() {
 			curl_easy_setopt(c, CURLOPT_CAINFO, http_ca_bundle().c_str());
 		http_setup_handle(c);
 		if (hdrs) curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
-		CURLcode rc = routing_.setup(c, url) ? curl_easy_perform(c) : CURLE_ABORTED_BY_CALLBACK;
+		HttpCurlCallbacks callbacks;
+		callbacks.write = chunk_data;
+		callbacks.write_data = &f;
+		callbacks.progress = [&](int64_t dt, int64_t dn, int64_t ut, int64_t un) {
+			return chunk_progress(&f, dt, dn, ut, un);
+		};
+		callbacks.on_hop = [this](bool local) { if (!local) loopback_ = false; };
+		CURLcode rc = static_cast<CURLcode>(http_curl_perform(c, routing_, url, hdrs, callbacks));
 		long status = 0;
 		curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
 		if (hdrs) curl_slist_free_all(hdrs);
@@ -433,7 +446,16 @@ bool NetStream::transfer(int64_t from, int gen) {
 			range_from_ = from;
 			cur_curl_ = c;
 		}
-		CURLcode rc = routing_.setup(c, url_) ? curl_easy_perform(c) : CURLE_ABORTED_BY_CALLBACK;
+		HttpCurlCallbacks callbacks;
+		callbacks.header = on_header;
+		callbacks.header_data = this;
+		callbacks.write = on_data;
+		callbacks.write_data = this;
+		callbacks.progress = [&](int64_t dt, int64_t dn, int64_t ut, int64_t un) {
+			return on_progress(this, dt, dn, ut, un);
+		};
+		callbacks.on_hop = [this](bool local) { if (!local) loopback_ = false; };
+		CURLcode rc = static_cast<CURLcode>(http_curl_perform(c, routing_, url_, hdrs, callbacks));
 		{
 			std::lock_guard<std::mutex> lock(m_);
 			cur_curl_ = nullptr;
