@@ -1,0 +1,206 @@
+package main
+
+import (
+	"bufio"
+	"encoding/base64"
+	"encoding/hex"
+	"fmt"
+	"net"
+	"net/netip"
+	"strconv"
+	"strings"
+)
+
+type peerConfig struct {
+	publicKey    string
+	presharedKey string
+	endpoint     string
+	allowedIPs   []netip.Prefix
+	keepalive    int
+}
+
+type tunnelConfig struct {
+	addresses []netip.Prefix
+	dns       []netip.Addr
+	mtu       int
+	private   string
+	peer      peerConfig
+}
+
+func parseConfig(input []byte) (tunnelConfig, error) {
+	var config tunnelConfig
+	config.mtu = 1420
+	section := ""
+	peerSeen := false
+	interfaceSeen := false
+	scanner := bufio.NewScanner(strings.NewReader(string(input)))
+	scanner.Buffer(make([]byte, 1024), 64*1024)
+	lineNumber := 0
+	for scanner.Scan() {
+		lineNumber++
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			section = strings.ToLower(strings.TrimSpace(line[1 : len(line)-1]))
+			if section != "interface" && section != "peer" {
+				return tunnelConfig{}, fmt.Errorf("line %d: unsupported section", lineNumber)
+			}
+			if section == "peer" {
+				if peerSeen {
+					return tunnelConfig{}, fmt.Errorf("line %d: exactly one Peer section is supported", lineNumber)
+				}
+				peerSeen = true
+			} else {
+				if interfaceSeen {
+					return tunnelConfig{}, fmt.Errorf("line %d: exactly one Interface section is supported", lineNumber)
+				}
+				interfaceSeen = true
+			}
+			continue
+		}
+		key, value, found := strings.Cut(line, "=")
+		if !found || section == "" {
+			return tunnelConfig{}, fmt.Errorf("line %d: malformed setting", lineNumber)
+		}
+		key = strings.ToLower(strings.TrimSpace(key))
+		value = strings.TrimSpace(value)
+		if value == "" {
+			return tunnelConfig{}, fmt.Errorf("line %d: empty setting", lineNumber)
+		}
+		var err error
+		switch {
+		case section == "interface":
+			switch key {
+			case "privatekey":
+				config.private, err = encodeKey(value)
+			case "address":
+				config.addresses, err = parsePrefixes(value)
+			case "dns":
+				config.dns, err = parseDNS(value)
+			case "mtu":
+				config.mtu, err = strconv.Atoi(value)
+				if err == nil && (config.mtu < 576 || config.mtu > 9000) {
+					err = fmt.Errorf("MTU outside supported range")
+				}
+			case "listenport", "table", "saveconfig":
+				// These wg-quick client settings are intentionally not applied.
+			default:
+				return tunnelConfig{}, fmt.Errorf("line %d: unsupported Interface setting", lineNumber)
+			}
+		case section == "peer":
+			switch key {
+			case "publickey":
+				config.peer.publicKey, err = encodeKey(value)
+			case "presharedkey":
+				config.peer.presharedKey, err = encodeKey(value)
+			case "endpoint":
+				var host, port string
+				host, port, err = net.SplitHostPort(value)
+				if err == nil {
+					portNumber, portErr := strconv.Atoi(port)
+					if host == "" || strings.ContainsAny(host, " \t\r\n") ||
+						portErr != nil || portNumber < 1 || portNumber > 65535 {
+						err = fmt.Errorf("invalid endpoint")
+					}
+				}
+				if err == nil {
+					config.peer.endpoint = value
+				}
+			case "allowedips":
+				config.peer.allowedIPs, err = parsePrefixes(value)
+			case "persistentkeepalive":
+				config.peer.keepalive, err = strconv.Atoi(value)
+				if err == nil && (config.peer.keepalive < 0 || config.peer.keepalive > 65535) {
+					err = fmt.Errorf("keepalive outside supported range")
+				}
+			default:
+				return tunnelConfig{}, fmt.Errorf("line %d: unsupported Peer setting", lineNumber)
+			}
+		}
+		if err != nil {
+			return tunnelConfig{}, fmt.Errorf("line %d: invalid setting", lineNumber)
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return tunnelConfig{}, fmt.Errorf("configuration exceeds input limit")
+	}
+	if config.private == "" || len(config.addresses) == 0 || config.peer.publicKey == "" ||
+		config.peer.endpoint == "" || len(config.peer.allowedIPs) == 0 {
+		return tunnelConfig{}, fmt.Errorf("configuration is missing required Interface or Peer settings")
+	}
+	if len(config.dns) == 0 {
+		return tunnelConfig{}, fmt.Errorf("configuration must include at least one numeric DNS server")
+	}
+	return config, nil
+}
+
+func encodeKey(value string) (string, error) {
+	key, err := base64.StdEncoding.DecodeString(value)
+	if err != nil || len(key) != 32 {
+		return "", fmt.Errorf("invalid key")
+	}
+	return hex.EncodeToString(key), nil
+}
+
+func parsePrefixes(value string) ([]netip.Prefix, error) {
+	var prefixes []netip.Prefix
+	for _, field := range strings.Split(value, ",") {
+		prefix, err := netip.ParsePrefix(strings.TrimSpace(field))
+		if err != nil {
+			return nil, fmt.Errorf("invalid prefix")
+		}
+		prefixes = append(prefixes, prefix)
+		if len(prefixes) > 64 {
+			return nil, fmt.Errorf("too many prefixes")
+		}
+	}
+	if len(prefixes) == 0 {
+		return nil, fmt.Errorf("empty prefix list")
+	}
+	return prefixes, nil
+}
+
+func parseDNS(value string) ([]netip.Addr, error) {
+	var addresses []netip.Addr
+	for _, field := range strings.Split(value, ",") {
+		address, err := netip.ParseAddr(strings.TrimSpace(field))
+		if err != nil {
+			return nil, fmt.Errorf("DNS entry must be an IP address")
+		}
+		addresses = append(addresses, address)
+		if len(addresses) > 4 {
+			return nil, fmt.Errorf("too many DNS servers")
+		}
+	}
+	return addresses, nil
+}
+
+func (config tunnelConfig) uapi() string {
+	var out strings.Builder
+	out.WriteString("private_key=")
+	out.WriteString(config.private)
+	out.WriteString("\nreplace_peers=true\npublic_key=")
+	out.WriteString(config.peer.publicKey)
+	out.WriteString("\n")
+	if config.peer.presharedKey != "" {
+		out.WriteString("preshared_key=")
+		out.WriteString(config.peer.presharedKey)
+		out.WriteString("\n")
+	}
+	out.WriteString("endpoint=")
+	out.WriteString(config.peer.endpoint)
+	out.WriteString("\nreplace_allowed_ips=true\n")
+	for _, prefix := range config.peer.allowedIPs {
+		out.WriteString("allowed_ip=")
+		out.WriteString(prefix.String())
+		out.WriteString("\n")
+	}
+	if config.peer.keepalive > 0 {
+		out.WriteString("persistent_keepalive_interval=")
+		out.WriteString(strconv.Itoa(config.peer.keepalive))
+		out.WriteString("\n")
+	}
+	return out.String()
+}
