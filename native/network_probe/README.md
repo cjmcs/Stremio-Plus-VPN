@@ -20,8 +20,8 @@ comfortable disclosing those details. The payload serves one report request
 and exits after responding. If the page is never requested, stop the probe
 from Payload Manager's process list.
 
-Port 8085 is opened on the LAN only while the probe waits for its report
-request. Do not expose it beyond a trusted local network.
+Port 8085 listens on all PS5 IPv4 interfaces while the probe waits for its
+report request. Do not expose it beyond a trusted local network.
 
 These observations are a feasibility check, not a WireGuard test. A usable
 userspace tunnel still needs an implementation whose packet stack works on

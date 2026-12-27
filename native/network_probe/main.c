@@ -126,6 +126,10 @@ static void probe_route_table(void)
 	append("  route dump size: %zu bytes\n", length);
 	if (length == 0)
 		return;
+	if (length > 4u * 1024u * 1024u) {
+		append("  route dump exceeds the 4 MiB probe limit; read skipped\n");
+		return;
+	}
 
 	void *buffer = malloc(length);
 	if (!buffer) {
