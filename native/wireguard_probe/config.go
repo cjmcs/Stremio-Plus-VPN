@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -9,7 +10,6 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
-	"bytes"
 )
 
 type peerConfig struct {
@@ -21,18 +21,23 @@ type peerConfig struct {
 }
 
 type tunnelConfig struct {
-	addresses []netip.Prefix
-	dns       []netip.Addr
-	mtu       int
-	private   [32]byte
-	peer      peerConfig
+	addresses  []netip.Prefix
+	dns        []netip.Addr
+	mtu        int
+	private    [32]byte
+	peer       peerConfig
 	privateSet bool
 	publicSet  bool
 	pskSet     bool
 }
 
-func parseConfig(input []byte) (tunnelConfig, error) {
+func parseConfig(input []byte) (result tunnelConfig, err error) {
 	var config tunnelConfig
+	defer func() {
+		if err != nil {
+			config.clearSecrets()
+		}
+	}()
 	config.mtu = 1420
 	section := ""
 	peerSeen := false
@@ -214,7 +219,7 @@ func (config *tunnelConfig) uapi() []byte {
 }
 
 func writeKey(out *bytes.Buffer, key [32]byte) {
-	var encoded [hex.EncodedLen(32)]byte
+	var encoded [64]byte
 	hex.Encode(encoded[:], key[:])
 	_, _ = out.Write(encoded[:])
 	clear(encoded[:])
