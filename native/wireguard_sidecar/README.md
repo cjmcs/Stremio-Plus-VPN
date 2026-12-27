@@ -18,6 +18,13 @@ have no group/world permissions (for example, mode `0600`), and be no larger
 than 64 KiB. Input and key buffers are cleared when possible, but Go and
 WireGuard may keep copies; guaranteed secure erasure is not possible.
 
+The sidecar sends encrypted WireGuard packets to the configured peer outside
+the tunnel. If the peer endpoint is a hostname, resolving that hostname can
+also use the platform's DNS outside the tunnel before the connection is
+established. Use a numeric IPv4 endpoint if that initial DNS lookup is
+unacceptable. The sidecar's configured DNS servers are used inside the tunnel
+for proxied destination names.
+
 ## API and proxy
 
 Defaults are:
@@ -59,6 +66,9 @@ WireGuard handshake timestamps, not merely success of the lookup.
 Generic `wireguard-sidecar: stage=...` markers aid startup/shutdown diagnosis;
 listener addresses, config values, and keys are not logged. Device shutdown is
 bounded to five seconds.
+A recent handshake alone does not establish that every application network
+path is protected; playback must remain disabled until the title's isolation
+and its native build have been verified.
 
 ## Host checks
 
