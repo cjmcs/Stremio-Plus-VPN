@@ -4,7 +4,7 @@ else
 include /opt/ps5-payload-sdk/toolchain/prospero.mk
 endif
 
-OUTPUT ?= ../../../build/network-probe/network-probe.elf
+OUTPUT ?= ../../build/network-probe/network-probe.elf
 CFLAGS := -std=c11 -O2 -Wall -Wextra -Werror
 LDFLAGS := -Wl,--build-id=none
 
