@@ -17,7 +17,7 @@ import (
 )
 
 const (
-	defaultConfigPath = "/data/StremioPlus/wg-probe.conf"
+	defaultConfigPath = "/data/stremio/wg-probe.conf"
 	tcpProbeTarget    = "1.1.1.1:443"
 	maxConfigSize     = 64 * 1024
 )

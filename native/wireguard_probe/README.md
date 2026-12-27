@@ -10,7 +10,7 @@ device, install routes, or route Stremio Plus traffic.
 The program reads a local `wg-quick`-style config file through one file
 descriptor, rejects symlinks and non-regular files, and limits the read to
 64 KiB. The default path is
-`/data/StremioPlus/wg-probe.conf`; on a host, pass a different path using
+`/data/stremio/wg-probe.conf`; on a host, pass a different path using
 `-config`. Only one `[Peer]` section is supported. `Address`, numeric `DNS`,
 `PrivateKey`, `PublicKey`, `Endpoint`, and `AllowedIPs` are required.
 `PresharedKey`, `PersistentKeepalive`, and `MTU` are optional. Unsupported
@@ -52,7 +52,7 @@ compatibility.
 
 Transfer `wireguard-probe.elf` and the config to the PS5 using a trusted local
 method. Before launching, place the config at
-`/data/StremioPlus/wg-probe.conf`; keep the file private because it contains
+`/data/stremio/wg-probe.conf`; keep the file private because it contains
 your WireGuard private key. Start the ELF from Payload Manager. The test
 attempts a configured-DNS lookup and a TCP connection through the userspace
 tunnel, then exits; it does not route Stremio or torrent traffic. Remove the
