@@ -2,7 +2,7 @@
 
 This Go prototype is separate from `native/network_probe`, the already-built C
 capability reporter. It configures one WireGuard peer in WireGuard's in-memory
-userspace network stack, waits for a peer handshake, resolves a DNS name using
+userspace network stack, drives a peer handshake by resolving a DNS name using
 the configured DNS server through the tunnel, and attempts a TCP connection to
 `1.1.1.1:443` through that same stack. It does not create a system tunnel
 device, install routes, or route Stremio Plus traffic.
@@ -37,16 +37,21 @@ console networking behavior.
 
 ## PS5 status
 
-This source is **not yet a Payload Manager-loadable PS5 ELF**. Building a
-FreeBSD/amd64 Go binary with the ordinary Go toolchain is not sufficient for
-the PS5. A target build needs a PS5-compatible patched Go runtime and a
-launcher that loads its PIE image; neither is part of this repository yet.
-The PS5 Tailscale project is a reference for that separate toolchain and
-launcher work, not a prebuilt generic WireGuard payload.
+`build-ps5.sh` builds `wireguard-probe.elf` for Payload Manager when supplied
+with the PS5 Payload SDK and the patched Go 1.27.1 runtime. Set
+`PS5_PAYLOAD_SDK` to the SDK directory and `PS5_GO_ROOT` to the patched Go root,
+then run this script. It uses the launcher sources from the pinned
+[PS5 Tailscale revision](https://github.com/holdmysocks/ps5-tailscale/tree/872a4e9e9b25fa2605ed21a0c59161654cd24715);
+the Go runtime patch and build steps are documented in that project's
+[build guide](https://github.com/holdmysocks/ps5-tailscale/blob/872a4e9e9b25fa2605ed21a0c59161654cd24715/docs/BUILDING.md).
+The committed ELF is a test payload, not Stremio integration. It has not been
+validated on a PS5, and a successful build does not establish firmware 13.60
+compatibility.
 
 The peer endpoint hostname must be resolved before WireGuard can contact the
 peer, so that initial lookup uses the platform resolver outside the tunnel.
 The configured DNS test and numeric TCP test run through the in-memory
 WireGuard stack. This prototype does not provide an iPhone config-upload
 service; the config must be placed on the target device through a trusted
-local file-transfer method before the test can run.
+local file-transfer method before the test can run. Launcher diagnostics are
+written to `/data/tailscale/launcher.log`.
