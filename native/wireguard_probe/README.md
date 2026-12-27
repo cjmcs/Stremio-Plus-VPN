@@ -57,6 +57,10 @@ your WireGuard private key. Start the ELF from Payload Manager. The test
 attempts a configured-DNS lookup and a TCP connection through the userspace
 tunnel, then exits; it does not route Stremio or torrent traffic. Remove the
 config from the console after testing. This payload has no iPhone upload page.
+The launcher log records non-sensitive `wireguard-probe: stage=...` markers
+in `/data/tailscale/launcher.log`; the last marker identifies the last
+completed or started probe stage. These markers do not include config values
+or keys.
 
 The peer endpoint hostname must be resolved before WireGuard can contact the
 peer, so that initial lookup uses the platform resolver outside the tunnel.

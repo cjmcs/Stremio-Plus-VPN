@@ -23,60 +23,81 @@ const (
 )
 
 func main() {
+	stage("Go main entered")
 	configPath := flag.String("config", defaultConfigPath, "path to a local WireGuard wg-quick configuration")
 	flag.Parse()
 	if err := run(*configPath); err != nil {
+		stage("probe failed")
 		fmt.Fprintf(os.Stderr, "WireGuard probe failed: %v\n", err)
 		os.Exit(1)
 	}
 }
 
 func run(configPath string) error {
+	stage("opening config file")
 	input, err := readConfigFile(configPath)
 	if err != nil {
 		return err
 	}
 	defer zero(input)
+	stage("config file read")
+	stage("parsing config")
 	config, err := parseConfig(input)
 	if err != nil {
 		return err
 	}
 	defer config.clearSecrets()
+	stage("config parsed")
 	if !routesProbeTraffic(config) {
 		return errors.New("AllowedIPs must route the test address and configured DNS through the peer")
 	}
+	stage("probe routes validated")
 
 	addresses := make([]netip.Addr, 0, len(config.addresses))
 	for _, prefix := range config.addresses {
 		addresses = append(addresses, prefix.Addr())
 	}
+	stage("creating userspace network stack")
 	tunDevice, tunnelNet, err := netstack.CreateNetTUN(addresses, config.dns, config.mtu)
 	if err != nil {
 		return fmt.Errorf("create userspace network stack: %w", err)
 	}
+	stage("userspace network stack created")
 	wg := device.NewDevice(tunDevice, conn.NewDefaultBind(),
 		device.NewLogger(device.LogLevelSilent, ""))
-	defer wg.Close()
+	defer func() {
+		stage("closing WireGuard device")
+		wg.Close()
+		stage("WireGuard device closed")
+	}()
 
 	uapi := config.uapi()
+	stage("configuring WireGuard device")
 	err = wg.IpcSet(string(uapi))
 	zero(uapi)
 	config.clearSecrets()
 	if err != nil {
+		stage("WireGuard device config rejected")
 		return errors.New("configuration was rejected by the WireGuard device")
 	}
+	stage("WireGuard device configured")
+	stage("starting WireGuard device")
 	if err := wg.Up(); err != nil {
 		return errors.New("could not start the userspace WireGuard device")
 	}
+	stage("WireGuard device started")
 
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
+	stage("starting tunneled DNS lookup")
 	lookupCtx, lookupCancel := context.WithTimeout(ctx, 8*time.Second)
 	addressesFound, err := tunnelNet.LookupContextHost(lookupCtx, "example.com")
 	lookupCancel()
 	if err != nil || len(addressesFound) == 0 {
 		return errors.New("DNS lookup through the userspace tunnel failed")
 	}
+	stage("tunneled DNS lookup succeeded")
+	stage("starting tunneled TCP connection")
 	connectCtx, connectCancel := context.WithTimeout(ctx, 8*time.Second)
 	conn, err := tunnelNet.DialContextTCPAddrPort(connectCtx, netip.MustParseAddrPort(tcpProbeTarget))
 	connectCancel()
@@ -85,12 +106,17 @@ func run(configPath string) error {
 	}
 	_ = conn.Close()
 
+	stage("tunneled TCP connection succeeded")
 	fmt.Println("WireGuard userspace probe: PASS")
 	fmt.Println("WireGuard peer handshake: succeeded (tunneled traffic received responses)")
 	fmt.Println("DNS via configured tunnel resolver: passed")
 	fmt.Println("TCP via tunnel to 1.1.1.1:443: connected")
 	fmt.Println("No PS5 system routes were changed.")
 	return nil
+}
+
+func stage(name string) {
+	fmt.Fprintf(os.Stderr, "wireguard-probe: stage=%s\n", name)
 }
 
 func routesProbeTraffic(config tunnelConfig) bool {
