@@ -4,7 +4,34 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
+
+func TestCloseWithTimeout(t *testing.T) {
+	t.Run("completes", func(t *testing.T) {
+		closed := false
+		if err := closeWithTimeout(func() { closed = true }, time.Second); err != nil {
+			t.Fatal(err)
+		}
+		if !closed {
+			t.Fatal("close function did not run")
+		}
+	})
+	t.Run("times out", func(t *testing.T) {
+		release := make(chan struct{})
+		done := make(chan struct{})
+		defer func() {
+			close(release)
+			<-done
+		}()
+		if err := closeWithTimeout(func() {
+			defer close(done)
+			<-release
+		}, 10*time.Millisecond); err == nil {
+			t.Fatal("expected shutdown timeout")
+		}
+	})
+}
 
 func TestReadConfigFileRejectsSymlink(t *testing.T) {
 	dir := t.TempDir()

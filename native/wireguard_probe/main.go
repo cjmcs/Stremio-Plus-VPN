@@ -20,6 +20,7 @@ const (
 	defaultConfigPath = "/data/Stremio/wg-probe.conf"
 	tcpProbeTarget    = "1.1.1.1:443"
 	maxConfigSize     = 64 * 1024
+	shutdownTimeout   = 5 * time.Second
 )
 
 func main() {
@@ -31,9 +32,10 @@ func main() {
 		fmt.Fprintf(os.Stderr, "WireGuard probe failed: %v\n", err)
 		os.Exit(1)
 	}
+	stage("probe completed")
 }
 
-func run(configPath string) error {
+func run(configPath string) (result error) {
 	stage("opening config file")
 	input, err := readConfigFile(configPath)
 	if err != nil {
@@ -69,7 +71,11 @@ func run(configPath string) error {
 	stage("WireGuard device created")
 	defer func() {
 		stage("closing WireGuard device")
-		wg.Close()
+		if err := closeWithTimeout(wg.Close, shutdownTimeout); err != nil {
+			stage("WireGuard device shutdown timed out")
+			result = errors.Join(result, err)
+			return
+		}
 		stage("WireGuard device closed")
 	}()
 
@@ -116,6 +122,22 @@ func run(configPath string) error {
 	fmt.Println("TCP via tunnel to 1.1.1.1:443: connected")
 	fmt.Println("No PS5 system routes were changed.")
 	return nil
+}
+
+func closeWithTimeout(closeDevice func(), timeout time.Duration) error {
+	done := make(chan struct{})
+	go func() {
+		closeDevice()
+		close(done)
+	}()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return nil
+	case <-timer.C:
+		return errors.New("WireGuard device shutdown timed out")
+	}
 }
 
 func stage(name string) {

@@ -57,15 +57,20 @@ your WireGuard private key. Start the ELF from Payload Manager. The test
 attempts a configured-DNS lookup and a TCP connection through the userspace
 tunnel, then exits; it does not route Stremio or torrent traffic. Remove the
 config from the console after testing. This payload has no iPhone upload page.
-The launcher log records non-sensitive `wireguard-probe: stage=...` markers
-in `/data/tailscale/launcher.log`; the last marker identifies the last
-completed or started probe stage. These markers do not include config values
-or keys.
+Launcher output and the probe's stdout and stderr are appended to
+`/data/Stremio/wireguard-probe.log`. If the log cannot be opened, the probe
+does not start. The `wireguard-probe: stage=...` markers identify the last
+completed or started probe stage and do not include config values or keys.
+The log is not automatically rotated.
+
+After the checks the probe closes its WireGuard device, allowing up to five
+seconds for cleanup. If cleanup times out, it reports failure and exits,
+leaving final resource cleanup to the operating system. PS5 shutdown behavior
+still requires on-console verification.
 
 The peer endpoint hostname must be resolved before WireGuard can contact the
 peer, so that initial lookup uses the platform resolver outside the tunnel.
 The configured DNS test and numeric TCP test run through the in-memory
 WireGuard stack. This prototype does not provide an iPhone config-upload
 service; the config must be placed on the target device through a trusted
-local file-transfer method before the test can run. Launcher diagnostics are
-written to `/data/tailscale/launcher.log`.
+local file-transfer method before the test can run.

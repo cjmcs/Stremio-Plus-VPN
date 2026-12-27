@@ -25,6 +25,7 @@ curl -fL --retry 3 --connect-timeout 20 --max-time 600 \
 printf '%s  %s\n' "$launcher_sha256" "$launcher_archive" | sha256sum --check --strict
 mkdir "$tmp/ps5-tailscale"
 tar -xzf "$launcher_archive" --strip-components=1 -C "$tmp/ps5-tailscale"
+patch -d "$tmp/ps5-tailscale" -p1 --forward < "$script_dir/launcher.patch"
 
 go_bin="$build_dir/wireguard-probe.bin"
 (
@@ -38,6 +39,7 @@ go_bin="$build_dir/wireguard-probe.bin"
 temporary_output="$output.tmp.$$"
 trap 'rm -rf -- "$tmp"; rm -f -- "$temporary_output"' EXIT
 "$PS5_PAYLOAD_SDK/bin/prospero-clang" -O2 -Wall \
+    -I"$tmp/ps5-tailscale/launcher" \
     "-DGO_IMAGE=\"$go_bin\"" \
     '-DPROCESS_NAME="wireguard-probe.elf"' \
     '-DGO_MAXPROCS="2"' \
@@ -45,6 +47,6 @@ trap 'rm -rf -- "$tmp"; rm -f -- "$temporary_output"' EXIT
     "$tmp/ps5-tailscale/launcher/main.c" \
     "$tmp/ps5-tailscale/launcher/goload.c" \
     "$tmp/ps5-tailscale/launcher/homeicon.c" \
-    "$tmp/ps5-tailscale/launcher/report.c"
+    "$script_dir/launcher/report.c"
 mv -- "$temporary_output" "$output"
 echo "Built $output"

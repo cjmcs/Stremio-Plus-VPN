@@ -1,0 +1,36 @@
+--- a/launcher/report.h
++++ b/launcher/report.h
+@@ -3,7 +3,10 @@
+ /* Where the launcher records what it did. A payload manager does not show
+  * what a payload prints, so this file is how a start that went wrong can be
+  * looked into afterwards. */
+-#define LAUNCHER_LOG "/data/tailscale/launcher.log"
++#define LAUNCHER_LOG "/data/Stremio/wireguard-probe.log"
++
++/* Redirect stdout and stderr before starting the launcher or Go program. */
++int report_capture_output(void);
+ 
+ /* Starts a new entry in the launcher log. */
+ void report_begin(void);
+--- a/launcher/main.c
++++ b/launcher/main.c
+@@ -164,6 +164,9 @@
+   kernel_set_ucred_rgid(pid, 0);
+   kernel_set_ucred_svgid(pid, 0);
+ 
++  if (report_capture_output())
++    return 1;
++
+   report_begin();
+   home_icon_install_once();
+ 
+--- a/launcher/goload.c
++++ b/launcher/goload.c
+@@ -246,7 +246,6 @@
+    * launcher log instead of being lost with the sender's connection. */
+   report_log("launcher: starting the Go program");
+   fflush(stderr);
+-  report_capture_stderr();
+ #endif
+ 
+   fflush(stdout);
