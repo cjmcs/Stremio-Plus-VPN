@@ -5,9 +5,10 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"net/netip"
 	"os"
-	"strings"
+	"syscall"
 	"time"
 
 	"golang.zx2c4.com/wireguard/conn"
@@ -18,6 +19,7 @@ import (
 const (
 	defaultConfigPath = "/data/StremioPlus/wg-probe.conf"
 	tcpProbeTarget    = "1.1.1.1:443"
+	maxConfigSize     = 64 * 1024
 )
 
 func main() {
@@ -30,22 +32,16 @@ func main() {
 }
 
 func run(configPath string) error {
-	info, err := os.Stat(configPath)
+	input, err := readConfigFile(configPath)
 	if err != nil {
-		return fmt.Errorf("cannot read the local configuration file")
-	}
-	if !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > 64*1024 {
-		return errors.New("configuration file must be a regular file no larger than 64 KiB")
-	}
-	input, err := os.ReadFile(configPath)
-	if err != nil {
-		return fmt.Errorf("cannot read the local configuration file")
+		return err
 	}
 	defer zero(input)
 	config, err := parseConfig(input)
 	if err != nil {
 		return err
 	}
+	defer config.clearSecrets()
 	if !routesProbeTraffic(config) {
 		return errors.New("AllowedIPs must route the test address and configured DNS through the peer")
 	}
@@ -59,21 +55,22 @@ func run(configPath string) error {
 		return fmt.Errorf("create userspace network stack: %w", err)
 	}
 	wg := device.NewDevice(tunDevice, conn.NewDefaultBind(),
-		device.NewLogger(device.LogLevelError, "wireguard-probe: "))
+		device.NewLogger(device.LogLevelSilent, ""))
 	defer wg.Close()
 
-	if err := wg.IpcSet(config.uapi()); err != nil {
-		return fmt.Errorf("configure userspace WireGuard device: %w", err)
+	uapi := config.uapi()
+	err = wg.IpcSet(string(uapi))
+	zero(uapi)
+	config.clearSecrets()
+	if err != nil {
+		return errors.New("configuration was rejected by the WireGuard device")
 	}
 	if err := wg.Up(); err != nil {
-		return fmt.Errorf("start userspace WireGuard device: %w", err)
+		return errors.New("could not start the userspace WireGuard device")
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
-	if err := waitForHandshake(ctx, wg); err != nil {
-		return err
-	}
 	lookupCtx, lookupCancel := context.WithTimeout(ctx, 8*time.Second)
 	addressesFound, err := tunnelNet.LookupContextHost(lookupCtx, "example.com")
 	lookupCancel()
@@ -89,7 +86,7 @@ func run(configPath string) error {
 	_ = conn.Close()
 
 	fmt.Println("WireGuard userspace probe: PASS")
-	fmt.Println("Peer handshake: received")
+	fmt.Println("WireGuard peer handshake: succeeded (tunneled traffic received responses)")
 	fmt.Println("DNS via configured tunnel resolver: passed")
 	fmt.Println("TCP via tunnel to 1.1.1.1:443: connected")
 	fmt.Println("No PS5 system routes were changed.")
@@ -121,33 +118,27 @@ func routesProbeTraffic(config tunnelConfig) bool {
 	return true
 }
 
-func waitForHandshake(ctx context.Context, wg *device.Device) error {
-	ticker := time.NewTicker(500 * time.Millisecond)
-	defer ticker.Stop()
-	for {
-		status, err := wg.IpcGet()
-		if err == nil && hasHandshake(status) {
-			return nil
-		}
-		select {
-		case <-ctx.Done():
-			return errors.New("peer handshake was not received before timeout")
-		case <-ticker.C:
-		}
+func readConfigFile(path string) ([]byte, error) {
+	fd, err := syscall.Open(path, syscall.O_RDONLY|syscall.O_CLOEXEC|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, errors.New("cannot open the local configuration file")
 	}
-}
-
-func hasHandshake(status string) bool {
-	for _, line := range strings.Split(status, "\n") {
-		if !strings.HasPrefix(line, "last_handshake_time_sec=") {
-			continue
-		}
-		value := strings.TrimPrefix(line, "last_handshake_time_sec=")
-		if value != "0" && value != "" {
-			return true
-		}
+	file := os.NewFile(uintptr(fd), "wireguard-config")
+	if file == nil {
+		_ = syscall.Close(fd)
+		return nil, errors.New("cannot open the local configuration file")
 	}
-	return false
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxConfigSize {
+		return nil, errors.New("configuration file must be a regular file no larger than 64 KiB")
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxConfigSize+1))
+	if err != nil || len(data) == 0 || len(data) > maxConfigSize {
+		zero(data)
+		return nil, errors.New("configuration file could not be read within the size limit")
+	}
+	return data, nil
 }
 
 func zero(data []byte) {

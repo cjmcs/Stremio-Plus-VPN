@@ -9,11 +9,12 @@ import (
 	"net/netip"
 	"strconv"
 	"strings"
+	"bytes"
 )
 
 type peerConfig struct {
-	publicKey    string
-	presharedKey string
+	publicKey    [32]byte
+	presharedKey [32]byte
 	endpoint     string
 	allowedIPs   []netip.Prefix
 	keepalive    int
@@ -23,8 +24,11 @@ type tunnelConfig struct {
 	addresses []netip.Prefix
 	dns       []netip.Addr
 	mtu       int
-	private   string
+	private   [32]byte
 	peer      peerConfig
+	privateSet bool
+	publicSet  bool
+	pskSet     bool
 }
 
 func parseConfig(input []byte) (tunnelConfig, error) {
@@ -75,6 +79,7 @@ func parseConfig(input []byte) (tunnelConfig, error) {
 			switch key {
 			case "privatekey":
 				config.private, err = encodeKey(value)
+				config.privateSet = err == nil
 			case "address":
 				config.addresses, err = parsePrefixes(value)
 			case "dns":
@@ -93,8 +98,10 @@ func parseConfig(input []byte) (tunnelConfig, error) {
 			switch key {
 			case "publickey":
 				config.peer.publicKey, err = encodeKey(value)
+				config.publicSet = err == nil
 			case "presharedkey":
 				config.peer.presharedKey, err = encodeKey(value)
+				config.pskSet = err == nil
 			case "endpoint":
 				var host, port string
 				host, port, err = net.SplitHostPort(value)
@@ -126,7 +133,7 @@ func parseConfig(input []byte) (tunnelConfig, error) {
 	if err := scanner.Err(); err != nil {
 		return tunnelConfig{}, fmt.Errorf("configuration exceeds input limit")
 	}
-	if config.private == "" || len(config.addresses) == 0 || config.peer.publicKey == "" ||
+	if !config.privateSet || len(config.addresses) == 0 || !config.publicSet ||
 		config.peer.endpoint == "" || len(config.peer.allowedIPs) == 0 {
 		return tunnelConfig{}, fmt.Errorf("configuration is missing required Interface or Peer settings")
 	}
@@ -136,12 +143,13 @@ func parseConfig(input []byte) (tunnelConfig, error) {
 	return config, nil
 }
 
-func encodeKey(value string) (string, error) {
-	key, err := base64.StdEncoding.DecodeString(value)
-	if err != nil || len(key) != 32 {
-		return "", fmt.Errorf("invalid key")
+func encodeKey(value string) ([32]byte, error) {
+	var key [32]byte
+	decoded, err := base64.StdEncoding.Decode(key[:], []byte(value))
+	if err != nil || decoded != len(key) {
+		return [32]byte{}, fmt.Errorf("invalid key")
 	}
-	return hex.EncodeToString(key), nil
+	return key, nil
 }
 
 func parsePrefixes(value string) ([]netip.Prefix, error) {
@@ -177,16 +185,16 @@ func parseDNS(value string) ([]netip.Addr, error) {
 	return addresses, nil
 }
 
-func (config tunnelConfig) uapi() string {
-	var out strings.Builder
+func (config *tunnelConfig) uapi() []byte {
+	var out bytes.Buffer
 	out.WriteString("private_key=")
-	out.WriteString(config.private)
+	writeKey(&out, config.private)
 	out.WriteString("\nreplace_peers=true\npublic_key=")
-	out.WriteString(config.peer.publicKey)
+	writeKey(&out, config.peer.publicKey)
 	out.WriteString("\n")
-	if config.peer.presharedKey != "" {
+	if config.pskSet {
 		out.WriteString("preshared_key=")
-		out.WriteString(config.peer.presharedKey)
+		writeKey(&out, config.peer.presharedKey)
 		out.WriteString("\n")
 	}
 	out.WriteString("endpoint=")
@@ -202,5 +210,17 @@ func (config tunnelConfig) uapi() string {
 		out.WriteString(strconv.Itoa(config.peer.keepalive))
 		out.WriteString("\n")
 	}
-	return out.String()
+	return out.Bytes()
+}
+
+func writeKey(out *bytes.Buffer, key [32]byte) {
+	var encoded [hex.EncodedLen(32)]byte
+	hex.Encode(encoded[:], key[:])
+	_, _ = out.Write(encoded[:])
+	clear(encoded[:])
+}
+
+func (config *tunnelConfig) clearSecrets() {
+	clear(config.private[:])
+	clear(config.peer.presharedKey[:])
 }

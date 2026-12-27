@@ -7,15 +7,19 @@ the configured DNS server through the tunnel, and attempts a TCP connection to
 `1.1.1.1:443` through that same stack. It does not create a system tunnel
 device, install routes, or route Stremio Plus traffic.
 
-The program reads a local `wg-quick`-style config file. The default path is
+The program reads a local `wg-quick`-style config file through one file
+descriptor, rejects symlinks and non-regular files, and limits the read to
+64 KiB. The default path is
 `/data/StremioPlus/wg-probe.conf`; on a host, pass a different path using
 `-config`. Only one `[Peer]` section is supported. `Address`, numeric `DNS`,
 `PrivateKey`, `PublicKey`, `Endpoint`, and `AllowedIPs` are required.
 `PresharedKey`, `PersistentKeepalive`, and `MTU` are optional. Unsupported
-settings are rejected. The config is read into process memory and is not
-written by the program; the original file remains where the user placed it.
-Never put a real config in source control, send it in chat, or include it in
-diagnostic output.
+settings are rejected. The config is read into process memory and is not written by the program; the
+original file remains where the user placed it. The raw input buffer, parsed
+key arrays and UAPI byte buffer are cleared when possible, but Go and the
+WireGuard library may keep copies in memory until garbage collection or device
+shutdown; secure erasure cannot be guaranteed. Never put a real config in
+source control, send it in chat, or include it in diagnostic output.
 
 ## Host checks
 

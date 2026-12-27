@@ -6,12 +6,12 @@ import (
 )
 
 const testConfig = `[Interface]
-PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+PrivateKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=
 Address = 10.1.0.2/16
 DNS = 192.0.2.53, 203.0.113.53
 
 [Peer]
-PublicKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+PublicKey = AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=
 Endpoint = vpn.example.invalid:51820
 AllowedIPs = 0.0.0.0/0
 PersistentKeepalive = 25
@@ -22,7 +22,7 @@ func TestParseConfig(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if config.private == "" || config.peer.publicKey == "" {
+	if config.private == ([32]byte{}) || config.peer.publicKey == ([32]byte{}) {
 		t.Fatal("expected decoded keys")
 	}
 	if len(config.addresses) != 1 || config.addresses[0].String() != "10.1.0.2/16" {
@@ -43,10 +43,10 @@ func TestParseConfigRejectsUnsupportedAndInvalidValues(t *testing.T) {
 		edit func(string) string
 	}{
 		{"missing-key", func(s string) string {
-			return strings.Replace(s, "PrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\n", "", 1)
+			return strings.Replace(s, "PrivateKey = AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\n", "", 1)
 		}},
 		{"short-key", func(s string) string {
-			return strings.Replace(s, "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=", "AQ==", 1)
+			return strings.Replace(s, "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", "AQ==", 1)
 		}},
 		{"hostname-dns", func(s string) string { return strings.Replace(s, "192.0.2.53, 203.0.113.53", "dns.example", 1) }},
 		{"unknown-field", func(s string) string { return strings.Replace(s, "DNS =", "SearchDomain =", 1) }},
