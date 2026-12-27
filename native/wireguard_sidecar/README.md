@@ -73,6 +73,9 @@ effective, but this is not an outbound network boundary. Other DNS and socket
 APIs, native services such as `sceHttp`, operations already in flight, shared
 modules, and separate payloads are not covered by this check. Linker wrappers
 alone cannot intercept calls made inside shared modules or direct syscalls.
+Remote redirects cannot select the title's direct loopback exception, but
+other destinations still go through the tunnel and can reach services
+accessible there. Redirect filtering is not a general SSRF boundary.
 
 ## Host checks
 
