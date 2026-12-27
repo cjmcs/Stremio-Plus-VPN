@@ -63,14 +63,17 @@ func run(configPath string) error {
 		return fmt.Errorf("create userspace network stack: %w", err)
 	}
 	stage("userspace network stack created")
+	stage("creating WireGuard device")
 	wg := device.NewDevice(tunDevice, conn.NewDefaultBind(),
 		device.NewLogger(device.LogLevelSilent, ""))
+	stage("WireGuard device created")
 	defer func() {
 		stage("closing WireGuard device")
 		wg.Close()
 		stage("WireGuard device closed")
 	}()
 
+	stage("preparing WireGuard device configuration")
 	uapi := config.uapi()
 	stage("configuring WireGuard device")
 	err = wg.IpcSet(string(uapi))
