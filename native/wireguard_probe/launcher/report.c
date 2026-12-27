@@ -7,7 +7,9 @@
 #include <ps5/kernel.h>
 #include "report.h"
 
-#define DATA_DIR "/data/Stremio"
+#ifndef PROBE_LOG_DIR
+#define PROBE_LOG_DIR "/data/Stremio"
+#endif
 
 typedef struct {
   char unused[45];
@@ -21,7 +23,7 @@ report_capture_output(void) {
   struct stat st;
   int fd;
 
-  mkdir(DATA_DIR, 0755);
+  mkdir(PROBE_LOG_DIR, 0755);
   fd = open(LAUNCHER_LOG, O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK, 0600);
   if (fd < 0)
     return -1;
