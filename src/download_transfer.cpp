@@ -369,6 +369,9 @@ struct TransferTimings {
 struct CurlHandle {
 	CURL* handle = curl_easy_init();
 	curl_slist* headers = nullptr;
+	HttpRouting routing;
+	const std::atomic<bool>* cancel = nullptr;
+	bool loopback = false;
 	~CurlHandle() { if (handle) curl_easy_cleanup(handle); if (headers) curl_slist_free_all(headers); }
 	bool add(const std::string& value) {
 		curl_slist* next = curl_slist_append(headers, value.c_str());
@@ -389,17 +392,19 @@ bool request_headers(CurlHandle& curl, const Stream& stream) {
 }
 
 int cancel_curl(void* data, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
-	return static_cast<const std::atomic<bool>*>(data)->load() ? 1 : 0;
+	auto& curl = *static_cast<CurlHandle*>(data);
+	return (curl.cancel && curl.cancel->load()) || !curl.routing.valid(curl.loopback);
 }
 
 bool setup_curl(CurlHandle& curl, const std::string& url, const Stream& stream, const std::atomic<bool>& cancel) {
 	if (!curl.handle || !http_valid_url(url) || !request_headers(curl, stream)) return false;
+	curl.cancel = &cancel;
+	curl.loopback = http_loopback_url(url);
 	http_setup_handle(curl.handle);
 	curl_easy_setopt(curl.handle, CURLOPT_URL, url.c_str());
 	curl_easy_setopt(curl.handle, CURLOPT_FOLLOWLOCATION, 1L);
+	if (!curl.routing.setup(curl.handle, url)) return false;
 	curl_easy_setopt(curl.handle, CURLOPT_MAXREDIRS, 8L);
-	curl_easy_setopt(curl.handle, CURLOPT_PROTOCOLS_STR, "http,https");
-	curl_easy_setopt(curl.handle, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
 	curl_easy_setopt(curl.handle, CURLOPT_NOSIGNAL, 1L);
 	curl_easy_setopt(curl.handle, CURLOPT_CONNECTTIMEOUT, 20L);
 	curl_easy_setopt(curl.handle, CURLOPT_LOW_SPEED_LIMIT, 1L);
@@ -411,7 +416,7 @@ bool setup_curl(CurlHandle& curl, const std::string& url, const Stream& stream, 
 	curl_easy_setopt(curl.handle, CURLOPT_BUFFERSIZE, 256L << 10);
 	curl_easy_setopt(curl.handle, CURLOPT_NOPROGRESS, 0L);
 	curl_easy_setopt(curl.handle, CURLOPT_XFERINFOFUNCTION, cancel_curl);
-	curl_easy_setopt(curl.handle, CURLOPT_XFERINFODATA, &cancel);
+	curl_easy_setopt(curl.handle, CURLOPT_XFERINFODATA, &curl);
 	if (!http_ca_bundle().empty()) curl_easy_setopt(curl.handle, CURLOPT_CAINFO, http_ca_bundle().c_str());
 	return true;
 }
@@ -515,6 +520,7 @@ struct HttpDownload {
 	const DownloadTransferRequest& request;
 	const std::atomic<bool>& cancel;
 	Reporter reporter;
+	HttpRouting routing;
 	File file;
 	ResponseHeaders headers;
 	json saved = json::object();
@@ -606,7 +612,7 @@ struct HttpDownload {
 	}
 	static int progress_cb(void* opaque, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
 		auto& self = *static_cast<HttpDownload*>(opaque);
-		if (self.cancel.load()) return 1;
+		if (self.cancel.load() || !self.routing.valid(http_loopback_url(self.request.stream.url))) return 1;
 		if (self.ready) self.reporter.heartbeat();
 		return 0;
 	}
@@ -614,7 +620,7 @@ struct HttpDownload {
 		auto& self = *static_cast<HttpDownload*>(opaque);
 		if (size && n > SIZE_MAX / size) return 0;
 		const size_t bytes = size * n;
-		if (self.cancel.load()) return 0;
+		if (self.cancel.load() || !self.routing.valid(http_loopback_url(self.request.stream.url))) return 0;
 		if (!self.ready) return self.headers.status >= 300 && self.headers.status < 400 ? bytes : 0;
 		if (self.done == 0 && bytes >= 7 && (std::memcmp(data, "#EXTM3U", 7) == 0 || (bytes >= 10 && std::memcmp(data, "\xEF\xBB\xBF#EXTM3U", 10) == 0))) { self.hls = true; return 0; }
 		if (bytes > uint64_t(self.total - self.done) || (self.response_expected >= 0 && bytes > uint64_t(self.response_expected - self.response_bytes))) { self.error = "The source sent more bytes than its declared file length"; return 0; }
@@ -632,12 +638,14 @@ struct HttpDownload {
 	}
 };
 
-DownloadTransferResult transfer_hls(const DownloadTransferRequest&, const DownloadProgressCallback&, const std::atomic<bool>&);
+DownloadTransferResult transfer_hls(const DownloadTransferRequest&, const DownloadProgressCallback&, const std::atomic<bool>&, const HttpRouting&);
 
 DownloadTransferResult transfer_http(const DownloadTransferRequest& request, const DownloadProgressCallback& progress, const std::atomic<bool>& cancel) {
 	if (!http_valid_url(request.stream.url)) return {DownloadTransferStatus::Unsupported, "This source has no direct HTTP or HTTPS media URL"};
-	if (hls_url(request.stream.url)) return transfer_hls(request, progress, cancel);
+	HttpRouting routing;
+	if (hls_url(request.stream.url)) return transfer_hls(request, progress, cancel, routing);
 	HttpDownload run{request, cancel, Reporter{progress}};
+	run.routing = routing;
 	run.identity = source_identity(request.stream);
 	if (run.identity.empty()) return {DownloadTransferStatus::Error, "Could not identify the download source"};
 	run.file.fd = ::open(request.partial_path.c_str(), O_RDWR | O_CREAT | O_NOFOLLOW, 0600);
@@ -659,6 +667,7 @@ DownloadTransferResult transfer_http(const DownloadTransferRequest& request, con
 	for (int attempt = 0; attempt < 128; ++attempt) {
 		if (cancel.load()) return {DownloadTransferStatus::Cancelled, {}, run.extension, run.done, run.total};
 		CurlHandle curl;
+		curl.routing = run.routing;
 		if (!setup_curl(curl, request.stream.url, request.stream, cancel)) return {DownloadTransferStatus::Error, "Could not initialize the download connection"};
 		run.requested = run.done; run.response_bytes = 0; run.response_expected = -1; run.headers = {}; run.ready = false; run.restart = false; run.verified_existing = false;
 		std::string range;
@@ -676,7 +685,7 @@ DownloadTransferResult transfer_http(const DownloadTransferRequest& request, con
 		curl_easy_setopt(curl.handle, CURLOPT_XFERINFOFUNCTION, HttpDownload::progress_cb);
 		curl_easy_setopt(curl.handle, CURLOPT_XFERINFODATA, &run);
 		const CURLcode result = curl_easy_perform(curl.handle);
-		if (run.hls) { run.file.close(); return transfer_hls(request, progress, cancel); }
+		if (run.hls) { run.file.close(); return transfer_hls(request, progress, cancel, run.routing); }
 		if (run.storage_error || (run.ready && !run.checkpoint()))
 			return {DownloadTransferStatus::Error, run.error, run.extension, run.done, run.total, run.storage_error};
 		if (cancel.load()) return {DownloadTransferStatus::Cancelled, {}, run.extension, run.done, run.total};
@@ -1027,6 +1036,7 @@ std::map<std::string, std::string> attributes(const std::string& line) {
 }
 
 struct HlsSet {
+	HttpRouting routing;
 	std::map<std::string, std::shared_ptr<const std::string>> snapshots;
 	std::set<std::string> active;
 	std::string root_url, error;
@@ -1039,6 +1049,7 @@ struct HlsSet {
 		if (snapshots.count(url)) return true;
 		if (depth > 4 || snapshots.size() >= 96 || bytes >= kManifestSetLimit) { error = "This HLS playlist is too complex for an offline download"; return false; }
 		CurlHandle curl;
+		curl.routing = routing;
 		if (!setup_curl(curl, url, stream, cancel)) { error = "Could not open the HLS playlist"; status = DownloadTransferStatus::Error; return false; }
 		ManifestFetch fetch;
 		curl_easy_setopt(curl.handle, CURLOPT_HTTPHEADER, curl.headers);
@@ -1148,7 +1159,7 @@ struct HlsHooks : NetStream::IoHooks {
 	static HlsHooks& of(AVFormatContext* context) { return *static_cast<HlsHooks*>(static_cast<NetStream::IoHooks*>(context->opaque)); }
 	static int open(AVFormatContext* context, AVIOContext** pb, const char* url, int flags, AVDictionary** options) {
 		auto& self = of(context);
-		if ((flags & AVIO_FLAG_WRITE) || !url || !http_valid_url(url)) { self.failed = true; return AVERROR(EACCES); }
+		if (!url || !self.manifests->routing.valid(http_loopback_url(url)) || (flags & AVIO_FLAG_WRITE) || !http_valid_url(url)) { self.failed = true; return AVERROR(EACCES); }
 		const auto found = self.manifests->snapshots.find(url);
 		if (found != self.manifests->snapshots.end()) { *pb = MemoryInput::open(found->second); if (!*pb) self.failed = true; return *pb ? 0 : AVERROR(ENOMEM); }
 		const int result = self.network_open(context, pb, url, flags, options);
@@ -1205,8 +1216,9 @@ struct OutputIo {
 	}
 };
 
-DownloadTransferResult transfer_hls(const DownloadTransferRequest& request, const DownloadProgressCallback& progress, const std::atomic<bool>& cancel) {
+DownloadTransferResult transfer_hls(const DownloadTransferRequest& request, const DownloadProgressCallback& progress, const std::atomic<bool>& cancel, const HttpRouting& routing) {
 	HlsSet manifests;
+	manifests.routing = routing;
 	Reporter reporter{progress}; reporter.emit(0, -1, true);
 	if (!manifests.collect(request.stream.url, request.stream, cancel)) return {manifests.status, manifests.error, ".mkv"};
 	if (cancel.load()) return {DownloadTransferStatus::Cancelled, {}, ".mkv"};
@@ -1223,6 +1235,7 @@ DownloadTransferResult transfer_hls(const DownloadTransferRequest& request, cons
 		return {DownloadTransferStatus::Error, disk_error(code, "Could not save the HLS download checkpoint"), ".mkv", 0, -1, code};
 	}
 	HlsHooks hooks; hooks.manifests = &manifests; hooks.headers = request.stream.request_headers; hooks.abort = &cancel;
+	hooks.routing = manifests.routing;
 	AVFormatContext* input = avformat_alloc_context();
 	AVFormatContext* output = nullptr;
 	AVIOContext* main_io = nullptr;
@@ -1244,7 +1257,12 @@ DownloadTransferResult transfer_hls(const DownloadTransferRequest& request, cons
 		return DownloadTransferResult{cancel.load() ? DownloadTransferStatus::Cancelled : status, cancel.load() ? "" : message, ".mkv", writer.length, -1};
 	};
 	if (!input) return fail(DownloadTransferStatus::Error, "Could not allocate the HLS reader");
-	input->interrupt_callback = {[](void* value) { return static_cast<const std::atomic<bool>*>(value)->load() ? 1 : 0; }, const_cast<std::atomic<bool>*>(&cancel)};
+	const bool loopback = http_loopback_url(request.stream.url);
+	struct HlsInterrupt { const std::atomic<bool>* cancel; const HttpRouting* routing; bool loopback; } interrupt{&cancel, &manifests.routing, loopback};
+	input->interrupt_callback = {[](void* value) {
+		auto& state = *static_cast<HlsInterrupt*>(value);
+		return state.cancel->load() || !state.routing->valid(state.loopback) ? 1 : 0;
+	}, &interrupt};
 	input->probesize = 5 << 20; input->max_analyze_duration = 5 * AV_TIME_BASE;
 	NetStream::install(input, &hooks);
 	hooks.network_open = input->io_open; hooks.network_close = input->io_close2;
@@ -1255,12 +1273,14 @@ DownloadTransferResult transfer_hls(const DownloadTransferRequest& request, cons
 	AVDictionary* options = nullptr;
 	av_dict_set(&options, "http_persistent", "0", 0); av_dict_set(&options, "http_multiple", "0", 0);
 	av_dict_set(&options, "allowed_extensions", "ALL", 0);
-	av_dict_set(&options, "protocol_whitelist", "http,https,tcp,tls", 0);
+	// The HLS hook provides HTTP(S); FFmpeg itself must never open network
+	// protocols, including from nested demuxers.
+	av_dict_set(&options, "protocol_whitelist", manifests.routing.vpn ? "file" : "http,https,tcp,tls", 0);
 	const AVInputFormat* format = av_find_input_format("hls");
 	int result = format ? avformat_open_input(&input, manifests.root_url.c_str(), format, &options) : AVERROR_DEMUXER_NOT_FOUND;
 	av_dict_free(&options);
 	if (result < 0 || !input) return fail(DownloadTransferStatus::Error, "Could not open this HLS video");
-	if (avformat_find_stream_info(input, nullptr) < 0 || hooks.failed || cancel.load()) return fail(DownloadTransferStatus::Error, "Could not read all HLS media tracks");
+	if (avformat_find_stream_info(input, nullptr) < 0 || hooks.failed || cancel.load() || !manifests.routing.valid(loopback)) return fail(DownloadTransferStatus::Error, "Could not read all HLS media tracks");
 	int best_video = -1;
 	int64_t best_area = -1;
 	for (unsigned i = 0; i < input->nb_streams; ++i) {
@@ -1307,7 +1327,7 @@ DownloadTransferResult transfer_hls(const DownloadTransferRequest& request, cons
 	if (!packet) return fail(DownloadTransferStatus::Error, "Could not allocate the HLS packet buffer");
 	double first_time = std::numeric_limits<double>::infinity(), last_time = -std::numeric_limits<double>::infinity();
 	int64_t packets = 0;
-	while (!cancel.load() && (result = av_read_frame(input, packet)) >= 0) {
+	while (!cancel.load() && manifests.routing.valid(loopback) && (result = av_read_frame(input, packet)) >= 0) {
 		const int stream = packet->stream_index;
 		if (stream < 0 || size_t(stream) >= mapping.size() || mapping[size_t(stream)] < 0) { av_packet_unref(packet); continue; }
 		const AVStream* from = input->streams[stream];
@@ -1326,6 +1346,7 @@ DownloadTransferResult transfer_hls(const DownloadTransferRequest& request, cons
 		if (hooks.failed) return fail(DownloadTransferStatus::Error, "An HLS segment could not be downloaded completely");
 	}
 	if (cancel.load()) return fail(DownloadTransferStatus::Cancelled, {});
+	if (!manifests.routing.valid(loopback)) return fail(DownloadTransferStatus::Error, "VPN routing unavailable");
 	if (result != AVERROR_EOF || packets == 0 || hooks.failed || writer.failed) return fail(DownloadTransferStatus::Error, "The HLS download ended before every segment was saved");
 	// Closing the input also checks the final segment's transport result. HLS
 	// demuxers may otherwise skip a missing segment and still report ordinary EOF.

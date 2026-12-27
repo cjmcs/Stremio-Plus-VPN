@@ -45,11 +45,13 @@ int64_t seek_cb(void* opaque, int64_t offset, int whence) {
 	return static_cast<NetStream*>(opaque)->seek(offset, whence);
 }
 
-bool is_http(const char* url) { return !strncmp(url, "http://", 7) || !strncmp(url, "https://", 8); }
-
 int io_open_cb(AVFormatContext* s, AVIOContext** pb, const char* url, int flags, AVDictionary** options) {
 	auto* hooks = static_cast<NetStream::IoHooks*>(s->opaque);
-	if ((flags & AVIO_FLAG_WRITE) || !is_http(url)) return hooks->default_open(s, pb, url, flags, options);
+	if (!hooks->routing.valid(url && http_loopback_url(url))) return AVERROR(EACCES);
+	if (!url || (flags & AVIO_FLAG_WRITE) || !http_valid_url(url)) {
+		if (hooks->routing.vpn) return AVERROR(EACCES);
+		return hooks->default_open(s, pb, url, flags, options);
+	}
 	std::string err;
 	*pb = NetStream::open_avio(url, hooks->headers, hooks->abort, &err);
 	if (!*pb) {
@@ -90,7 +92,7 @@ int io_close_cb(AVFormatContext* s, AVIOContext* pb) {
 
 NetStream::NetStream(const std::string& url, const std::vector<std::string>& headers, const std::atomic<bool>* abort,
                      bool parallel)
-    : url_(url), headers_(headers), abort_(abort), parallel_wanted_(parallel) {}
+    : url_(url), headers_(headers), abort_(abort), loopback_(http_loopback_url(url)), parallel_wanted_(parallel) {}
 
 NetStream::~NetStream() {
 	{
@@ -136,10 +138,14 @@ void NetStream::log_speed(int64_t bytes) {  // m_ held
 	speed_bytes_ = 0;
 }
 
-bool NetStream::stopped() const { return stop_ || (abort_ && abort_->load()); }
+bool NetStream::stopped() const { return stop_ || (abort_ && abort_->load()) || !routing_.valid(loopback_); }
 
 bool NetStream::start() {
 	std::unique_lock<std::mutex> lock(m_);
+	if (!routing_.valid(loopback_) || !http_valid_url(url_)) {
+		error_ = "VPN routing unavailable or invalid URL";
+		return false;
+	}
 	req_pos_ = 0;
 	gen_++;
 	thread_ = std::thread([this] { run(); });
@@ -266,7 +272,7 @@ void NetStream::worker() {
 		curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
 		curl_easy_setopt(c, CURLOPT_MAXREDIRS, 8L);
 		curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
-		curl_easy_setopt(c, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+		if (!loopback_) curl_easy_setopt(c, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
 		curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L);
 		curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
 		curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 120L);
@@ -280,7 +286,7 @@ void NetStream::worker() {
 			curl_easy_setopt(c, CURLOPT_CAINFO, http_ca_bundle().c_str());
 		http_setup_handle(c);
 		if (hdrs) curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
-		CURLcode rc = curl_easy_perform(c);
+		CURLcode rc = routing_.setup(c, url) ? curl_easy_perform(c) : CURLE_ABORTED_BY_CALLBACK;
 		long status = 0;
 		curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
 		if (hdrs) curl_slist_free_all(hdrs);
@@ -312,7 +318,7 @@ void NetStream::worker() {
 				                  : errbuf[0]    ? std::string(errbuf)
 				                                 : curl_easy_strerror(rc);
 				dlog("net: chunk %lld: %s (attempt %d)", (long long)pick, why.c_str(), slot.attempts);
-				if (slot.attempts >= kChunkAttempts || (status >= 400 && status < 500)) error_ = why;
+				if (slot.attempts >= kChunkAttempts || (status >= 300 && status < 500)) error_ = why;
 			}
 		}
 		cv_.notify_all();
@@ -323,6 +329,7 @@ void NetStream::worker() {
 
 int NetStream::read_parallel(std::unique_lock<std::mutex>& lock, uint8_t* buf, int n) {
 	for (;;) {
+		if (!routing_.valid(loopback_)) return AVERROR(EIO);
 		if (abort_ && abort_->load()) return AVERROR_EXIT;
 		if (pos_ >= size_) return AVERROR_EOF;
 		int64_t idx = pos_ / kChunk;
@@ -373,6 +380,12 @@ void NetStream::run() {
 
 bool NetStream::transfer(int64_t from, int gen) {
 	for (int attempt = 0;; attempt++) {
+		if (!routing_.valid(loopback_)) {
+			std::lock_guard<std::mutex> lock(m_);
+			error_ = "VPN routing unavailable";
+			cv_.notify_all();
+			return false;
+		}
 		CURL* c = curl_easy_init();
 		if (!c) {
 			std::lock_guard<std::mutex> lock(m_);
@@ -396,7 +409,7 @@ bool NetStream::transfer(int64_t from, int gen) {
 		curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
 		curl_easy_setopt(c, CURLOPT_MAXREDIRS, 8L);
 		curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
-		curl_easy_setopt(c, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+		if (!loopback_) curl_easy_setopt(c, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
 		curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 20L);
 		// A torrent with few seeders can go quiet for minutes; reconnect
 		// only after three minutes without any data.
@@ -420,7 +433,7 @@ bool NetStream::transfer(int64_t from, int gen) {
 			range_from_ = from;
 			cur_curl_ = c;
 		}
-		CURLcode rc = curl_easy_perform(c);
+		CURLcode rc = routing_.setup(c, url_) ? curl_easy_perform(c) : CURLE_ABORTED_BY_CALLBACK;
 		{
 			std::lock_guard<std::mutex> lock(m_);
 			cur_curl_ = nullptr;
@@ -432,12 +445,17 @@ bool NetStream::transfer(int64_t from, int gen) {
 
 		std::unique_lock<std::mutex> lock(m_);
 		if (stop_ || gen != gen_) return true;  // closed or seeked meanwhile
+		if (!routing_.valid(loopback_)) {
+			error_ = "VPN routing unavailable";
+			cv_.notify_all();
+			return false;
+		}
 		if (rc == CURLE_OK && status >= 200 && status < 300) {
 			eof_ = true;
 			cv_.notify_all();
 			return true;
 		}
-		if (status >= 400 && status < 500) {
+		if (status >= 300 && status < 500) {
 			error_ = "HTTP " + std::to_string(status);
 			dlog("net: %s -> %s", url_.c_str(), error_.c_str());
 			cv_.notify_all();
@@ -500,7 +518,7 @@ size_t NetStream::on_data(char* data, size_t size, size_t n, void* self) {
 	auto* s = static_cast<NetStream*>(self);
 	size_t len = size * n;
 	std::unique_lock<std::mutex> lock(s->m_);
-	if (s->stop_ || s->cur_gen_ != s->gen_) return 0;  // closed or seeked: abort this transfer
+	if (s->stopped() || s->cur_gen_ != s->gen_) return 0;  // closed or seeked: abort this transfer
 	if (!s->header_ok_) return size * n;               // a redirect's body
 	if (s->discard_ > 0) {
 		size_t drop = size_t(std::min<int64_t>(s->discard_, int64_t(len)));
@@ -511,10 +529,10 @@ size_t NetStream::on_data(char* data, size_t size, size_t n, void* self) {
 	}
 	// Read-ahead full: wait for the player to catch up.
 	while (s->buf_.size() - s->head_ >= kMaxBuffered) {
-		if (s->stop_ || s->cur_gen_ != s->gen_ || (s->abort_ && s->abort_->load())) return 0;
+		if (s->stopped() || s->cur_gen_ != s->gen_) return 0;
 		s->cv_.wait_for(lock, std::chrono::milliseconds(100));
 	}
-	if (s->cur_gen_ != s->gen_) return 0;
+	if (s->stopped() || s->cur_gen_ != s->gen_) return 0;
 	if (s->head_ > (4u << 20) && s->head_ * 2 > s->buf_.size()) {
 		s->buf_.erase(s->buf_.begin(), s->buf_.begin() + s->head_);
 		s->head_ = 0;
@@ -528,7 +546,7 @@ size_t NetStream::on_data(char* data, size_t size, size_t n, void* self) {
 int NetStream::on_progress(void* self, int64_t, int64_t, int64_t, int64_t) {
 	auto* s = static_cast<NetStream*>(self);
 	std::lock_guard<std::mutex> lock(s->m_);
-	return (s->stop_ || s->cur_gen_ != s->gen_ || (s->abort_ && s->abort_->load())) ? 1 : 0;
+	return (s->stopped() || s->cur_gen_ != s->gen_) ? 1 : 0;
 }
 
 // ---------------------------------------------------------------------------
@@ -536,8 +554,10 @@ int NetStream::on_progress(void* self, int64_t, int64_t, int64_t, int64_t) {
 
 int NetStream::read(uint8_t* buf, int n) {
 	std::unique_lock<std::mutex> lock(m_);
+	if (!routing_.valid(loopback_)) return AVERROR(EIO);
 	if (parallel_) return read_parallel(lock, buf, n);
 	for (;;) {
+		if (!routing_.valid(loopback_)) return AVERROR(EIO);
 		if (abort_ && abort_->load()) return AVERROR_EXIT;
 		size_t avail = buf_.size() - head_;
 		if (avail > 0) {
@@ -570,8 +590,9 @@ std::string NetStream::peek(size_t n) {
 		out.resize(got);
 		return out;
 	}
-	while (buf_.size() - head_ < n && error_.empty() && !eof_ && !(abort_ && abort_->load()))
+	while (buf_.size() - head_ < n && error_.empty() && !eof_ && routing_.valid(loopback_) && !(abort_ && abort_->load()))
 		cv_.wait_for(lock, std::chrono::milliseconds(100));
+	if (!routing_.valid(loopback_)) return {};
 	size_t k = std::min(n, buf_.size() - head_);
 	return std::string(reinterpret_cast<const char*>(buf_.data() + head_), k);
 }
@@ -585,6 +606,7 @@ NetStream* NetStream::of(AVIOContext* pb) { return is_ours(pb) ? static_cast<Net
 
 int64_t NetStream::seek(int64_t offset, int whence) {
 	std::unique_lock<std::mutex> lock(m_);
+	if (!routing_.valid(loopback_)) return AVERROR(EIO);
 	if (whence & AVSEEK_SIZE) return size_ >= 0 ? size_ : AVERROR(ENOSYS);
 	whence &= ~AVSEEK_FORCE;
 	int64_t target;

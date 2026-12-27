@@ -1,5 +1,6 @@
 // Real disk worker with deterministic I/O gates. No external swarm is used.
 #include "../src/torrent/engine.cpp"
+#include "torrent_vpn_stub.h"
 
 #include <chrono>
 #include <filesystem>

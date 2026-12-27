@@ -2,6 +2,7 @@
 // Including this implementation makes its internal Torrent/refresh_wanted
 // available in one test translation unit; the algorithm is not reimplemented.
 #include "../src/torrent/engine.cpp"
+#include "torrent_vpn_stub.h"
 
 #include <iostream>
 #include <future>

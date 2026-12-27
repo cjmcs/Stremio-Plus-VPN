@@ -11,6 +11,7 @@
 #include "display_output.h"
 #include "http.h"
 #include "ui_language.h"
+#include "vpn.h"
 #include "tasks.h"
 #include "torrent/engine.h"
 
@@ -61,6 +62,7 @@ bool App::init(const std::string& base_dir, const std::string& data_dir, bool of
 
 	system_ui_language_ = platform_ui_language();
 	load_settings();
+	vpn::configure(!offline_ && settings_.vpn_enabled, data_dir_, base_dir_);
 	load_progress();
 	// Keep the old download directory in the inventory when selecting another
 	// volume. The registry in appdata records every previously used directory.
@@ -197,6 +199,7 @@ void App::load_settings() {
         settings_.controller_ambient_light = jbool(j, "controller_ambient_light", true);
         settings_.hdr_output = jbool(j, "hdr_output", true);
         settings_.diagnostics_server = jbool(j, "diagnostics_server", false);
+        settings_.vpn_enabled = jbool(j, "vpn_enabled", false);
 
 		const json& ex = jobj(j, "extra_addons");
 		if (ex.is_array())
@@ -259,7 +262,7 @@ void App::save_settings() {
 void App::flush_settings(bool synchronous) {
     if (offline_ || (!synchronous && (!settings_pending_ || settings_writing_))) return;
     json j = {
-        {"schema_version", 7}, {"server_url", settings_.server_url},
+        {"schema_version", 8}, {"server_url", settings_.server_url},
         {"download_directory", settings_.download_directory},
         {"download_sort", settings_.download_sort},
         {"builtin_torrents", settings_.builtin_torrents},
@@ -279,6 +282,7 @@ void App::flush_settings(bool synchronous) {
         {"date_format", settings_.date_format}, {"date_components", settings_.date_components},
         {"controller_ambient_light", settings_.controller_ambient_light},
         {"hdr_output", settings_.hdr_output}, {"diagnostics_server", settings_.diagnostics_server},
+        {"vpn_enabled", settings_.vpn_enabled},
         {"subtitle_offset_ms", settings_.subtitle_offset_ms},
         {"display_output_mode", display_output_preference_name(settings_.display_resolution)},
 		{"display_refresh", settings_.display_refresh},
@@ -806,6 +810,8 @@ std::pair<std::string, std::string> App::ambient_artwork() const {
 void App::update() {
 	g_tasks.drain();
 	input_poll();
+	if (view == "settings" && vpn_status_display_ != vpn::status_text())
+		settings_refresh();
 	if (directory_picker_committing) directory_picker_tick();
 	double now = now_seconds();
 	if (!offline_ && signed_in() && now >= download_art_refresh_at_) {

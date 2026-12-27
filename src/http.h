@@ -25,6 +25,7 @@ HttpResponse http_post_json(const std::string& url, const std::string& body, lon
                             const std::atomic<bool>* cancel = nullptr, size_t max_body_bytes = 64u * 1024 * 1024);
 
 bool http_valid_url(const std::string& url);
+bool http_loopback_url(const std::string& url);
 // URL paths and queries can contain addon, Debrid and account credentials.
 std::string http_log_target(const std::string& url);
 
@@ -42,4 +43,12 @@ const std::string& http_ca_bundle();
 // What every curl handle needs on this platform (a CURL*). In the native PS5
 // app: sockets made non-blocking with the console's own option.
 void http_setup_handle(void* curl);
+
+struct HttpRouting {
+	uint64_t generation = 0;
+	bool vpn = false;
+	HttpRouting();
+	bool valid(bool loopback = false) const;
+	bool setup(void* curl, const std::string& url) const;
+};
 extern const char* kUserAgent;

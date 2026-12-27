@@ -21,6 +21,7 @@ extern "C" {
 #include "torrent/torrent_stream.h"
 #include "growing_file_stream.h"
 #include "util.h"
+#include "vpn.h"
 
 static const int kOutRate = 48000;
 static const int kOutBytesPerSec = kOutRate * 2 * 2;  // s16 stereo
@@ -238,7 +239,7 @@ int Player::interrupt_cb(void* opaque) {
 	// Only when the player is closed: the network input (NetStream) gives up
 	// by itself after two minutes without data. A time limit here was what
 	// cut slow torrents off ("Immediate exit requested").
-	return p->abort_ ? 1 : 0;
+	return p->abort_ || !p->io_hooks_.routing.valid(p->io_hooks_.loopback) ? 1 : 0;
 }
 
 double Player::to_sec(int64_t ts, double tb) const {
@@ -289,7 +290,16 @@ void Player::demux_thread() {
 }
 
 void Player::demux_run() {
+	io_hooks_.routing = HttpRouting{};
+	io_hooks_.loopback = http_loopback_url(opts_.url);
+	const bool vpn_mode = vpn::enabled();
+	const bool supported = opts_.growing_download || TorrentStream::is_url(opts_.url) ||
+	                       http_valid_url(opts_.url) || regular_local_file(opts_.url);
+	if (vpn_mode && !supported) { fail("This playback protocol is unavailable while VPN routing is enabled."); return; }
 	AVDictionary* dict = nullptr;
+	// All network I/O must use NetStream's io_open hook. Even a demuxer that
+	// bypasses the hook cannot open FFmpeg's own network protocols.
+	if (vpn_mode) av_dict_set(&dict, "protocol_whitelist", "file", 0);
 	av_dict_set(&dict, "user_agent", kUserAgent, 0);
 	if (!opts_.headers.empty()) av_dict_set(&dict, "headers", (join(opts_.headers, "\r\n") + "\r\n").c_str(), 0);
 	av_dict_set(&dict, "reconnect", "1", 0);
@@ -322,7 +332,7 @@ void Player::demux_run() {
 	dlog("player: opening %s", opts_.url.c_str());
 	bool torrent = TorrentStream::is_url(opts_.url);
 	const bool growing = bool(opts_.growing_download);
-	if (growing || torrent || starts_with(opts_.url, "http://") || starts_with(opts_.url, "https://")) {
+	if (growing || torrent || http_valid_url(opts_.url)) {
 		std::string err;
 		// A torrent from the built-in engine, or HTTP(S) through libcurl.
 		main_pb_ = growing ? GrowingFileStream::open_avio(opts_.growing_download, &abort_, &reposition_io_, &err)

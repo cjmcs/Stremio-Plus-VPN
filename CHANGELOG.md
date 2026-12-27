@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Add an experimental WireGuard sidecar and restart-required VPN setting.
+  PS5 VLC playback remains unavailable in VPN mode pending verification of
+  its network isolation, and VPN-mode HTTP redirects are not followed.
+  Sidecar launch and throughput still need console verification.
+
 ## 0.6.00 - 2026-11-03
 
 - Integrate PR #11 with additional decoder, rendering, audio and shutdown corrections.

@@ -120,6 +120,11 @@ make -C "$HERE/filesystem/helper" PS5_PAYLOAD_SDK="$SDK" OUTPUT="$B/sandbox-elev
 python3 "$HERE/filesystem/validate-helper.py" "$B/sandbox-elevator.elf"
 make -C "$HERE/download_writer/helper" PS5_PAYLOAD_SDK="$SDK" OUTPUT="$B/download-writer.elf"
 python3 "$HERE/filesystem/validate-helper.py" "$B/download-writer.elf"
+if [[ -n ${PS5_GO_ROOT:-} ]]; then
+    OUTPUT="$B/wireguard-sidecar.elf" bash "$HERE/wireguard_sidecar/build-ps5.sh"
+else
+    echo "Skipping WireGuard sidecar: PS5_GO_ROOT is not set"
+fi
 
 # Assemble separately; the previous output survives any compile/sign/asset error.
 APP=$(mktemp -d "$OUT/.$TITLE.assemble.XXXXXX")
@@ -132,6 +137,9 @@ sha256sum --check --strict "$B/vlc-dependencies.sha256"
 cp "$BP/runtime/libc.prx" "$APP/sce_module/libc.prx"
 cp "$B/sandbox-elevator.elf" "$APP/sandbox-elevator.elf"
 cp "$B/download-writer.elf" "$APP/download-writer.elf"
+if [[ -n ${PS5_GO_ROOT:-} ]]; then
+    cp "$B/wireguard-sidecar.elf" "$APP/wireguard-sidecar.elf"
+fi
 python3 - "$APP_FILES/sce_sys/param.json" "$APP/sce_sys/param.json" "$TITLE" "$NAME" <<'PY'
 import json, pathlib, sys
 data = json.loads(pathlib.Path(sys.argv[1]).read_text())

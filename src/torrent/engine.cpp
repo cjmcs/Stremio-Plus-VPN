@@ -28,6 +28,7 @@
 
 #include "../http.h"
 #include "../util.h"
+#include "../vpn.h"
 #include "bencode.h"
 
 #ifdef HAVE_DHT
@@ -226,7 +227,9 @@ struct Peer {
 	int fd = -1;
 	sockaddr_in addr{};
 	uint64_t key = 0;
-	enum State { Connecting, Handshaking, Active } state = Connecting;
+	enum State { Connecting, ProxyGreeting, ProxyConnect, Handshaking, Active } state = Connecting;
+	bool proxied = false;
+	uint64_t route_generation = 0;
 	double since = 0, last_data = 0, last_send = 0, choked_since = 0;
 	bool got_any = false;  // sent us at least one block
 	bool incoming = false;  // it connected to us: our handshake goes after theirs
@@ -421,6 +424,7 @@ struct Impl {
 	// DHT
 	int dht_fd = -1;
 	bool dht_ok = false;
+	std::atomic<uint64_t> dht_generation{0};
 	double dht_next = 0, dht_saved = 0;
 	uint8_t dht_id[20] = {};
 	std::mutex boot_m;
@@ -430,7 +434,7 @@ struct Impl {
 	// Incoming connections: peers behind a router can only reach us here,
 	// once the router forwards the port (UPnP, in a tracker thread).
 	int listen_fd = -1;
-	int listen_port = 0;
+	std::atomic<int> listen_port{0};
 	std::mutex upnp_m;
 	std::string upnp_control, upnp_service;  // to remove the mapping at exit
 	std::atomic<int> mapped_port{0};
@@ -457,6 +461,7 @@ SpeedLimits speed_limits() {
 
 void tracker_worker(std::shared_ptr<Torrent> t, int worker);
 void net_loop();
+void unmap_port();
 
 std::shared_ptr<Torrent> find_locked(const std::string& hex) {
 	for (auto& t : impl().torrents)
@@ -1607,7 +1612,44 @@ void prepare_peer_socket(int fd) {
 		     rcv, actual_result == 0 ? actual : -1, buffer_error, actual_result == 0);
 }
 
+// Only numeric proxy addresses are accepted here: resolving a proxy hostname on
+// the network thread could block it (and leak DNS outside the VPN).
+bool proxy_address(const std::string& url, sockaddr_in& address) {
+	size_t start = 0;
+	if (starts_with(url, "socks5://")) start = 9;
+	else if (starts_with(url, "socks5h://")) start = 10;
+	else return false;
+	const size_t colon = url.find(':', start);
+	if (colon == std::string::npos || colon == start || colon + 1 == url.size()) return false;
+	unsigned port = 0;
+	for (size_t i = colon + 1; i < url.size(); ++i) {
+		if (url[i] < '0' || url[i] > '9') return false;
+		port = port * 10 + unsigned(url[i] - '0');
+		if (port > 65535) return false;
+	}
+	address = {};
+	address.sin_family = AF_INET;
+	address.sin_port = htons(uint16_t(port));
+	return port && inet_pton(AF_INET, url.substr(start, colon - start).c_str(), &address.sin_addr) == 1;
+}
+
+void connected_peer(Torrent* t, Peer* p, double now) {
+	p->since = now;
+	if (p->proxied) {
+		p->state = Peer::ProxyGreeting;
+		p->out.assign("\x05\x01\x00", 3);
+	} else {
+		p->state = Peer::Handshaking;
+		send_handshake(t, p);
+	}
+}
+
 void connect_peer(Torrent* t, const sockaddr_in& a, double now) {
+	const uint64_t generation = vpn::routing_generation();
+	const bool use_proxy = vpn::enabled();
+	sockaddr_in target = a;
+	if (use_proxy && (!vpn::healthy() || !proxy_address(vpn::proxy_url(), target))) return;
+	if (generation != vpn::routing_generation()) return;
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0) return;
 	prepare_peer_socket(fd);
@@ -1615,13 +1657,20 @@ void connect_peer(Torrent* t, const sockaddr_in& a, double now) {
 	p->max_reqs = speed_limits().floor;
 	p->fd = fd;
 	p->addr = a;
+	p->proxied = use_proxy;
+	p->route_generation = generation;
 	p->key = addr_key(a);
 	p->since = now;
 	t->known[p->key].connected = true;
-	int r = connect(fd, reinterpret_cast<const sockaddr*>(&a), sizeof(a));
+	if (generation != vpn::routing_generation() || use_proxy != vpn::enabled() ||
+	    (use_proxy && !vpn::healthy())) {
+		close(fd);
+		t->known[p->key].connected = false;
+		return;
+	}
+	int r = connect(fd, reinterpret_cast<const sockaddr*>(&target), sizeof(target));
 	if (r == 0) {
-		p->state = Peer::Handshaking;
-		send_handshake(t, p.get());
+		connected_peer(t, p.get(), now);
 	} else if (errno == EINPROGRESS || errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR) {
 		p->state = Peer::Connecting;
 	} else {
@@ -1639,11 +1688,13 @@ void connect_peer(Torrent* t, const sockaddr_in& a, double now) {
 
 // The port peers can reach us on (told to trackers and the DHT).
 int announce_port() {
+	if (vpn::enabled()) return 0;
 	int p = impl().listen_port;
 	return p > 0 ? p : 6881;
 }
 
 void open_listener() {
+	if (vpn::enabled()) return;
 	Impl& I = impl();
 	int fd = socket(AF_INET, SOCK_STREAM, 0);
 	if (fd < 0) {
@@ -1672,13 +1723,20 @@ void open_listener() {
 
 // Peers that connected to us join the torrent being played (one at a time).
 void accept_peers(double now) {
+	if (vpn::enabled()) return;
+	const uint64_t generation = vpn::routing_generation();
 	Impl& I = impl();
 	for (int i = 0; i < 16; i++) {
+		if (vpn::enabled() || generation != vpn::routing_generation()) return;
 		if (i > 0 && !readable_now(I.listen_fd)) break;
 		sockaddr_in a{};
 		socklen_t len = sizeof(a);
 		int fd = accept(I.listen_fd, reinterpret_cast<sockaddr*>(&a), &len);
 		if (fd < 0) break;
+		if (vpn::enabled() || generation != vpn::routing_generation()) {
+			close(fd);
+			return;
+		}
 		Torrent* t = nullptr;
 		for (auto& x : I.torrents)
 			if (!x->stopped && !x->idle) t = x.get();
@@ -1695,6 +1753,7 @@ void accept_peers(double now) {
 		p->key = key;
 		p->since = now;
 		p->incoming = true;
+		p->route_generation = generation;
 		p->state = Peer::Handshaking;
 		t->known[key].connected = true;
 		static int logged = 0;
@@ -1704,19 +1763,21 @@ void accept_peers(double now) {
 }
 
 void on_writable(Torrent* t, Peer* p, double now) {
+	if (p->route_generation != vpn::routing_generation() || p->proxied != vpn::enabled() ||
+	    (p->proxied && !vpn::healthy())) {
+		drop_peer(t, p, "VPN route changed");
+		return;
+	}
 	if (p->state == Peer::Connecting) {
 		int err = 0;
 		socklen_t len = sizeof(err);
-		getsockopt(p->fd, SOL_SOCKET, SO_ERROR, &err, &len);
-		if (err) {
+		if (getsockopt(p->fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0 || err) {
 			static int logged = 0;
 			if (logged++ < 3) dlog("torrent: connect to %s failed (error %d)", addr_str(p->addr).c_str(), err);
 			drop_peer(t, p, "connect failed");
 			return;
 		}
-		p->state = Peer::Handshaking;
-		p->since = now;
-		send_handshake(t, p);
+		connected_peer(t, p, now);
 	}
 	for (int i = 0; !p->out.empty(); i++) {
 		if (i > 0) {  // as readable_now: never wait for room
@@ -1735,7 +1796,53 @@ void on_writable(Torrent* t, Peer* p, double now) {
 	}
 }
 
+void process_proxy_input(Torrent* t, Peer* p, double now) {
+	if (!p->out.empty()) {
+		drop_peer(t, p, "early proxy response");
+		return;
+	}
+	if (p->state == Peer::ProxyGreeting) {
+		if (p->in.size() < 2) return;
+		if (uint8_t(p->in[0]) != 5 || uint8_t(p->in[1]) != 0 || p->in.size() != 2) {
+			drop_peer(t, p, "proxy authentication failed");
+			return;
+		}
+		p->in.clear();
+		p->state = Peer::ProxyConnect;
+		p->out.assign("\x05\x01\x00\x01", 4);
+		p->out.append(reinterpret_cast<const char*>(&p->addr.sin_addr), 4);
+		p->out.append(reinterpret_cast<const char*>(&p->addr.sin_port), 2);
+		return;
+	}
+	if (p->in.size() < 4) return;
+	const auto* b = reinterpret_cast<const unsigned char*>(p->in.data());
+	if (b[0] != 5 || b[1] != 0 || b[2] != 0 || (b[3] != 1 && b[3] != 3 && b[3] != 4)) {
+		drop_peer(t, p, "proxy connect failed");
+		return;
+	}
+	size_t size = b[3] == 1 ? 10 : b[3] == 4 ? 22 : 0;
+	if (!size) {
+		if (p->in.size() < 5) return;
+		if (!b[4]) {
+			drop_peer(t, p, "invalid proxy address");
+			return;
+		}
+		size = 7 + b[4];
+	}
+	if (p->in.size() < size) return;
+	p->in.erase(0, size);
+	p->state = Peer::Handshaking;
+	p->since = now;
+	send_handshake(t, p);
+	process_input(t, p, now);
+}
+
 void on_readable(Torrent* t, Peer* p, double now) {
+	if (p->route_generation != vpn::routing_generation() || p->proxied != vpn::enabled() ||
+	    (p->proxied && !vpn::healthy())) {
+		drop_peer(t, p, "VPN route changed");
+		return;
+	}
 	char buf[64 * 1024];
 	for (size_t i = 0; i < kPeerReceiveBudget / sizeof(buf) && !p->dead; i++) {
 		if (i > 0 && !readable_now(p->fd)) break;
@@ -1749,11 +1856,15 @@ void on_readable(Torrent* t, Peer* p, double now) {
 		// A peer can send complete blocks and FIN in the same readiness
 		// batch. Admit the bytes already received before closing, otherwise
 		// every full-buffer recv preceding EOF is silently discarded.
-		process_input(t, p, now);
+		if (p->state == Peer::ProxyGreeting || p->state == Peer::ProxyConnect)
+			process_proxy_input(t, p, now);
+		else process_input(t, p, now);
 		if (!p->dead) drop_peer(t, p, n == 0 ? "closed" : "recv failed");
 		return;
 	}
-	process_input(t, p, now);
+	if (p->state == Peer::ProxyGreeting || p->state == Peer::ProxyConnect)
+		process_proxy_input(t, p, now);
+	else process_input(t, p, now);
 }
 
 void close_peer(Torrent* t, Peer* p, double now) {
@@ -1947,7 +2058,7 @@ void upkeep(Torrent* t, double now) {
 			if (now - p->since > kConnectTimeout) drop_peer(t, p, "connect timeout");
 			continue;
 		}
-		if (p->state == Peer::Handshaking) {
+		if (p->state == Peer::Handshaking || p->state == Peer::ProxyGreeting || p->state == Peer::ProxyConnect) {
 			connecting++;  // a handshake still owns a socket/connection-attempt slot
 			if (now - p->since > kHandshakeTimeout) drop_peer(t, p, "handshake timeout");
 			continue;
@@ -2106,7 +2217,9 @@ void dht_event(void* closure, int event, const unsigned char* info_hash, const v
 }
 
 void dht_start() {
+	if (vpn::enabled()) return;
 	Impl& I = impl();
+	I.dht_generation = vpn::routing_generation();
 	I.dht_fd = socket(AF_INET, SOCK_DGRAM, 0);
 	if (I.dht_fd < 0) {
 		dlog("dht: no UDP socket (errno %d)", errno);
@@ -2163,6 +2276,7 @@ void dht_save() {
 }
 
 void dht_poll(bool readable, double now) {
+	if (vpn::enabled()) return;
 	Impl& I = impl();
 	if (!I.dht_ok) return;
 	{
@@ -2212,8 +2326,11 @@ void dht_poll(bool readable, double now) {
 #endif
 
 void resolve_bootstrap() {
+	const uint64_t generation = vpn::routing_generation();
+	if (vpn::enabled()) return;
 	std::vector<sockaddr_in> found;
 	for (auto& h : kDhtBootstrap) {
+		if (vpn::enabled() || generation != vpn::routing_generation()) return;
 		addrinfo hints{}, *res = nullptr;
 		hints.ai_family = AF_INET;
 		hints.ai_socktype = SOCK_DGRAM;
@@ -2231,26 +2348,58 @@ void resolve_bootstrap() {
 
 void net_loop() {
 	Impl& I = impl();
-	{
-		std::lock_guard<std::mutex> lock(I.mu);
-#ifdef HAVE_DHT
-		dht_start();
-#endif
-	}
 	std::vector<pollfd> fds;
 	std::vector<std::pair<Torrent*, Peer*>> who;
 	double next_upkeep = 0;
+	bool listener_attempted = true;
+	uint64_t generation = vpn::routing_generation();
+#ifdef HAVE_DHT
+	bool dht_attempted = false;
+#endif
 	for (;;) {
 		fds.clear();
 		who.clear();
 		{
 			std::lock_guard<std::mutex> lock(I.mu);
 			if (I.quit) break;
+			const uint64_t current_generation = vpn::routing_generation();
+			const bool route_changed = generation != current_generation;
+			generation = current_generation;
+			if (route_changed || vpn::enabled()) {
+				listener_attempted = false;
+				if (I.listen_fd >= 0) close(I.listen_fd), I.listen_fd = -1;
+				I.listen_port = 0;
+				if (I.mapped_port.load()) unmap_port();
+#ifdef HAVE_DHT
+				dht_attempted = false;
+				if (I.dht_ok) {
+					dht_uninit();
+					I.dht_ok = false;
+				}
+#endif
+				if (I.dht_fd >= 0) close(I.dht_fd), I.dht_fd = -1;
+			} else {
+				if (I.listen_fd < 0 && !listener_attempted) {
+					listener_attempted = true;
+					open_listener();
+				}
+#ifdef HAVE_DHT
+				if (!dht_attempted) {
+					dht_attempted = true;
+					dht_start();
+				}
+#endif
+			}
 			if (I.dht_fd >= 0) fds.push_back({I.dht_fd, POLLIN, 0});
 			if (I.listen_fd >= 0) fds.push_back({I.listen_fd, POLLIN, 0});
 			for (auto& t : I.torrents)
 				for (auto& p : t->peers) {
 					if (p->dead || p->fd < 0) continue;
+					if (p->route_generation != vpn::routing_generation() || p->proxied != vpn::enabled() ||
+					    (p->proxied && !vpn::healthy())) {
+						drop_peer(t.get(), p.get(), "VPN route changed");
+						continue;
+					}
 					short ev = 0;
 					if (p->state == Peer::Connecting) ev = POLLOUT;
 					else ev = short(POLLIN | (p->out.empty() ? 0 : POLLOUT));
@@ -2387,12 +2536,14 @@ bool announce_http(Torrent* t, const std::string& url, bool first, std::vector<s
 	return true;
 }
 
-bool udp_exchange(Torrent* t, int fd, const std::string& req, std::string& resp, uint32_t tid) {
+bool udp_exchange(Torrent* t, int fd, const std::string& req, std::string& resp, uint32_t tid,
+                  uint64_t generation) {
 	for (int attempt = 0; attempt < 2; attempt++) {
+		if (vpn::enabled() || generation != vpn::routing_generation()) return false;
 		if (send(fd, req.data(), req.size(), 0) < 0) return false;
 		double until = now_seconds() + 4 + attempt * 4;
 		while (now_seconds() < until) {
-			if (t->stopped) return false;
+			if (t->stopped || vpn::enabled() || generation != vpn::routing_generation()) return false;
 			pollfd pf{fd, POLLIN, 0};
 			if (poll(&pf, 1, 250) <= 0) continue;
 			char buf[4096];
@@ -2407,6 +2558,8 @@ bool udp_exchange(Torrent* t, int fd, const std::string& req, std::string& resp,
 }
 
 bool announce_udp(Torrent* t, const std::string& url, bool first, std::vector<sockaddr_in>& peers, int* interval) {
+	const uint64_t generation = vpn::routing_generation();
+	if (vpn::enabled()) return false;
 	// udp://host:port[/announce]
 	std::string rest = url.substr(6);
 	size_t slash = rest.find('/');
@@ -2420,6 +2573,7 @@ bool announce_udp(Torrent* t, const std::string& url, bool first, std::vector<so
 	if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) return false;
 	sockaddr_in to = *reinterpret_cast<sockaddr_in*>(res->ai_addr);
 	freeaddrinfo(res);
+	if (vpn::enabled() || generation != vpn::routing_generation()) return false;
 	int fd = socket(AF_INET, SOCK_DGRAM, 0);
 	if (fd < 0) return false;
 	bool ok = false;
@@ -2431,7 +2585,7 @@ bool announce_udp(Torrent* t, const std::string& url, bool first, std::vector<so
 		put32(req, 0);  // connect
 		put32(req, tid);
 		std::string resp;
-		if (udp_exchange(t, fd, req, resp, tid) && resp.size() >= 16 && be32(resp.data()) == 0) {
+		if (udp_exchange(t, fd, req, resp, tid, generation) && resp.size() >= 16 && be32(resp.data()) == 0) {
 			std::string conn = resp.substr(8, 8);
 			random_bytes(&tid, 4);
 			uint32_t key;
@@ -2451,7 +2605,7 @@ bool announce_udp(Torrent* t, const std::string& url, bool first, std::vector<so
 			put32(req, 200);  // num want
 			int port = announce_port();
 			req += char(port >> 8), req += char(port & 0xff);
-			if (udp_exchange(t, fd, req, resp, tid) && resp.size() >= 20 && be32(resp.data()) == 1) {
+			if (udp_exchange(t, fd, req, resp, tid, generation) && resp.size() >= 20 && be32(resp.data()) == 1) {
 				*interval = int(be32(resp.data() + 8));
 				parse_compact(resp.substr(20), peers);
 				ok = true;
@@ -2466,6 +2620,8 @@ bool announce_udp(Torrent* t, const std::string& url, bool first, std::vector<so
 // peers behind their own routers can connect to us.
 void map_port() {
 #ifdef HAVE_UPNP
+	const uint64_t generation = vpn::routing_generation();
+	if (vpn::enabled()) return;
 	Impl& I = impl();
 	int port = I.listen_port;
 	if (!port) return;
@@ -2480,6 +2636,10 @@ void map_port() {
 	char lan[64] = "";
 	int r = UPNP_GetValidIGD(devs, &urls, &data, lan, sizeof(lan));
 	freeUPNPDevlist(devs);
+	if (vpn::enabled() || generation != vpn::routing_generation()) {
+		if (r) FreeUPNPUrls(&urls);
+		return;
+	}
 	if (r != 1) {
 		dlog("upnp: no usable router (%d); only outgoing connections", r);
 		if (r) FreeUPNPUrls(&urls);
@@ -2492,13 +2652,14 @@ void map_port() {
 	                              "Stremio Plus", "UDP", nullptr, "0");
 	dlog("upnp: port %d forwarded to %s: TCP %s, UDP %s", port, lan, tcp == 0 ? "ok" : strupnperror(tcp),
 	     udp == 0 ? "ok" : strupnperror(udp));
-	if (tcp == 0) {
+	if (tcp == 0 || udp == 0) {
 		std::lock_guard<std::mutex> lock(I.upnp_m);
 		I.upnp_control = urls.controlURL;
 		I.upnp_service = data.first.servicetype;
 		I.mapped_port = port;
 	}
 	FreeUPNPUrls(&urls);
+	if (vpn::enabled() || generation != vpn::routing_generation()) unmap_port();
 #endif
 }
 
@@ -2518,8 +2679,8 @@ void tracker_worker(std::shared_ptr<Torrent> t, int worker) {
 	Torrent* tp = t.get();
 	// One-time set-up, beside the first announces: the router mapping first
 	// (so the trackers get a port that works), the DHT's first nodes.
-	if (worker == 0 && !impl().map_started.exchange(true)) map_port();
-	if (worker == kTrackerThreads - 1 && !impl().boot_started.exchange(true)) resolve_bootstrap();
+	if (!vpn::enabled() && worker == 0 && !impl().map_started.exchange(true)) map_port();
+	if (!vpn::enabled() && worker == kTrackerThreads - 1 && !impl().boot_started.exchange(true)) resolve_bootstrap();
 	int round = 0;
 	while (!tp->stopped) {
 		const uint64_t discovery = tp->discovery_generation.load();
@@ -2531,6 +2692,7 @@ void tracker_worker(std::shared_ptr<Torrent> t, int worker) {
 		int min_interval = 0;
 		if (!tp->idle) {
 			for (size_t i = size_t(worker); i < list.size() && !tp->stopped; i += kTrackerThreads) {
+				if (vpn::enabled() && (!vpn::healthy() || starts_with(list[i], "udp://"))) continue;
 				std::vector<sockaddr_in> peers;
 				int interval = 0;
 				bool ok = starts_with(list[i], "udp://") ? announce_udp(tp, list[i], round == 0, peers, &interval)
@@ -2903,6 +3065,10 @@ int Engine::guess_file(const std::vector<FileInfo>& files, int season, int episo
 // What the dht library asks of its user.
 extern "C" {
 int dht_sendto(int sockfd, const void* buf, int len, int flags, const struct sockaddr* to, int tolen) {
+	if (vpn::enabled() || bt::impl().dht_generation != vpn::routing_generation()) {
+		errno = EACCES;
+		return -1;
+	}
 	return int(sendto(sockfd, buf, size_t(len), flags, to, socklen_t(tolen)));
 }
 int dht_blacklisted(const struct sockaddr* sa, int salen) {

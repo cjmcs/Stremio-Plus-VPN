@@ -220,6 +220,14 @@ The native build also compiles and packages `sandbox-elevator.elf` and
 ELF loader on port `9021`. These payloads are separate from the native
 application executable and are validated for the loader's ELF framing.
 
+Set `PS5_GO_ROOT` to the patched Go 1.27.1 toolchain used by
+`native/wireguard_probe` to also build and package `wireguard-sidecar.elf`
+beside `eboot.bin`. Without it the build prints a skip message and the VPN
+sidecar is not packaged. The Go runtime is not linked into the title.
+Install a local WireGuard configuration at `/data/Stremio/wg.conf`; never
+include it in the application package. See `native/wireguard_sidecar/README.md`
+for configuration requirements and limitations.
+
 ## Linux development build
 
 ```sh

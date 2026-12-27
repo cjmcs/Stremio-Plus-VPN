@@ -1,0 +1,89 @@
+# WireGuard sidecar
+
+This standalone Go process reads `/data/Stremio/wg.conf` on startup, creates
+an in-memory userspace WireGuard tunnel, and exposes a loopback-only health
+API and SOCKS5 proxy. The title does not upload or transmit the WireGuard
+configuration to the sidecar. The config file stays on the console and is
+never written or included in logs by this process.
+
+The config parser is a private copy of the parser in
+`native/wireguard_probe/config.go`: the probe is a separate `main` package and
+cannot be imported. It accepts one `[Interface]` and one `[Peer]`, numeric
+`DNS`, and requires the normal address, key, endpoint, and `AllowedIPs`
+settings. Only `AllowedIPs` with the IPv4 default route `0.0.0.0/0` are
+accepted for proxy use; split-tunnel configs are rejected with
+`split-tunnel configs unsupported`. An IPv4 interface address and IPv4 DNS
+server are also required. The config must be a regular file, not a symlink,
+have no group/world permissions (for example, mode `0600`), and be no larger
+than 64 KiB. Input and key buffers are cleared when possible, but Go and
+WireGuard may keep copies; guaranteed secure erasure is not possible.
+
+## API and proxy
+
+Defaults are:
+
+- Health and stop API: `http://127.0.0.1:9023`
+- SOCKS5: `socks5h://127.0.0.1:9022`
+- Config: `/data/Stremio/wg.conf`
+
+Only `GET /health` and `POST /stop` are provided. There is deliberately no
+configuration-upload endpoint. Health returns exactly three fields:
+`tunnel` is `"up"` only when the device is configured and its last handshake
+is no more than 180 seconds old; otherwise it is `"down"`. `handshake_age_s`
+is the age in whole seconds rounded up (`-1` means no completed handshake
+yet), and `connections` counts active SOCKS5 TCP control connections. Before
+configuration, for example, it returns
+`{"tunnel":"down","handshake_age_s":-1,"connections":0}`. `POST /stop`
+responds `204` and gracefully closes the proxy, tunnel, and process.
+`SIGINT` and `SIGTERM` do the same.
+
+The sidecar exits nonzero before opening its API if the local config cannot be
+opened securely, is invalid, or cannot start the WireGuard device.
+
+The SOCKS5 endpoint supports IPv4 TCP `CONNECT`; hostnames are resolved using
+the configured DNS through the tunnel, then dialed as numeric IPv4 addresses
+on the userspace network stack. IPv6 destinations and SOCKS5 `UDP ASSOCIATE`
+are rejected (`0x08` and `0x07`, respectively). This sidecar does not proxy
+UDP; consumers must disable UDP trackers, DHT, UPnP, and other UDP network
+paths while using it. TCP proxy streams close after two minutes without
+activity. The proxy is limited to 64 simultaneous clients and must remain
+loopback-only.
+
+To avoid a health-check bootstrap deadlock, the sidecar immediately performs
+a bounded five-second `example.com` DNS lookup through the configured tunnel
+after startup. It retries every ten seconds while the peer has no handshake
+or its last handshake is at least 120 seconds old, ahead of the 180-second
+health threshold. DNS results and configuration
+values are not logged. The health API reports age derived from actual
+WireGuard handshake timestamps, not merely success of the lookup.
+Generic `wireguard-sidecar: stage=...` markers aid startup/shutdown diagnosis;
+listener addresses, config values, and keys are not logged. Device shutdown is
+bounded to five seconds.
+
+## Host checks
+
+From this directory:
+
+```sh
+go test ./...
+go vet ./...
+go build -o wireguard-sidecar .
+```
+
+These checks validate host behavior only; they do not establish PS5 runtime
+compatibility, successful provider connectivity, or console network behavior.
+
+## PS5 build and launch
+
+`build-ps5.sh` produces `wireguard-sidecar.elf` using the PS5 Payload SDK and
+patched Go toolchain. Set `PS5_PAYLOAD_SDK` and `PS5_GO_ROOT`; the launcher
+sources are fetched at a pinned revision and SHA-256 verified. Build output and
+launcher sources stay under the repository's `build/wireguard-sidecar`
+directory.
+
+The native app may stream this ELF to the local loader on port 9021. The loaded
+process remains resident to serve health/proxy requests and reads
+`/data/Stremio/wg.conf` itself at startup. Place the config on the console
+before launch. The sidecar does not supervise itself or rewrite the config.
+On-device loader behavior, firmware compatibility, graceful loader teardown,
+WireGuard provider handshake, and torrent behavior require console validation.
