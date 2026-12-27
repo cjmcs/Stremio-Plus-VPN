@@ -48,6 +48,16 @@ The committed ELF is a test payload, not Stremio integration. It has not been
 validated on a PS5, and a successful build does not establish firmware 13.60
 compatibility.
 
+## Running the PS5 test
+
+Transfer `wireguard-probe.elf` and the config to the PS5 using a trusted local
+method. Before launching, place the config at
+`/data/StremioPlus/wg-probe.conf`; keep the file private because it contains
+your WireGuard private key. Start the ELF from Payload Manager. The test
+attempts a configured-DNS lookup and a TCP connection through the userspace
+tunnel, then exits; it does not route Stremio or torrent traffic. Remove the
+config from the console after testing. This payload has no iPhone upload page.
+
 The peer endpoint hostname must be resolved before WireGuard can contact the
 peer, so that initial lookup uses the platform resolver outside the tunnel.
 The configured DNS test and numeric TCP test run through the in-memory
