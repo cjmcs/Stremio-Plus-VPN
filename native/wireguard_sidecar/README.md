@@ -130,6 +130,15 @@ supported VPN-mode features:
 - Add focused host tests for each transport, then verify the native build and
   traffic paths on PS5 before claiming complete VPN coverage.
 
+The sidecar includes an experimental, dormant IPv4 netstack TCP listener with
+bounded sessions and tunnel-cancellation tests. It has no production caller,
+authenticated app handoff, provider mapping or readiness signal; it does not
+enable or advertise incoming peers. A provider-forwarded public TCP port and
+its tunnel-side mapping must be supplied and verified before enabling it.
+The host FFmpeg networking tests exercise nested media requests, but the
+native VLC playback block remains in place. These tests are not a PS5 network
+boundary or evidence that all media inputs are contained.
+
 Repository Issues are disabled, so this backlog is recorded here until an
 issue tracker is available.
 

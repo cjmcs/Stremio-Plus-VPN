@@ -7,10 +7,13 @@ extern "C" {
 }
 #include <atomic>
 #include <cassert>
+#include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace {
 std::atomic<bool> active{true}, ready{true};
@@ -22,6 +25,82 @@ bool enabled() { return active.load(); }
 bool healthy() { return ready.load(); }
 std::string proxy_url() { return proxy; }
 uint64_t routing_generation() { return generation.load(); }
+}
+
+namespace {
+struct OpenAttempt {
+	std::string url;
+	int result;
+};
+std::vector<OpenAttempt> open_attempts;
+int (*netstream_open)(AVFormatContext*, AVIOContext**, const char*, int, AVDictionary**) = nullptr;
+
+int record_open(AVFormatContext* format, AVIOContext** input, const char* url,
+                int flags, AVDictionary** options) {
+	const int result = netstream_open(format, input, url, flags, options);
+	open_attempts.push_back({url ? url : "", result});
+	return result;
+}
+
+void exercise_nested_demuxer(const std::string& url, const std::string& nested_url, int expected_result) {
+	NetStream::IoHooks hooks;
+	hooks.credential_origin = url;
+	AVFormatContext* format = avformat_alloc_context();
+	assert(format);
+	NetStream::install(format, &hooks);
+	netstream_open = format->io_open;
+	format->io_open = record_open;
+	open_attempts.clear();
+	std::string error;
+	AVIOContext* input = NetStream::open_avio(url, {}, nullptr, &error);
+	assert(input);
+	format->pb = input;
+	format->flags |= AVFMT_FLAG_CUSTOM_IO;
+	AVDictionary* options = nullptr;
+	av_dict_set(&options, "protocol_whitelist", "file", 0);
+	av_dict_set(&options, "http_persistent", "0", 0);
+	av_dict_set(&options, "http_multiple", "0", 0);
+	// Opening may fail once the deliberately tiny media payload is probed.
+	const int result = avformat_open_input(&format, url.c_str(), nullptr, &options);
+	av_dict_free(&options);
+	if (format) {
+		(void)avformat_find_stream_info(format, nullptr);
+		avformat_close_input(&format);
+	}
+	// With AVFMT_FLAG_CUSTOM_IO, both the open-failure and close paths leave
+	// the caller-owned input alive.
+	NetStream::close_avio(&input);
+	bool observed = false;
+	for (const auto& attempt : open_attempts) {
+		if (attempt.url == nested_url) {
+			observed = true;
+			assert(attempt.result == expected_result);
+		}
+	}
+	if (!observed)
+		std::fprintf(stderr, "No nested open for %s (manifest %s, open result %d, attempts %zu)\n",
+		             nested_url.c_str(), url.c_str(), result, open_attempts.size());
+	assert(observed);
+}
+
+void exercise_successful_close() {
+	const std::string url = "http://nonexistent.invalid/audio.wav";
+	NetStream::IoHooks hooks;
+	hooks.credential_origin = url;
+	AVFormatContext* format = avformat_alloc_context();
+	assert(format);
+	NetStream::install(format, &hooks);
+	std::string error;
+	AVIOContext* input = NetStream::open_avio(url, {}, nullptr, &error);
+	assert(input);
+	format->pb = input;
+	format->flags |= AVFMT_FLAG_CUSTOM_IO;
+	const AVInputFormat* wav = av_find_input_format("wav");
+	assert(wav);
+	assert(avformat_open_input(&format, url.c_str(), wav, nullptr) == 0);
+	avformat_close_input(&format);
+	NetStream::close_avio(&input);
+}
 }
 
 int main(int argc, char** argv) {
@@ -132,6 +211,24 @@ int main(int argc, char** argv) {
 	format->io_close2(format, nested);
 	nested = nullptr;
 	assert(format->io_open(format, &nested, (local + "/test").c_str(), AVIO_FLAG_READ, nullptr) < 0);
+	// Exercise real libavformat HLS and DASH demuxers. Their manifests are
+	// fetched through the main AVIOContext and their media requests re-enter
+	// io_open, where the VPN routing and protocol restrictions are applied.
+	exercise_nested_demuxer("http://nonexistent.invalid/hls.m3u8",
+	                       "http://nonexistent.invalid/segment.ts", 0);
+#if LIBAVFORMAT_VERSION_MAJOR >= 62
+	exercise_nested_demuxer("http://nonexistent.invalid/dash.mpd",
+	                       "http://nonexistent.invalid/segment.mp4", 0);
+#else
+	std::fprintf(stderr, "SKIP DASH: FFmpeg before 8 uses avio_open2 directly for DASH fragments\n");
+#endif
+	// A remote HLS playlist cannot redirect a nested segment request onto the
+	// local network, even though ordinary loopback playback is supported.
+	exercise_nested_demuxer("http://nonexistent.invalid/hls-redirect.m3u8",
+	                       "http://nonexistent.invalid/redirect-segment.ts", AVERROR(EIO));
+	exercise_nested_demuxer("http://nonexistent.invalid/hls-direct.m3u8",
+	                       local + "/direct-bypass.ts", AVERROR(EACCES));
+	exercise_successful_close();
 	++generation;
 	assert(io->read_packet(io->opaque, bytes, sizeof(bytes)) < 0);
 	assert(format->io_open(format, &nested, "http://nonexistent.invalid/test", AVIO_FLAG_READ, nullptr) < 0);

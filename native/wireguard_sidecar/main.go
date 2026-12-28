@@ -44,6 +44,7 @@ type tunnel struct {
 	mu          sync.RWMutex
 	device      *device.Device
 	net         *netstack.Net
+	inboundIP   netip.Addr
 	ctx         context.Context
 	cancel      context.CancelFunc
 	connections atomic.Int64
@@ -122,6 +123,12 @@ func (t *tunnel) replace(input []byte) error {
 	oldCancel := t.cancel
 	t.device = wg
 	t.net = tunnelNet
+	for _, address := range addresses {
+		if address.Is4() {
+			t.inboundIP = address
+			break
+		}
+	}
 	t.ctx = ctx
 	t.cancel = cancel
 	t.mu.Unlock()
@@ -141,6 +148,7 @@ func (t *tunnel) clear() {
 	oldCancel := t.cancel
 	t.device = nil
 	t.net = nil
+	t.inboundIP = netip.Addr{}
 	t.ctx = nil
 	t.cancel = nil
 	t.mu.Unlock()

@@ -4,6 +4,7 @@ import os
 import http.server
 from pathlib import Path
 import socketserver
+import struct
 import subprocess
 import tempfile
 import threading
@@ -11,6 +12,7 @@ import threading
 root = Path(__file__).resolve().parents[1]
 targets = []
 requests = []
+local_requests = []
 
 
 def receive(sock, size):
@@ -45,7 +47,46 @@ class Proxy(socketserver.BaseRequestHandler):
                     length = int(line.split(b":", 1)[1])
             request += receive(self.request, length)
             requests.append((host, request))
-            if b"GET /redirect-local " in request:
+            if b"GET /audio.wav " in request:
+                body = (b"RIFF" + struct.pack("<I", 38) + b"WAVEfmt "
+                        + struct.pack("<IHHIIHH", 16, 1, 1, 8000, 16000, 2, 16)
+                        + b"data" + struct.pack("<I", 2) + b"\x00\x00")
+                self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: audio/wav\r\n"
+                                     + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+            elif b"GET /hls.m3u8 " in request:
+                body = (b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nsegment.ts\n"
+                        b"#EXT-X-ENDLIST\n")
+                self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\n"
+                                     + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+            elif b"GET /hls-redirect.m3u8 " in request:
+                body = (b"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\nredirect-segment.ts\n"
+                        b"#EXT-X-ENDLIST\n")
+                self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\n"
+                                     + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+            elif b"GET /hls-direct.m3u8 " in request:
+                body = (f"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:1\n#EXTINF:1,\n"
+                        f"http://127.0.0.1:{self.server.local_port}/direct-bypass.ts\n"
+                        "#EXT-X-ENDLIST\n").encode()
+                self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl\r\n"
+                                     + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+            elif b"GET /dash.mpd " in request:
+                body = (b'<?xml version="1.0"?>\n'
+                        b'<MPD xmlns="urn:mpeg:dash:schema:mpd:2011" '
+                        b'profiles="urn:mpeg:dash:profile:isoff-on-demand:2011" type="static" '
+                        b'mediaPresentationDuration="PT1S" minBufferTime="PT1S">'
+                        b'<Period><AdaptationSet mimeType="video/mp4">'
+                        b'<Representation id="v" bandwidth="100000">'
+                        b'<BaseURL>segment.mp4</BaseURL>'
+                        b'</Representation></AdaptationSet></Period></MPD>')
+                self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/dash+xml\r\n"
+                                     + f"Content-Length: {len(body)}\r\n\r\n".encode() + body)
+            elif b"GET /redirect-segment.ts " in request:
+                self.request.sendall((f"HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:"
+                                      f"{self.server.local_port}/direct-bypass.ts\r\nContent-Length: 0\r\n\r\n").encode())
+            elif b"GET /segment.ts " in request or b"GET /segment.mp4 " in request:
+                self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+                                     b"Content-Length: 2\r\n\r\nok")
+            elif b"GET /redirect-local " in request:
                 self.request.sendall(("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:"
                                       + str(self.server.local_port) + "/test\r\nContent-Length: 0\r\n\r\n").encode())
             elif b"GET /redirect " in request:
@@ -84,6 +125,7 @@ class Local(http.server.BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        local_requests.append(self.path)
         if self.path == "/redirect":
             self.send_response(302)
             self.send_header("Location", "http://nonexistent.invalid/test")
@@ -102,6 +144,7 @@ class Local(http.server.BaseHTTPRequestHandler):
 with tempfile.TemporaryDirectory(prefix="http-vpn-test-", dir=root) as folder:
     binary = Path(folder) / "test"
     flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "libcurl", "libavformat", "libavutil"], text=True).split()
+    avformat_version = subprocess.check_output(["pkg-config", "--modversion", "libavformat"], text=True).strip()
     subprocess.run([os.environ.get("HOST_CXX", "c++"), "-std=c++17", "-pthread", "-I", str(root / "src"), "-I", str(root / "third_party"),
                     str(root / "tests/test_http_vpn.cpp"), str(root / "src/http.cpp"), str(root / "src/netstream.cpp"),
                     str(root / "src/util.cpp"), "-o", str(binary), *flags], check=True)
@@ -134,6 +177,14 @@ with tempfile.TemporaryDirectory(prefix="http-vpn-test-", dir=root) as folder:
     assert all(b"Authorization: Basic" not in req for host, req in requests if host == b"other.invalid")
     assert any(b"GET /post302-final " in req for _, req in requests)
     assert any(b"POST /post307-final " in req and req.endswith(b'{"v":1}') for _, req in requests)
+    paths = [request.split(b"\r\n", 1)[0].split(b" ")[1] for _, request in requests]
+    expected = [b"/hls.m3u8", b"/segment.ts", b"/hls-redirect.m3u8",
+                b"/redirect-segment.ts", b"/hls-direct.m3u8"]
+    if int(avformat_version.split(".")[0]) >= 62:
+        expected += [b"/dash.mpd", b"/segment.mp4"]
+    for path in expected:
+        assert path in paths, (path, paths)
+    assert "/direct-bypass.ts" not in local_requests, local_requests
     loop_count = sum(b"GET /loop " in req for _, req in requests)
     assert loop_count == 9, loop_count
 print("HTTP VPN routing tests passed")
