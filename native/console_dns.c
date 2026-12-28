@@ -3,6 +3,7 @@
 
 #include <arpa/inet.h>
 #include <netdb.h>
+#include <sys/socket.h>
 
 extern int vpn_native_dns_blocked(void);
 extern int sceNetPoolCreate(const char *name, int size, int flags);

@@ -228,8 +228,8 @@ Install a local WireGuard configuration at `/data/Stremio/wg.conf`; never
 include it in the application package. See `native/wireguard_sidecar/README.md`
 for configuration requirements and limitations.
 
-For the current PS5 VPN/VLC dependency checkpoint, including verified archive
-hashes and the dependency setup blocker, see
+For the PS5 VPN/VLC dependency checkpoint, including verified source mirrors
+for archives whose official hosts are unreachable and the patched Go setup, see
 [`docs/PS5-VPN-DEPENDENCIES.md`](docs/PS5-VPN-DEPENDENCIES.md).
 
 ## Linux development build
