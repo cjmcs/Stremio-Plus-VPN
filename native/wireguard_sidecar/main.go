@@ -40,12 +40,41 @@ type tunnel struct {
 	net         *netstack.Net
 	cancel      context.CancelFunc
 	connections atomic.Int64
+	accepted    atomic.Uint64
+	rejected    atomic.Uint64
+	connected   atomic.Uint64
+	dialFailed  atomic.Uint64
+	bytesSent   atomic.Uint64
+	bytesRecv   atomic.Uint64
 }
 
 type healthStatus struct {
 	Tunnel        string `json:"tunnel"`
 	HandshakeAgeS int64  `json:"handshake_age_s"`
 	Connections   int64  `json:"connections"`
+	ProxyListen   string `json:"proxy_listen"`
+}
+
+type proxyStats struct {
+	ConnectionsActive   int64  `json:"connections_active"`
+	ConnectionsTotal    uint64 `json:"connections_total"`
+	ConnectionsRejected uint64 `json:"connections_rejected"`
+	ConnectSuccesses    uint64 `json:"connect_successes"`
+	DialFailures        uint64 `json:"dial_failures"`
+	BytesIn             uint64 `json:"bytes_in"`
+	BytesOut            uint64 `json:"bytes_out"`
+}
+
+func (t *tunnel) stats() proxyStats {
+	return proxyStats{
+		ConnectionsActive:   t.connections.Load(),
+		ConnectionsTotal:    t.accepted.Load(),
+		ConnectionsRejected: t.rejected.Load(),
+		ConnectSuccesses:    t.connected.Load(),
+		DialFailures:        t.dialFailed.Load(),
+		BytesIn:             t.bytesSent.Load(),
+		BytesOut:            t.bytesRecv.Load(),
+	}
 }
 
 func (t *tunnel) status() healthStatus {
@@ -288,6 +317,10 @@ func needsHandshakeProbe(lastHandshake, now time.Time) bool {
 }
 
 func relayTCPWithIdleTimeout(client, upstream net.Conn, clientReader io.Reader, idleTimeout time.Duration) {
+	relayTCPWithStats(client, upstream, clientReader, idleTimeout, nil)
+}
+
+func relayTCPWithStats(client, upstream net.Conn, clientReader io.Reader, idleTimeout time.Duration, stats *tunnel) {
 	var deadlinesMu sync.Mutex
 	setDeadlines := func() {
 		deadlinesMu.Lock()
@@ -298,8 +331,8 @@ func relayTCPWithIdleTimeout(client, upstream net.Conn, clientReader io.Reader, 
 	}
 	setDeadlines()
 	done := make(chan error, 2)
-	copyDirection := func(destination net.Conn, source io.Reader) {
-		_, err := io.Copy(activityWriter{destination: destination, refresh: setDeadlines}, source)
+	copyDirection := func(destination net.Conn, source io.Reader, counter *atomic.Uint64) {
+		_, err := io.Copy(activityWriter{destination: destination, refresh: setDeadlines, counter: counter}, source)
 		if err == nil {
 			if halfCloser, ok := destination.(interface{ CloseWrite() error }); ok {
 				err = halfCloser.CloseWrite()
@@ -309,8 +342,12 @@ func relayTCPWithIdleTimeout(client, upstream net.Conn, clientReader io.Reader, 
 		}
 		done <- err
 	}
-	go copyDirection(upstream, clientReader)
-	go copyDirection(client, upstream)
+	var sent, received *atomic.Uint64
+	if stats != nil {
+		sent, received = &stats.bytesSent, &stats.bytesRecv
+	}
+	go copyDirection(upstream, clientReader, sent)
+	go copyDirection(client, upstream, received)
 	if err := <-done; err != nil {
 		_ = client.Close()
 		_ = upstream.Close()
@@ -323,23 +360,36 @@ func relayTCPWithIdleTimeout(client, upstream net.Conn, clientReader io.Reader, 
 type activityWriter struct {
 	destination net.Conn
 	refresh     func()
+	counter     *atomic.Uint64
 }
 
 func (writer activityWriter) Write(data []byte) (int, error) {
 	writer.refresh()
-	return writer.destination.Write(data)
+	n, err := writer.destination.Write(data)
+	if writer.counter != nil {
+		writer.counter.Add(uint64(n))
+	}
+	return n, err
 }
 
 type api struct {
-	tunnel *tunnel
-	stop   chan struct{}
-	once   sync.Once
+	tunnel      *tunnel
+	stop        chan struct{}
+	once        sync.Once
+	proxyListen string
 }
 
 func (a *api) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/health" && r.Method == http.MethodGet:
-		writeJSON(w, http.StatusOK, a.tunnel.status())
+		status := a.tunnel.status()
+		status.ProxyListen = a.proxyListen
+		writeJSON(w, http.StatusOK, status)
+	case r.URL.Path == "/stats" && r.Method == http.MethodGet:
+		writeJSON(w, http.StatusOK, a.tunnel.stats())
+	case r.URL.Path == "/stats":
+		w.Header().Set("Allow", "GET")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 	case r.URL.Path == "/stop" && r.Method == http.MethodPost:
 		w.WriteHeader(http.StatusNoContent)
 		a.once.Do(func() { close(a.stop) })
@@ -457,6 +507,7 @@ func runSOCKS5WithDialer(listener net.Listener, activeTunnel *tunnel, dialer tcp
 			clients[client] = struct{}{}
 			clientsMu.Unlock()
 			activeTunnel.connections.Add(1)
+			activeTunnel.accepted.Add(1)
 			clientsWG.Add(1)
 			go func() {
 				defer func() { <-permits }()
@@ -467,9 +518,10 @@ func runSOCKS5WithDialer(listener net.Listener, activeTunnel *tunnel, dialer tcp
 					delete(clients, client)
 					clientsMu.Unlock()
 				}()
-				serveSOCKS5(ctx, client, dialer)
+				serveSOCKS5WithStats(ctx, client, dialer, activeTunnel)
 			}()
 		default:
+			activeTunnel.rejected.Add(1)
 			_ = client.Close()
 		}
 	}
@@ -480,6 +532,10 @@ type tcpDialer interface {
 }
 
 func serveSOCKS5(ctx context.Context, client net.Conn, dialer tcpDialer) {
+	serveSOCKS5WithStats(ctx, client, dialer, nil)
+}
+
+func serveSOCKS5WithStats(ctx context.Context, client net.Conn, dialer tcpDialer, stats *tunnel) {
 	defer client.Close()
 	_ = client.SetDeadline(time.Now().Add(20 * time.Second))
 	reader := client
@@ -533,6 +589,9 @@ func serveSOCKS5(ctx context.Context, client net.Conn, dialer tcpDialer) {
 	upstream, err := dialer.dial(dialCtx, net.JoinHostPort(host, strconv.Itoa(int(port))))
 	cancel()
 	if err != nil {
+		if stats != nil {
+			stats.dialFailed.Add(1)
+		}
 		writeSOCKSReply(client, 5)
 		return
 	}
@@ -540,7 +599,10 @@ func serveSOCKS5(ctx context.Context, client net.Conn, dialer tcpDialer) {
 	if err := writeSOCKSReply(client, 0); err != nil {
 		return
 	}
-	relayTCPWithIdleTimeout(client, upstream, reader, proxyIdleTimeout)
+	if stats != nil {
+		stats.connected.Add(1)
+	}
+	relayTCPWithStats(client, upstream, reader, proxyIdleTimeout, stats)
 }
 
 func readSOCKSHost(reader io.Reader, addressType byte) (string, error) {
@@ -622,7 +684,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	apiHandler := &api{tunnel: activeTunnel, stop: make(chan struct{})}
+	apiHandler := &api{tunnel: activeTunnel, stop: make(chan struct{}), proxyListen: proxyListener.Addr().String()}
 	apiServer := &http.Server{Handler: http.HandlerFunc(apiHandler.serveHTTP), ReadHeaderTimeout: 5 * time.Second, MaxHeaderBytes: 16 * 1024}
 	apiErrors := make(chan error, 1)
 	go func() { apiErrors <- apiServer.Serve(apiListener) }()

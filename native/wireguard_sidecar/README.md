@@ -61,7 +61,11 @@ after startup. It retries every ten seconds while the peer has no handshake
 or its last handshake is at least 120 seconds old, ahead of the 180-second
 health threshold. DNS results and configuration
 values are not logged. The health API reports age derived from actual
-WireGuard handshake timestamps, not merely success of the lookup.
+WireGuard handshake timestamps, not merely success of the lookup. Its
+`proxy_listen` field reports the actual SOCKS listener address. `GET /stats`
+reports connection counts and proxy payload bytes: `bytes_in` is received from
+clients and `bytes_out` is sent to clients. Counters reset when the sidecar
+restarts and do not include protocol overhead.
 Generic `wireguard-sidecar: stage=...` markers aid startup/shutdown diagnosis;
 listener addresses, config values, and keys are not logged. Device shutdown is
 bounded to five seconds.
@@ -80,16 +84,28 @@ accessible there. Redirect filtering is not a general SSRF boundary.
 ### Isolation audit status
 
 No complete outbound deny mechanism has been established for the PS5 title.
+The native link wraps selected POSIX and SceNet connect, bind, sendto and
+resolver calls, rejecting non-loopback destinations or binds in VPN mode.
+These wrappers cover references resolved by that link, not calls internal to
+shared modules, direct syscalls, unwrapped APIs, or already-connected sockets.
+They have not been verified by traffic observation on a PS5.
 The title routes its HTTP transfers and outgoing torrent TCP peers through
 the proxy in VPN mode, and disables the torrent listener, DHT, UDP trackers
 and UPnP. The loader, download writer and filesystem elevation clients use
-direct local connections. The optional diagnostics server instead listens on
-all IPv4 interfaces; it is not a loopback-only service.
+direct local connections. The optional diagnostics server binds only to
+loopback in VPN mode; without VPN it still listens on all IPv4 interfaces.
 
 VLC's compiled plugin list also contains network access and adaptive media
 modules, and the PS5 HTTP module uses platform networking. Its compatibility
 archive includes a resolver capable of direct UDP DNS; whether that object is
 selected in a particular native link must be verified from the built binary.
+The compatibility resolver now refuses VPN-mode hostname lookups and direct
+DNS attempts.
+The native link supplies `console_curl.o`, which defines `getaddrinfo`;
+`vlc_resolver.o` is a member of `libps5compat.a` with separately named
+`vlcps5_getaddrinfo` symbols. `resolv_stub.o` is in `libresolv.a` and its
+resolver calls fail. Archive membership alone does not establish which
+members were selected in the final title.
 The custom HTTP plugin's priority and the curl DNS guard do not contain all
 of these paths. VPN-mode VLC playback remains blocked until all nested inputs
 and fallback paths are contained and a native build and console traffic

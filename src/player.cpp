@@ -295,7 +295,9 @@ void Player::demux_run() {
 	const bool vpn_mode = vpn::enabled();
 	const bool supported = opts_.growing_download || TorrentStream::is_url(opts_.url) ||
 	                       http_valid_url(opts_.url) || regular_local_file(opts_.url);
-	if (vpn_mode && !supported) { fail("This playback protocol is unavailable while VPN routing is enabled."); return; }
+	const bool vpn_network_input = vpn_mode && (TorrentStream::is_url(opts_.url) || http_valid_url(opts_.url));
+	if (vpn_mode && !supported) { fail("Stream type not supported under VPN."); return; }
+	if (vpn_network_input && !vpn::healthy()) { fail("VPN not connected."); return; }
 	AVDictionary* dict = nullptr;
 	// All network I/O must use NetStream's io_open hook. Even a demuxer that
 	// bypasses the hook cannot open FFmpeg's own network protocols.
@@ -343,7 +345,8 @@ void Player::demux_run() {
 			avformat_free_context(fmt_);
 			fmt_ = nullptr;
 			av_dict_free(&dict);
-			if (!abort_) fail("Could not open the stream (" + err + ")");
+			if (!abort_) fail(vpn_network_input && !io_hooks_.routing.valid() ?
+			                  "VPN disconnected during playback." : "Could not open the stream (" + err + ")");
 			return;
 		}
 		fmt_->pb = main_pb_;
@@ -370,7 +373,9 @@ void Player::demux_run() {
 	if (r < 0) {
 		fmt_ = nullptr;  // freed by avformat_open_input on failure
 		const auto* file = GrowingFileStream::of(main_pb_);
-		if (!abort_) fail(file && !file->failure().empty() ? file->failure() : "Could not open the stream (" + av_err(r) + ")");
+		if (!abort_) fail(vpn_network_input && !io_hooks_.routing.valid() ?
+		                  "VPN disconnected during playback." :
+		                  file && !file->failure().empty() ? file->failure() : "Could not open the stream (" + av_err(r) + ")");
 		return;
 	}
 	r = avformat_find_stream_info(fmt_, nullptr);
@@ -496,6 +501,10 @@ void Player::demux_run() {
 	AVPacket* pkt = av_packet_alloc();
 	int errors = 0;
 	while (!abort_) {
+		if (vpn_network_input && !io_hooks_.routing.valid()) {
+			fail("VPN disconnected during playback.");
+			break;
+		}
 		double target = -1;
 		{
 			std::lock_guard<std::mutex> lock(seek_m_);

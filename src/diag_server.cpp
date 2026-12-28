@@ -4,6 +4,7 @@
 #include "diag_server.h"
 #include "diagnostics.h"
 #include "util.h"
+#include "vpn.h"
 
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -229,7 +230,7 @@ void run_session(const Config& config, uint64_t generation) {
     int one = 1; ::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
     sockaddr_in address{};
     address.sin_family = AF_INET; address.sin_port = htons(uint16_t(config.port));
-    address.sin_addr.s_addr = htonl(INADDR_ANY);
+    address.sin_addr.s_addr = htonl(vpn::enabled() ? INADDR_LOOPBACK : INADDR_ANY);
     if (!nonblocking(fd) || ::bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) || ::listen(fd, 8)) {
         dlog("diag: could not listen on port %d (errno %d)", config.port, errno); ::close(fd); return;
     }

@@ -65,7 +65,7 @@ if(PS5 AND PS5_NATIVE)
     endif()
     add_library(stremio STATIC ${STREMIO_SOURCES} "${HUI_DIR}/src/platform/ps5/display_egl.cpp" "${HUI_DIR}/src/platform/ps5/pad.cpp" "${HUI_DIR}/src/platform/ps5/system.cpp")
     target_sources(stremio PRIVATE native/ps5_storage.cpp native/filesystem/elevation.cpp
-        native/download_writer/client.cpp)
+        native/download_writer/client.cpp native/vpn_socket_guard.c)
     target_include_directories(stremio BEFORE PRIVATE "${PS5_OPENGL_PREFIX}/include")
     target_compile_definitions(stremio PRIVATE PLATFORM_PS5=1 PLATFORM_PS5_NATIVE=1 HAVE_DHT=1 HAVE_UPNP=1 MINIUPNP_STATICLIB HAVE_FRIBIDI=1)
     # Line tables stay in the matching diagnostic ELF. The native converter

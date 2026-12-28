@@ -27,6 +27,8 @@
 #include <time.h>
 #include <unistd.h>
 
+extern int vpn_native_dns_blocked(void);
+
 /* ---- DNS over UDP ----------------------------------------------------------- */
 
 static size_t put_name(uint8_t *p, size_t room, const char *name)
@@ -62,6 +64,8 @@ static size_t skip_name(const uint8_t *msg, size_t len, size_t at)
 
 static bool ask(uint32_t server, uint16_t port, const char *name, bool mdns, struct in_addr *out)
 {
+    if (vpn_native_dns_blocked())
+        return false;
     uint8_t q[512];
     uint16_t id = (uint16_t)(rand() & 0xFFFF);
     memset(q, 0, 12);
@@ -88,10 +92,14 @@ static bool ask(uint32_t server, uint16_t port, const char *name, bool mdns, str
     to.sin_addr.s_addr = server;
     bool found = false;
     for (int attempt = 0; attempt < 2 && !found; attempt++) {
+        if (vpn_native_dns_blocked())
+            break;
         if (sendto(s, q, n, 0, (struct sockaddr *)&to, sizeof(to)) < 0)
             break;
         struct pollfd p = { s, POLLIN, 0 };
         while (!found && poll(&p, 1, mdns ? 800 : 1200) > 0) {
+            if (vpn_native_dns_blocked())
+                break;
             uint8_t r[1500];
             ssize_t got = recvfrom(s, r, sizeof(r), 0, NULL, NULL);
             if (got < 12)
@@ -130,6 +138,8 @@ static bool ask(uint32_t server, uint16_t port, const char *name, bool mdns, str
 /* Our address on the network (a UDP "connect" picks the interface; nothing is sent). */
 static uint32_t local_address(void)
 {
+    if (vpn_native_dns_blocked())
+        return 0;
     int s = socket(AF_INET, SOCK_DGRAM, 0);
     if (s < 0)
         return 0;
@@ -158,6 +168,9 @@ static struct {
 
 static bool lookup(const char *name, struct in_addr *out)
 {
+    /* Never use a cached public answer to enable a direct socket in VPN mode. */
+    if (vpn_native_dns_blocked())
+        return false;
     time_t now = time(NULL);
     pthread_mutex_lock(&cache_lock);
     for (int i = 0; i < 16; i++)
@@ -273,6 +286,18 @@ int vlcps5_getaddrinfo(const char *node, const char *service, const struct addri
 
     unsigned char a6[16];
     struct in_addr a4;
+    if (vpn_native_dns_blocked() && node && *node) {
+        if (inet_pton(AF_INET, node, &a4) == 1) {
+            if ((ntohl(a4.s_addr) >> 24) != 127)
+                return EAI_NONAME;
+        } else if (inet_pton(AF_INET6, node, a6) == 1) {
+            static const unsigned char loopback[16] = { [15] = 1 };
+            if (memcmp(a6, loopback, sizeof(a6)) != 0)
+                return EAI_NONAME;
+        } else if (strcasecmp(node, "localhost") != 0) {
+            return EAI_NONAME;
+        }
+    }
     if (!node || !*node) {
         /* bind to everything, or talk to ourselves */
         if (family == AF_INET6) {
@@ -301,6 +326,8 @@ int vlcps5_getaddrinfo(const char *node, const char *service, const struct addri
     if (!strcasecmp(node, "localhost")) {
         a4.s_addr = htonl(INADDR_LOOPBACK);
     } else if (!lookup(node, &a4)) {
+        return EAI_NONAME;
+    } else if (vpn_native_dns_blocked()) {
         return EAI_NONAME;
     }
     *res = make(AF_INET, &a4, port, hints, canon);

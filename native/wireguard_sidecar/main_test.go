@@ -15,7 +15,12 @@ import (
 )
 
 func TestHealthBeforeConfiguration(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc((&api{tunnel: &tunnel{}, stop: make(chan struct{})}).serveHTTP))
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer listener.Close()
+	server := httptest.NewServer(http.HandlerFunc((&api{tunnel: &tunnel{}, stop: make(chan struct{}), proxyListen: listener.Addr().String()}).serveHTTP))
 	defer server.Close()
 	response, err := http.Get(server.URL + "/health")
 	if err != nil {
@@ -30,10 +35,10 @@ func TestHealthBeforeConfiguration(t *testing.T) {
 	if err := json.Unmarshal(body, &fields); err != nil {
 		t.Fatal(err)
 	}
-	if len(fields) != 3 {
-		t.Fatalf("health response has %d fields, want exactly 3", len(fields))
+	if len(fields) != 4 {
+		t.Fatalf("health response has %d fields, want exactly 4", len(fields))
 	}
-	for _, key := range []string{"tunnel", "handshake_age_s", "connections"} {
+	for _, key := range []string{"tunnel", "handshake_age_s", "connections", "proxy_listen"} {
 		if _, ok := fields[key]; !ok {
 			t.Fatalf("health response is missing %q", key)
 		}
@@ -42,8 +47,148 @@ func TestHealthBeforeConfiguration(t *testing.T) {
 	if err := json.Unmarshal(body, &status); err != nil {
 		t.Fatal(err)
 	}
-	if status.Tunnel != "down" || status.HandshakeAgeS != -1 || status.Connections != 0 {
+	if status.Tunnel != "down" || status.HandshakeAgeS != -1 || status.Connections != 0 || status.ProxyListen != listener.Addr().String() || !loopbackAddress(status.ProxyListen) {
 		t.Fatalf("unexpected zero health state: %+v", status)
+	}
+}
+
+func TestStatsEndpoint(t *testing.T) {
+	active := &tunnel{}
+	handler := &api{tunnel: active, stop: make(chan struct{})}
+	response := httptest.NewRecorder()
+	handler.serveHTTP(response, httptest.NewRequest(http.MethodGet, "/stats", nil))
+	var fields map[string]uint64
+	if err := json.Unmarshal(response.Body.Bytes(), &fields); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusOK || response.Header().Get("Content-Type") != "application/json" || len(fields) != 7 {
+		t.Fatalf("unexpected stats response: %d %v %s", response.Code, response.Header(), response.Body)
+	}
+	for _, key := range []string{"connections_active", "connections_total", "connections_rejected", "connect_successes", "dial_failures", "bytes_in", "bytes_out"} {
+		if value, ok := fields[key]; !ok || value != 0 {
+			t.Fatalf("stats %q = %d, present = %t", key, value, ok)
+		}
+	}
+	response = httptest.NewRecorder()
+	handler.serveHTTP(response, httptest.NewRequest(http.MethodPost, "/stats", nil))
+	if response.Code != http.StatusMethodNotAllowed || response.Header().Get("Allow") != "GET" {
+		t.Fatalf("POST /stats response = %d, Allow = %q", response.Code, response.Header().Get("Allow"))
+	}
+}
+
+func TestStatsCountProxyTrafficAndFailures(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	active := &tunnel{}
+	dialer := &fakeDialer{addresses: make(chan string, 2), upstreams: make(chan net.Conn, 1)}
+	done := make(chan struct{})
+	go func() { runSOCKS5WithDialer(listener, active, dialer); close(done) }()
+	defer func() { _ = listener.Close(); <-done }()
+	client, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(2 * time.Second))
+	_, _ = client.Write([]byte{5, 1, 0})
+	var method [2]byte
+	if _, err := io.ReadFull(client, method[:]); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = client.Write([]byte{5, 1, 0, 1, 192, 0, 2, 1, 0, 80})
+	var reply [10]byte
+	if _, err := io.ReadFull(client, reply[:]); err != nil || reply[1] != 0 {
+		t.Fatalf("CONNECT reply = %v, err = %v", reply, err)
+	}
+	upstream := <-dialer.upstreams
+	defer upstream.Close()
+	_ = upstream.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := client.Write([]byte("hello")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(upstream, buf); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := upstream.Write([]byte("ok")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(client, buf[:2]); err != nil {
+		t.Fatal(err)
+	}
+	waitStats(t, active, func(s proxyStats) bool {
+		return s.ConnectionsActive == 1 && s.ConnectionsTotal == 1 && s.ConnectSuccesses == 1 && s.BytesIn == 5 && s.BytesOut == 2
+	})
+	response := httptest.NewRecorder()
+	(&api{tunnel: active}).serveHTTP(response, httptest.NewRequest(http.MethodGet, "/stats", nil))
+	var snapshot proxyStats
+	if err := json.Unmarshal(response.Body.Bytes(), &snapshot); err != nil || snapshot.BytesIn != 5 || snapshot.BytesOut != 2 || snapshot.ConnectionsActive != 1 {
+		t.Fatalf("GET /stats = %s, err = %v", response.Body, err)
+	}
+	_ = client.Close()
+	_ = upstream.Close()
+	waitStats(t, active, func(s proxyStats) bool { return s.ConnectionsActive == 0 })
+
+	failed := &tunnel{}
+	failedDialer := &fakeDialer{addresses: make(chan string, 1), err: errors.New("failure")}
+	c, proxy := net.Pipe()
+	_ = c.SetDeadline(time.Now().Add(time.Second))
+	defer c.Close()
+	go serveSOCKS5WithStats(context.Background(), proxy, failedDialer, failed)
+	_, _ = c.Write([]byte{5, 1, 0})
+	if _, err := io.ReadFull(c, method[:]); err != nil {
+		t.Fatal(err)
+	}
+	_, _ = c.Write([]byte{5, 1, 0, 1, 192, 0, 2, 1, 0, 80})
+	if _, err := io.ReadFull(c, reply[:]); err != nil || reply[1] != 5 {
+		t.Fatalf("failed CONNECT reply = %v, err = %v", reply, err)
+	}
+	if stats := failed.stats(); stats.DialFailures != 1 || stats.ConnectSuccesses != 0 || stats.BytesIn != 0 || stats.BytesOut != 0 {
+		t.Fatalf("failure stats = %+v", stats)
+	}
+}
+
+func TestStatsCountRejectedConnections(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	active := &tunnel{}
+	done := make(chan struct{})
+	go func() { runSOCKS5(listener, active); close(done) }()
+	defer func() { _ = listener.Close(); <-done }()
+	var clients []net.Conn
+	defer func() {
+		for _, client := range clients {
+			_ = client.Close()
+		}
+	}()
+	for i := 0; i <= maxProxyConnections; i++ {
+		client, err := net.Dial("tcp", listener.Addr().String())
+		if err != nil {
+			t.Fatal(err)
+		}
+		clients = append(clients, client)
+	}
+	waitStats(t, active, func(s proxyStats) bool {
+		return s.ConnectionsActive == maxProxyConnections && s.ConnectionsTotal == maxProxyConnections && s.ConnectionsRejected == 1
+	})
+}
+
+func waitStats(t *testing.T, active *tunnel, matches func(proxyStats) bool) {
+	t.Helper()
+	deadline := time.Now().Add(time.Second)
+	for {
+		stats := active.stats()
+		if matches(stats) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("unexpected stats: %+v", stats)
+		}
+		time.Sleep(time.Millisecond)
 	}
 }
 

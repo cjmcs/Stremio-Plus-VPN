@@ -1,9 +1,18 @@
 // Socket-test control process. Production server handles real loopback TCP.
 #include "diag_server.h"
+#include <atomic>
 #include <chrono>
 #include <iostream>
 #include <string>
 #include <thread>
+
+namespace {
+std::atomic<bool> vpn_enabled{false};
+}
+
+namespace vpn {
+bool enabled() { return vpn_enabled.load(); }
+}
 
 void dlog(const char*, ...) {}
 bool diagnostics_flush(unsigned) { return true; }
@@ -17,6 +26,8 @@ int main(int argc, char** argv) {
         const auto start = Clock::now();
         if (command == "enable") diag_server::configure(true, directory, 0);
         else if (command == "disable") diag_server::configure(false, directory, 0);
+        else if (command == "vpn-on") vpn_enabled = true;
+        else if (command == "vpn-off") vpn_enabled = false;
         else if (command == "stop") diag_server::stop();
         else if (command == "quit") { diag_server::stop(); return 0; }
         else if (command != "state") return 3;

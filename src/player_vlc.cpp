@@ -66,6 +66,7 @@ size_t align_plane(size_t value) { return (value + kPlaneAlignment - 1) & ~(kPla
 
 struct InputOwner {
     Player::Options options;
+    const uint64_t route_generation = vpn::routing_generation();
     std::atomic<bool> abort{false}, playing{false}, fatal{false};
     std::atomic<const char*> cancel_reason{"none"};
     std::mutex error_mutex;
@@ -76,6 +77,19 @@ struct InputOwner {
         if (terminal) fatal = true;
     }
     std::string failure() { std::lock_guard lock(error_mutex); return error; }
+    bool routing_allowed() {
+        if (vpn::enabled()) {
+            report(vpn::healthy()
+                ? "VLC playback is unavailable while VPN is enabled: nested network inputs cannot be safely restricted."
+                : "VPN disconnected. VLC playback has been stopped.", true);
+            return false;
+        }
+        if (route_generation != vpn::routing_generation()) {
+            report("VPN routing changed. Reopen playback.", true);
+            return false;
+        }
+        return true;
+    }
 };
 
 struct Input {
@@ -103,6 +117,9 @@ struct Input {
 };
 
 int open_input(InputOwner* owner, const std::string& url, bool custom, void** output, int64_t* size) {
+    *output = nullptr;
+    *size = -1;
+    if (owner->abort || !owner->routing_allowed()) return -1;
     auto input = std::make_unique<Input>();
     input->owner = owner;
     input->strict = custom;
@@ -124,6 +141,7 @@ int open_input(InputOwner* owner, const std::string& url, bool custom, void** ou
             owner->options.parallel && url == owner->options.url);
     }
     if (!input->io) { owner->report(error, custom); return -1; }
+    if (owner->abort || !owner->routing_allowed()) return -1;
     *size = input->io->seek ? input->io->seek(input->io->opaque, 0, AVSEEK_SIZE) : -1;
     *output = input.release();
     return 0;
@@ -149,12 +167,14 @@ extern "C" ssize_t stremio_vlc_input_read(void* opaque, unsigned char* data, siz
     auto* input = static_cast<Input*>(opaque);
     if (!input || !data || !size) return 0;
     if (input->owner->abort) { input->note_read_stop("cancelled", AVERROR_EXIT, true); return -1; }
+    if (!input->owner->routing_allowed()) return -1;
     try {
         if (input->growing && !input->opened && input->owner->playing) {
             GrowingFileStream::of(input->io)->finish_opening();
             input->opened = true;
         }
         const int result = input->io->read_packet(input->io->opaque, data, int(std::min<size_t>(size, 256u << 10)));
+        if (!input->owner->abort && !input->owner->routing_allowed()) return -1;
         if (result == AVERROR_EOF) { input->note_read_stop("eof", result, false); return 0; }
         if (result < 0) {
             const bool cancelled = input->owner->abort;
@@ -169,7 +189,11 @@ extern "C" ssize_t stremio_vlc_input_read(void* opaque, unsigned char* data, siz
 extern "C" int stremio_vlc_input_seek(void* opaque, uint64_t offset) {
     auto* input = static_cast<Input*>(opaque);
     if (!input || offset > uint64_t(INT64_MAX) || input->owner->abort || !input->io->seek) return -1;
-    try { return input->io->seek(input->io->opaque, int64_t(offset), SEEK_SET) == int64_t(offset) ? 0 : -1; }
+    if (!input->owner->routing_allowed()) return -1;
+    try {
+        const int64_t result = input->io->seek(input->io->opaque, int64_t(offset), SEEK_SET);
+        return input->owner->routing_allowed() && result == int64_t(offset) ? 0 : -1;
+    }
     catch (...) { input->owner->fatal = true; return -1; }
 }
 
@@ -821,8 +845,9 @@ struct Player::Vlc {
 
     bool start_media(double start) {
         if (stop_requested) return false;
-        // VLC plugins and playlists may independently open network inputs.
-        if (vpn::enabled()) { fail("Playback is unavailable while VPN routing is enabled."); return false; }
+        // VLC has no verified per-instance network allowlist. File, torrent,
+        // and disguised manifests can also create independent plugin inputs.
+        if (!input.routing_allowed()) { fail(input.failure()); return false; }
 #ifdef PLATFORM_PS5
         if (native_audio_shutdown_failed) {
             fail(kNativeAudioShutdownError);
@@ -890,6 +915,7 @@ struct Player::Vlc {
         { std::lock_guard lock(time_mutex); clock_position = start; clock_stamp = libvlc_clock(); clock_running = false; }
         libvlc_media_player_set_media(player, media);
         if (stop_requested) return false;
+        if (!input.routing_allowed()) { fail(input.failure()); return false; }
         if (libvlc_media_player_play(player) < 0) { fail(libvlc_errmsg() ? libvlc_errmsg() : "VLC could not start playback."); return false; }
         dlog("player/vlc: opening %s at %.3fs%s", local ? "local file" : "stream", start,
             software_fallback ? " with software fallback" : "");
@@ -978,7 +1004,7 @@ struct Player::Vlc {
     }
 
     void run() {
-        if (vpn::enabled()) { fail("VLC playback is unavailable while VPN routing is enabled."); return; }
+        if (!input.routing_allowed()) { fail(input.failure()); return; }
         const char* arguments[] = {
             "--ignore-config", "--no-video-title-show", "--no-sub-autodetect-file", "--stats",
             // VLC 3.0.24 reads drop-late-frames only in its video output:
@@ -1038,6 +1064,7 @@ struct Player::Vlc {
             for (auto type : event_types) libvlc_event_attach(events, type, event, this);
             if (!stop_requested && start_media(input.options.start)) {
                 while (!stop_requested) {
+                    if (!input.routing_allowed()) { fail(input.failure()); break; }
 #ifdef PLATFORM_PS5
                     if (native_audio_shutdown_failed) { fail(kNativeAudioShutdownError); break; }
 #endif

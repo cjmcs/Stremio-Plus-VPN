@@ -78,7 +78,8 @@ BUILTINS="$(clang-18 --print-resource-dir)/lib/linux/libclang_rt.builtins-x86_64
 python3 "$ROOT/tools/native-startup.py" prepare-libc "$SDK/target/lib/libc.a" \
     "$B/libc-native-compat.a" --ar "$SDK/bin/prospero-ar" | tee "$B/native-libc.json"
 WRAPS=()
-for symbol in fcntl pthread_create pipe abort _Exit malloc free calloc realloc reallocf posix_memalign \
+for symbol in connect bind sendto sceNetBind sceNetConnect sceNetSendto sceNetResolverStartNtoa \
+    fcntl pthread_create pipe abort _Exit malloc free calloc realloc reallocf posix_memalign \
     memalign aligned_alloc valloc malloc_usable_size sceSystemServiceHideSplashScreen \
     sceVideoOutOpen sceVideoOutClose; do
     WRAPS+=("--wrap=$symbol")
