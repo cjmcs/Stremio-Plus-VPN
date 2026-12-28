@@ -86,6 +86,9 @@ and UPnP. The loader, download writer and filesystem elevation clients use
 direct local connections. The optional diagnostics server listens on all IPv4
 interfaces and is disabled in VPN mode.
 
+These controls cover instrumented application paths, not every native or
+shared-module network operation.
+
 VLC's compiled plugin list also contains network access and adaptive media
 modules, and the PS5 HTTP module uses platform networking. Its compatibility
 archive includes a resolver capable of direct UDP DNS; whether that object is
@@ -100,6 +103,29 @@ instrumented transfers when tunnel health changes, but do not prove that
 untracked sockets or operations in shared modules have stopped. The sidecar's
 encrypted packets to the numeric WireGuard peer necessarily travel outside
 the tunnel. IPv6 and proxied UDP remain unsupported.
+
+### Backlog: broader sidecar coverage
+
+The following are required extensions of the WireGuard solution, not currently
+supported VPN-mode features:
+
+- Add a tunnel-backed UDP transport for UDP trackers and DHT, or keep those
+  features disabled until the transport and its fail-closed behavior are
+  validated.
+- Design incoming torrent-peer support around the sidecar's tunnel and
+  reachable endpoint/port-forward requirements; the current SOCKS5 proxy only
+  initiates outbound TCP connections.
+- Route VLC playback and every nested network input through the sidecar without
+  direct DNS or socket fallbacks. VLC playback remains blocked in VPN mode.
+- Invalidate active connections and reject new traffic when tunnel health or
+  routing generation changes.
+- Improve VPN status reporting with handshake age, proxy readiness and useful
+  failure reasons; add coverage for recovery after sidecar restarts.
+- Add focused host tests for each transport, then verify the native build and
+  traffic paths on PS5 before claiming complete VPN coverage.
+
+Repository Issues are disabled, so this backlog is recorded here until an
+issue tracker is available.
 
 ## Host checks
 
