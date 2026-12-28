@@ -37,7 +37,7 @@ def validate_archive(path):
             raise SystemExit(f'Invalid archive padding: {path}')
 
 
-def snapshot(work, target, vendor):
+def snapshot(work, target, vendor, vpn_restricted=False):
     sources = []
     for line in (vendor / 'sources.sha256').read_text().splitlines():
         if not line.strip() or line.startswith('#'):
@@ -50,7 +50,8 @@ def snapshot(work, target, vendor):
         sources.append({'filename': archive.name, 'sha256': actual, 'bytes': archive.stat().st_size})
     prefix = work / f'prefix-{target}'
     build = work / f'build-vlc-{target}'
-    static = work / f'static-{target}'
+    profile = f'{target}-vpn' if vpn_restricted else target
+    static = work / f'static-{profile}'
     archives = [build / 'lib/.libs/libvlc.a', build / 'src/.libs/libvlccore.a']
     archives += sorted((prefix / 'lib').glob('*.a'))
     archives += [Path(line) for line in (static / 'link.rsp').read_text().splitlines()
@@ -60,10 +61,12 @@ def snapshot(work, target, vendor):
         validate_archive(path)
         archive_records.append({'path': path.relative_to(work).as_posix(),
                                 'sha256': digest(path), 'bytes': path.stat().st_size})
-    plugins = [line.strip() for line in (vendor / 'plugins.txt').read_text().splitlines()
+    plugin_file = vendor / ('plugins-vpn.txt' if vpn_restricted else 'plugins.txt')
+    plugins = [line.strip() for line in plugin_file.read_text().splitlines()
                if line.strip() and not line.lstrip().startswith('#')]
     return {
-        'result': 'PASS', 'target': target, 'vlc_version': '3.0.24', 'ffmpeg_version': '8.1.2',
+        'result': 'PASS', 'target': target, 'profile': 'vpn-restricted' if vpn_restricted else 'default',
+        'vlc_version': '3.0.24', 'ffmpeg_version': '8.1.2',
         'sources': sources,
         'patches': [{'path': p.relative_to(vendor).as_posix(), 'sha256': digest(p)}
                     for p in sorted((vendor / 'patches').rglob('*.patch'))],
@@ -96,11 +99,15 @@ def main():
     verify = bool(args and args[0] == '--verify')
     if verify:
         args = args[1:]
+    vpn_restricted = bool(args and args[0] == '--vpn-restricted')
+    if vpn_restricted:
+        args = args[1:]
     if len(args) != 3 or args[1] not in ('ps5', 'host'):
-        raise SystemExit('Usage: vlc-build-receipt.py [--verify] WORK {ps5|host} VENDOR')
+        raise SystemExit('Usage: vlc-build-receipt.py [--verify] [--vpn-restricted] WORK {ps5|host} VENDOR')
     work, target, vendor = Path(args[0]), args[1], Path(args[2])
-    receipt = snapshot(work, target, vendor)
-    destination = work / f'build-receipt-{target}.json'
+    receipt = snapshot(work, target, vendor, vpn_restricted)
+    suffix = f'{target}-vpn' if vpn_restricted else target
+    destination = work / f'build-receipt-{suffix}.json'
     if verify:
         if receipt != json.loads(destination.read_text()):
             raise SystemExit('VLC sources, patches, libraries or module selection changed since the engine was built.')

@@ -14,11 +14,17 @@ BP=$BOILERPLATE_DIR
 GL=$PS5_OPENGL_PREFIX
 VLC_ROOT=${STREMIO_VLC_ROOT:-"$ROOT/.deps/vlc"}
 VLC_PREFIX="$VLC_ROOT/prefix-ps5"
+VLC_PROFILE=ps5
+VLC_RECEIPT_PROFILE=()
+if [[ ${STREMIO_VLC_VPN_RESTRICTED:-0} == 1 ]]; then
+    VLC_PROFILE=ps5-vpn
+    VLC_RECEIPT_PROFILE=(--vpn-restricted)
+fi
 TOOL="$BP/build/host/ps5-native-tool"
 B="$BUILD_DIR/native"
 OUT=$OUT_DIR
 [[ -x $TOOL && -f $BP/runtime/libc.prx ]] || { echo "Run ./build.sh deps first" >&2; exit 2; }
-[[ -s $VLC_ROOT/static-ps5/link.rsp ]] || {
+[[ -s $VLC_ROOT/static-$VLC_PROFILE/link.rsp ]] || {
     echo "Run tools/setup-vlc.sh before building the VLC title" >&2; exit 2;
 }
 export STREMIO_VLC_ROOT="$VLC_ROOT"
@@ -27,12 +33,14 @@ PKG_CONFIG_WRAPPER="$B/tools/stremio-app-pkg-config"
 printf '#!/usr/bin/env bash\nexec bash %q "$@"\n' "$ROOT/tools/vlc-pkg-config.sh" > "$PKG_CONFIG_WRAPPER"
 chmod 0755 "$PKG_CONFIG_WRAPPER"
 python3 "$ROOT/tools/validate-app-metadata.py" "$APP_FILES/sce_sys/param.json"
-python3 "$ROOT/tools/vlc-build-receipt.py" --verify "$VLC_ROOT" ps5 "$ROOT/vendor/vlc-ps5"
-sha256sum "$VLC_ROOT/build-receipt-ps5.json" > "$B/vlc-dependencies.sha256"
+python3 "$ROOT/tools/vlc-build-receipt.py" --verify "${VLC_RECEIPT_PROFILE[@]}" \
+    "$VLC_ROOT" ps5 "$ROOT/vendor/vlc-ps5"
+sha256sum "$VLC_ROOT/build-receipt-$VLC_PROFILE.json" > "$B/vlc-dependencies.sha256"
 python3 "$ROOT/tools/build-receipt.py" --fingerprint "$ROOT" > "$B/source-tree.sha256"
 
 "$SDK/bin/prospero-cmake" -S "$ROOT" -B "$B/cmake" -DCMAKE_BUILD_TYPE=Release \
     -DPS5_NATIVE=ON -DPS5_OPENGL_PREFIX="$GL" -DSTREMIO_USE_LIBVLC=ON \
+    -DSTREMIO_VLC_VPN_RESTRICTED="$([[ $VLC_PROFILE == ps5-vpn ]] && echo ON || echo OFF)" \
     -DSTREMIO_VLC_ROOT="$VLC_ROOT" -DPKG_CONFIG_EXECUTABLE="$PKG_CONFIG_WRAPPER"
 # pipefail is deliberate: a compiler error can never package an older archive.
 cmake --build "$B/cmake" --parallel "$BUILD_JOBS" 2>&1 | tee "$B/compile.log"
@@ -69,7 +77,7 @@ while IFS= read -r item; do
             ;;
         *) VLC_INPUTS+=("$item") ;;
     esac
-done < "$VLC_ROOT/static-ps5/link.rsp"
+done < "$VLC_ROOT/static-$VLC_PROFILE/link.rsp"
 VLC_INPUTS+=("$VLC_PREFIX/lib/libps5compat.a")
 BUILTINS="$(clang-18 --print-resource-dir)/lib/linux/libclang_rt.builtins-x86_64.a"
 [[ -s $BUILTINS ]] || { echo "Missing clang builtins; install libclang-rt-18-dev" >&2; exit 2; }
@@ -104,7 +112,8 @@ if [[ ${STREMIO_NATIVE_LINK_ONLY:-0} == 1 ]]; then
     echo "Native VLC link and startup imports verified: $B/pie.elf"
     exit 0
 fi
-python3 "$ROOT/tools/vlc-build-receipt.py" --verify "$VLC_ROOT" ps5 "$ROOT/vendor/vlc-ps5"
+python3 "$ROOT/tools/vlc-build-receipt.py" --verify "${VLC_RECEIPT_PROFILE[@]}" \
+    "$VLC_ROOT" ps5 "$ROOT/vendor/vlc-ps5"
 sha256sum --check --strict "$B/vlc-dependencies.sha256"
 "$TOOL" link --in "$B/pie.elf" --out "$B/eboot.elf" --stub-dir "$SDK/target/lib" \
     --stub "$GL/lib/libSceAgc.so" --stub "$GL/lib/libSceAgcDriver.so" \
@@ -130,7 +139,8 @@ fi
 APP=$(mktemp -d "$OUT/.$TITLE.assemble.XXXXXX")
 trap 'rm -rf -- "$APP"' EXIT
 mkdir -p "$APP/sce_sys" "$APP/sce_module"
-python3 "$ROOT/tools/vlc-build-receipt.py" --verify "$VLC_ROOT" ps5 "$ROOT/vendor/vlc-ps5"
+python3 "$ROOT/tools/vlc-build-receipt.py" --verify "${VLC_RECEIPT_PROFILE[@]}" \
+    "$VLC_ROOT" ps5 "$ROOT/vendor/vlc-ps5"
 sha256sum --check --strict "$B/vlc-dependencies.sha256"
 "$TOOL" self --sign --in "$B/eboot.elf" --out "$APP/eboot.bin" --magic 0x1D3D154F
 (cd "$BP/runtime" && sha256sum --check --strict libc.prx.sha256)

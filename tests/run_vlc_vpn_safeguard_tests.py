@@ -66,6 +66,22 @@ class VlcVpnSafeguard(unittest.TestCase):
                                  read("vendor/vlc-ps5/plugins.txt"), re.M))
         self.assertTrue({"http", "https", "adaptive", "playlist", "ftp", "udp", "rtp"} <= plugins)
 
+    def test_restricted_profile_registers_bridge_without_direct_network_modules(self):
+        plugins = set(re.findall(r"^\s*([a-z0-9_]+)\s*$",
+                                 read("vendor/vlc-ps5/plugins-vpn.txt"), re.M))
+        self.assertTrue({"adaptive", "playlist", "xml", "avformat"} <= plugins)
+        self.assertFalse({"http", "https", "ftp", "udp", "rtp", "gnutls",
+                          "directory_demux", "memory_keystore"} & plugins)
+        setup = read("tools/setup-vlc.sh")
+        restricted = setup[setup.index("if [[ ${STREMIO_VLC_VPN_RESTRICTED"):setup.index("if [[ $TARGET == ps5 ]]")]
+        self.assertIn("static-$TARGET-vpn", restricted)
+        self.assertIn("plugins-vpn.txt", restricted)
+        self.assertRegex(setup, r'if \[\[ \$\{STREMIO_VLC_VPN_RESTRICTED:-0\} != 1 \]\]; then\s+APP_MODULES\+=" vlc_entry__ps5http"')
+        cmake = read("cmake/vlc.cmake")
+        self.assertIn('set(STREMIO_VLC_PROFILE "${STREMIO_VLC_TARGET}-vpn")', cmake)
+        root_cmake = read("CMakeLists.txt")
+        self.assertRegex(root_cmake, r'if\(NOT STREMIO_VLC_VPN_RESTRICTED\)\s+list\(APPEND STREMIO_SOURCES vendor/vlc-ps5/modules/ps5http.c\)')
+
     def test_bridge_failure_allows_another_access_module_to_be_tried(self):
         bridge = without_comments(read("src/player_vlc_http.cpp"))
         console = without_comments(read("vendor/vlc-ps5/modules/ps5http.c"))

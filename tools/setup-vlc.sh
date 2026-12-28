@@ -87,8 +87,7 @@ if [[ $TARGET == ps5 ]]; then
     export NM="$PS5_PAYLOAD_SDK/bin/prospero-nm"
 fi
 export APP_MODULES
-bash "$VENDOR/gen-static-modules.sh" "$WORK/static-$STATIC_SUFFIX" \
-    VLC_PLUGIN_LIST="$PLUGIN_LIST"
+VLC_PLUGIN_LIST="$PLUGIN_LIST" bash "$VENDOR/gen-static-modules.sh" "$WORK/static-$STATIC_SUFFIX"
 python3 "$STREMIO_ROOT/tools/vlc-build-receipt.py" "${RECEIPT_PROFILE[@]}" \
     "$WORK" "$TARGET" "$VENDOR"
 echo "Static VLC 3.0.24 is ready for $TARGET."
