@@ -7,6 +7,7 @@
 #else
 #include "../src/torrent/engine.cpp"
 #endif
+#include "torrent_vpn_stub.h"
 
 #include <atomic>
 #include <chrono>

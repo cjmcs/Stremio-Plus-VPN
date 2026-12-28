@@ -4,6 +4,7 @@
 
 #include "app.h"
 #include "calendar_date.h"
+#include "vpn.h"
 #include <curl/curl.h>
 #include <algorithm>
 #include <cmath>
@@ -83,6 +84,37 @@ struct AppProtocolTest {
         }
         expect(std::none_of(app.s_rows.begin(), app.s_rows.end(), [](const UiSetting& item) { return item.id == "download_sort"; }),
                "gallery ordering adds no unrelated row to the Settings page");
+    }
+    static void vpn_restart_policy(const std::string& directory) {
+        App app; prepare(app, directory);
+        app.settings_.vpn_enabled = true;
+        app.offline_ = false; app.save_settings(); app.flush_settings(true);
+        json saved;
+        expect(load_json(directory + "/settings.json", saved) && jbool(saved, "vpn_enabled", false),
+               "VPN preference is persisted independently of runtime tunnel state");
+
+        App restored; prepare(restored, directory); restored.load_settings();
+        expect(restored.settings_.vpn_enabled, "VPN preference restores on a fresh settings load");
+        vpn::configure(restored.settings_.vpn_enabled, directory, directory, false);
+        expect(vpn::enabled(), "fresh process applies the persisted VPN mode before networking");
+        restored.settings_refresh();
+        const auto vpn_row = row(restored, "vpn_enabled");
+        expect(restored.s_rows[vpn_row].value == "Attivo" &&
+               restored.s_rows[vpn_row].hint.find(vpn::status_text()) != std::string::npos,
+               "VPN switch value and connection status are displayed separately");
+
+        const auto generation = vpn::routing_generation();
+        vpn::set_enabled(false);
+        expect(vpn::enabled() && vpn::routing_generation() == generation,
+               "disabling an active tunnel is pending until restart");
+        expect(vpn::status_text().find("Restart app to disable VPN") != std::string::npos,
+               "pending VPN disable is visible to the user");
+        restored.settings_refresh();
+        expect(restored.s_rows[vpn_row].value == "Attivo" &&
+               restored.s_rows[vpn_row].hint.find("Restart app to disable VPN") != std::string::npos,
+               "pending disable status does not replace the active switch value");
+        vpn::configure(false, directory, directory, false);
+        expect(!vpn::enabled(), "next launch applies the persisted disabled mode");
     }
     static void checklist(const std::string& directory) {
         App app; prepare(app, directory);
@@ -473,6 +505,7 @@ int main(int argc, char** argv) {
         AppProtocolTest::video_controls_and_persistence(argv[1]);
         AppProtocolTest::engine_policy_and_migration(argv[1]);
         AppProtocolTest::download_order(argv[1]);
+        AppProtocolTest::vpn_restart_policy(argv[1]);
         expect(unexpected_http == 0, "no HTTP is required to edit settings or navigate offline");
         std::cout << "PREFERENCES_TESTS_OK checks=" << checks << " real_http_requests=" << unexpected_http << '\n';
         return 0;

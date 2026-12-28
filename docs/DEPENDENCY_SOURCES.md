@@ -57,8 +57,9 @@ of the native decoder or its memory protections.
 are the complete local recipes for applying them and building the libraries.
 They select VLC 3.0.24 and FFmpeg 8.1.2; use the matching headers and archives.
 
-Two exact source archives are also retained in the repository so the setup
-does not depend on their original download endpoints:
+The repository now retains every native build input in
+[`source-archives/`](../source-archives/README.md); `tools/restore-deps.sh`
+restores them all. Two of them have been retained since the original release:
 
 - [NASM 2.16.03](../source-archives/nasm-2.16.03.tar.xz), a build tool.
 - [FreeType 2.13.3](../source-archives/freetype-2.13.3.tar.xz), a linked library.

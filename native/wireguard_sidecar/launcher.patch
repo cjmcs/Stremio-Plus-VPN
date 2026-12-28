@@ -1,0 +1,20 @@
+--- a/launcher/report.h
++++ b/launcher/report.h
+@@ -6 +6,4 @@
+-#define LAUNCHER_LOG "/data/tailscale/launcher.log"
++#define LAUNCHER_LOG "/data/Stremio/wireguard-sidecar.log"
++
++/* Redirect stdout and stderr before starting the launcher or Go program. */
++int report_capture_output(void);
+--- a/launcher/main.c
++++ b/launcher/main.c
+@@ -168,2 +168,5 @@
++  if (report_capture_output())
++    return 1;
++
+   report_begin();
+   home_icon_install_once();
+--- a/launcher/goload.c
++++ b/launcher/goload.c
+@@ -263 +262,0 @@
+-  report_capture_stderr();

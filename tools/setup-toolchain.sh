@@ -57,13 +57,17 @@ if [[ ! -f $PS5_OPENGL_PREFIX/manifest.sha256 ]]; then
         echo "The supplied PS5_OPENGL_PREFIX has no manifest" >&2; exit 2;
     }
     GL_ARCHIVE="$CACHE/ps5-opengl-sdk-1.0.0.tar.gz"
-    if ! (fetch https://github.com/blackbearreloaded/ps5-opengl/releases/download/v1.0.0/ps5-opengl-sdk-1.0.0.tar.gz \
+    GL_REPACK="$CACHE/ps5-opengl-sdk-1.0.0-repack.tar.gz"
+    if printf '%s  %s\n' "$GL_REPACK_HASH" "$GL_REPACK" | sha256sum --check --status 2>/dev/null; then
+        # Restored by tools/restore-deps.sh; verified like the fallback below.
+        GL_ARCHIVE=$GL_REPACK
+    elif ! (fetch https://github.com/blackbearreloaded/ps5-opengl/releases/download/v1.0.0/ps5-opengl-sdk-1.0.0.tar.gz \
         "$GL_ARCHIVE" "$GL_HASH" \
         https://github.com/MyLuxy/overdrive-deps/releases/download/ps5-opengl-v1.0.0/ps5-opengl-sdk-1.0.0.tar.gz); then
         # The original download hosts disappeared. This independently pinned
         # repack contains the same SDK: verify the original SDK manifest and
         # every listed file below, in addition to the repack archive digest.
-        GL_ARCHIVE="$CACHE/ps5-opengl-sdk-1.0.0-repack.tar.gz"
+        GL_ARCHIVE=$GL_REPACK
         fetch https://github.com/cobanov/PS5LM/releases/download/deps-ps5-opengl-1.0.0/ps5-opengl-sdk-1.0.0.tar.gz \
             "$GL_ARCHIVE" "$GL_REPACK_HASH"
     fi

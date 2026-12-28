@@ -151,6 +151,7 @@ struct Settings {
 	bool audio_passthrough = false;
 	bool hdr_output = true;           // HDR10 scan-out while an HDR video plays (PS5)
 	bool diagnostics_server = false;  // HTTP log server on port 9029, for testing from a computer
+	bool vpn_enabled = false;        // fail-closed routing through the local WireGuard sidecar
 	int date_components = 15;  // Weekday, day, month, year; zero hides the date.
 	std::string date_format = "short";
 	bool controller_ambient_light = true;
@@ -525,6 +526,7 @@ private:
 	bool exit_ = false;
 	double toast_until_ = 0;
 	double last_clock_ = 0;
+	std::string vpn_status_display_;
 	int generation_ = 0;  // bumped to invalidate in-flight work for a page
 
 	Settings settings_;

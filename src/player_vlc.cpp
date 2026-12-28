@@ -14,6 +14,7 @@
 #include "torrent/torrent_stream.h"
 #include "stremio.h"
 #include "util.h"
+#include "vpn.h"
 #include "core/frame_stats.hpp"
 
 #include <vlc/vlc.h>
@@ -820,6 +821,8 @@ struct Player::Vlc {
 
     bool start_media(double start) {
         if (stop_requested) return false;
+        // VLC plugins and playlists may independently open network inputs.
+        if (vpn::enabled()) { fail("Playback is unavailable while VPN routing is enabled."); return false; }
 #ifdef PLATFORM_PS5
         if (native_audio_shutdown_failed) {
             fail(kNativeAudioShutdownError);
@@ -975,6 +978,7 @@ struct Player::Vlc {
     }
 
     void run() {
+        if (vpn::enabled()) { fail("VLC playback is unavailable while VPN routing is enabled."); return; }
         const char* arguments[] = {
             "--ignore-config", "--no-video-title-show", "--no-sub-autodetect-file", "--stats",
             // VLC 3.0.24 reads drop-late-frames only in its video output:

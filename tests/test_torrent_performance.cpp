@@ -5,6 +5,7 @@
 #define ENGINE_IMPLEMENTATION "../src/torrent/engine.cpp"
 #endif
 #include ENGINE_IMPLEMENTATION
+#include "torrent_vpn_stub.h"
 
 #include <chrono>
 #include <iostream>

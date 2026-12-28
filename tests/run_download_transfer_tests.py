@@ -5,6 +5,9 @@ import http.server
 import os
 from pathlib import Path
 import shlex
+import select
+import socket
+import socketserver
 import subprocess
 import tempfile
 import threading
@@ -12,6 +15,56 @@ import time
 import urllib.parse
 
 root = Path(__file__).resolve().parents[1]
+
+
+def recv_exact(sock, count):
+    value = b""
+    while len(value) < count:
+        part = sock.recv(count - len(value))
+        if not part:
+            raise EOFError
+        value += part
+    return value
+
+
+class Socks(socketserver.BaseRequestHandler):
+    def handle(self):
+        try:
+            version, count = recv_exact(self.request, 2)
+            assert version == 5
+            recv_exact(self.request, count)
+            self.request.sendall(b"\x05\x00")
+            version, command, _, kind = recv_exact(self.request, 4)
+            assert (version, command) == (5, 1)
+            if kind == 1:
+                address = socket.inet_ntoa(recv_exact(self.request, 4))
+            elif kind == 3:
+                address = recv_exact(self.request, recv_exact(self.request, 1)[0]).decode()
+            else:
+                return
+            port = int.from_bytes(recv_exact(self.request, 2), "big")
+            if address != "vpn-test.invalid" or port != self.server.target_port:
+                return
+            self.server.requests += 1
+            with socket.create_connection(("127.0.0.1", port)) as upstream:
+                self.request.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
+                while True:
+                    readable, _, _ = select.select([self.request, upstream], [], [], 5)
+                    if not readable:
+                        return
+                    for peer in readable:
+                        data = peer.recv(65536)
+                        if not data:
+                            return
+                        (upstream if peer is self.request else self.request).sendall(data)
+        except (ConnectionError, EOFError, OSError):
+            pass
+
+
+class SocksServer(socketserver.ThreadingTCPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
 
 with tempfile.TemporaryDirectory(prefix="stremio-download-transfer-") as folder:
     folder = Path(folder)
@@ -161,16 +214,32 @@ with tempfile.TemporaryDirectory(prefix="stremio-download-transfer-") as folder:
     command = [compiler, "-std=c++20", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers", "-Wno-reorder-ctor",
                "-pthread", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-I" + str(root / "src"), "-I" + str(root / "third_party"),
                str(root / "src/download_transfer.cpp"), str(root / "src/netstream.cpp"), str(root / "src/http.cpp"), str(root / "src/util.cpp"),
-               str(root / "tests/test_download_transfer.cpp"), "-Wl,--wrap=write", "-Wl,--wrap=fsync", "-o", str(binary), *flags]
+               str(root / "tests/test_download_transfer.cpp"), str(root / "tests/vpn_off_stub.cpp"), "-Wl,--wrap=write", "-Wl,--wrap=fsync", "-o", str(binary), *flags]
     environment = dict(os.environ)
     environment.setdefault("ASAN_OPTIONS", "detect_leaks=0")
+    socks = None
+    if os.environ.get("STREMIO_TEST_VPN"):
+        socks = SocksServer(("127.0.0.1", 0), Socks)
+        socks.target_port = server.server_port
+        socks.requests = 0
+        socks_thread = threading.Thread(target=socks.serve_forever)
+        socks_thread.start()
+        environment["STREMIO_TEST_VPN_PROXY"] = f"socks5h://127.0.0.1:{socks.server_address[1]}"
+        environment["NO_PROXY"] = environment["no_proxy"] = "*"
     try:
         subprocess.run(command, check=True, timeout=120)
-        subprocess.run([str(binary), str(folder / "jobs"), f"http://127.0.0.1:{server.server_port}", str(fixture)], check=True, timeout=180, env=environment)
+        hostname = "vpn-test.invalid" if socks else "127.0.0.1"
+        subprocess.run([str(binary), str(folder / "jobs"), f"http://{hostname}:{server.server_port}", str(fixture)], check=True, timeout=180, env=environment)
     finally:
         server.shutdown()
         server.server_close()
         thread.join()
+        if socks:
+            socks.shutdown()
+            socks.server_close()
+            socks_thread.join()
+    if socks:
+        assert socks.requests > 10, socks.requests
     # The original HTTP server is now stopped. Every container is read locally,
     # and ffmpeg decodes all copied audio/video packets without a network source.
     subprocess.run([str(binary), "--offline-probe", str(folder / "jobs")], check=True, timeout=30, env=environment)

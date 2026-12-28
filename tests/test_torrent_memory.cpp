@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #define PLATFORM_PS5_NATIVE 1
 #include "../src/torrent/engine.cpp"
+#include "torrent_vpn_stub.h"
 
 #include <atomic>
 #include <cstdlib>

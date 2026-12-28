@@ -2,6 +2,7 @@
 // fixture boundary. No Engine method, scheduler, piece verifier, cache reader,
 // transfer operation or filesystem operation is replaced in this test.
 #include "../src/torrent/engine.cpp"
+#include "torrent_vpn_stub.h"
 #include "download_transfer.h"
 #include "growing_file_stream.h"
 

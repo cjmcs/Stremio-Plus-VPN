@@ -136,9 +136,9 @@ operating system's development packages.
 The [dependency source index](docs/DEPENDENCY_SOURCES.md) records exact
 source revisions and retrieval links for the native SDK, PacBrew libraries,
 SDL, LLVM runtimes and OpenGL components. The repository also includes the
-exact NASM and FreeType source archives used by this release in
-`source-archives/`. Copy them into the appropriate build cache with the
-commands below; the normal checksum checks still apply.
+dependency archives used by the native build in `source-archives/`;
+`tools/restore-deps.sh` copies them into the build cache, and the normal
+checksum checks still apply.
 
 ## Prerequisites
 
@@ -161,11 +161,16 @@ SDK; a proprietary Sony SDK is not required.
 ## Native PS5 build
 
 ```sh
-mkdir -p .deps/vlc/dl
-cp source-archives/nasm-2.16.03.tar.xz source-archives/freetype-2.13.3.tar.xz .deps/vlc/dl/
+bash tools/restore-deps.sh
 BUILD_JOBS=4 ./build.sh deps
 BUILD_JOBS=4 ./build.sh ps5
 ```
+
+`tools/restore-deps.sh` fills `.deps/` from the archives stored in
+[`source-archives/`](source-archives/README.md), so the build needs no
+downloads. It also builds the patched Go for the WireGuard sidecar when a
+host Go is installed. Skipping it makes the setup scripts download the
+dependencies instead.
 
 The `./build.sh deps` command prepares the toolchain and builds the pinned
 static VLC engine and its media dependencies. The `./build.sh ps5` command
@@ -219,6 +224,18 @@ The native build also compiles and packages `sandbox-elevator.elf` and
 `eboot.bin`; torrent downloads start the writer through the console's local
 ELF loader on port `9021`. These payloads are separate from the native
 application executable and are validated for the loader's ELF framing.
+
+Set `PS5_GO_ROOT` to the patched Go 1.27.1 toolchain used by
+`native/wireguard_probe` to also build and package `wireguard-sidecar.elf`
+beside `eboot.bin`. Without it the build prints a skip message and the VPN
+sidecar is not packaged. The Go runtime is not linked into the title.
+Install a local WireGuard configuration at `/data/Stremio/wg.conf`; never
+include it in the application package. See `native/wireguard_sidecar/README.md`
+for configuration requirements and limitations.
+
+For the PS5 VPN/VLC dependency checkpoint, including verified source mirrors
+for archives whose official hosts are unreachable and the patched Go setup, see
+[`docs/PS5-VPN-DEPENDENCIES.md`](docs/PS5-VPN-DEPENDENCIES.md).
 
 ## Linux development build
 
@@ -316,6 +333,7 @@ python3 tests/run_metadata_storage_tests.py
 python3 tests/run_ps5_storage_tests.py
 python3 tests/run_download_directory_tests.py
 python3 tests/run_native_fcntl_tests.py
+python3 tests/run_console_dns_tests.py
 python3 tests/run_native_startup_tests.py
 python3 tests/run_native_diagnostics_tests.py
 python3 tests/run_native_heap_tests.py

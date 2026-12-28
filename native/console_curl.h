@@ -4,7 +4,7 @@
  * SPDX-License-Identifier: GPL-3.0-or-later
  *
  * PacBrew's libcurl (with OpenSSL, zlib, zstd and libpsl) links into a native
- * title, but needs console_curl.c beside it to run:
+ * title, but needs console_curl.c and console_dns.c beside it to run:
  *
  *   - getaddrinfo and friends on the system resolver (the SDK's stubs import
  *     them from a module a native title does not load: a call jumps to 0);
