@@ -6,6 +6,7 @@
 #include "calendar_date.h"
 #include "download_directory.h"
 #include "ui_language.h"
+#include "vpn.h"
 #include "torrent/engine.h"
 #include <algorithm>
 #include <cmath>
@@ -19,7 +20,7 @@ enum Row {
     SubBackground, SubColor, SubEffect, SubFont, SubDelay,
     AudioLangs, Autoplay, NextEpisodeDelay, SeekStep, ShoulderSeekStep, Resolution, ReducedMotion, Contrast,
     ControllerLight, Sounds, Volume, Statistics, Addons, Reload, DiagServer, Exit,
-    AudioPassthrough, DisplayRefresh, HdrOutput, Count
+    AudioPassthrough, DisplayRefresh, HdrOutput, Vpn, Count
 };
 
 struct LanguageChoice { const char* code; const char* italian; const char* english; };
@@ -237,6 +238,13 @@ void App::settings_refresh() {
         t("Pubblica il registro dell'app via HTTP sulla porta 9029, per i test da un computer sulla stessa rete. Nessuna autenticazione: solo in casa.",
           "Serves the app log over HTTP on port 9029, for testing from a computer on the same network. No authentication: home networks only."));
     toggle(DiagServer, settings_.diagnostics_server);
+    const std::string vpn_status = vpn::status_text();
+    vpn_status_display_ = vpn_status;
+    row(Vpn, "vpn_enabled", t("WireGuard VPN", "WireGuard VPN"),
+        t("Instrada il traffico di rete dell'app attraverso il tunnel al prossimo avvio. Richiede un file WireGuard privato in /data/Stremio/wg.conf. La modalità attuale resta attiva fino al riavvio.",
+          "Routes app network traffic through the tunnel on next launch. Requires a private WireGuard file at /data/Stremio/wg.conf. The current mode remains active until restart."));
+    toggle(Vpn, settings_.vpn_enabled);
+    s_rows[Vpn].hint = t("Stato: ", "Status: ") + vpn_status + "\n" + s_rows[Vpn].hint;
     s_sel = std::clamp(s_sel, 0, Count - 1);
     dirty_all();
 }
@@ -275,6 +283,12 @@ void App::set_setting_value(int row, float value) {
     case DisplayRefresh: settings_.display_refresh = std::clamp(n, 0, 2); break;
     case HdrOutput: settings_.hdr_output = n != 0; break;
     case DiagServer: settings_.diagnostics_server = n != 0; break;
+    case Vpn: {
+        const bool enable = n != 0;
+        settings_.vpn_enabled = enable;
+        vpn::set_enabled(enable);
+        break;
+    }
     default: return;
     }
     save_settings(); settings_refresh();

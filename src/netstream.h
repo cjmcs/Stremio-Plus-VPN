@@ -14,6 +14,7 @@
 #include <string>
 #include <thread>
 #include <vector>
+#include "http.h"
 
 struct AVIOContext;
 struct AVFormatContext;
@@ -59,7 +60,10 @@ public:
 	// player's IoHooks.
 	struct IoHooks {
 		std::vector<std::string> headers;
+		std::string credential_origin;
 		const std::atomic<bool>* abort = nullptr;
+		HttpRouting routing;
+		bool loopback = false;
 		int (*default_open)(AVFormatContext*, AVIOContext**, const char*, int, AVDictionary**) = nullptr;
 		int (*default_close)(AVFormatContext*, AVIOContext*) = nullptr;
 	};
@@ -105,6 +109,8 @@ private:
 	std::string url_;
 	std::vector<std::string> headers_;
 	const std::atomic<bool>* abort_;
+	HttpRouting routing_;
+	std::atomic<bool> loopback_{false};
 
 	std::mutex m_;
 	std::condition_variable cv_;

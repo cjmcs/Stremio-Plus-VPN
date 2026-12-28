@@ -15,6 +15,7 @@
 #include "torrent/engine.h"
 #include "util.h"
 #include "video_gl.h"
+#include "vpn.h"
 #include "display_refresh.h"
 #include "media_remote.h"
 #include "hdr_out.h"
@@ -1021,6 +1022,7 @@ int main(int argc, char** argv) {
         g_art.stop();
         g_tasks.stop();
         bt::Engine::get().shutdown();
+        vpn::stop_sidecar();
 #ifdef PLATFORM_PS5
         }
 #endif

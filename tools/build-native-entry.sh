@@ -41,7 +41,7 @@ cmake --build "$B/cmake" --parallel "$BUILD_JOBS" 2>&1 | tee "$B/compile.log"
 CC="$SDK/bin/prospero-clang"
 "$SDK/bin/prospero-clang++" -std=c++20 -O2 -fno-exceptions -fno-rtti \
     -c "$BP/tooling/native/app_crt.cpp" -o "$B/app_crt.o"
-for source in shims console_curl ps5_modules heap posix_fixes opengl_shims vlc_memory videoout_capture; do
+for source in shims console_curl console_dns ps5_modules heap posix_fixes opengl_shims vlc_memory videoout_capture; do
     "$CC" -O2 -I"$SDK/target/user/homebrew/include" -c "$HERE/$source.c" -o "$B/$source.o"
 done
 "$CC" -shared -nostdlib -fPIC -Wl,-soname,libSceVideodec2.sprx \
@@ -89,7 +89,7 @@ done
     --undefined=ps5_agc_gate2_run \
     --undefined=vlc_static_modules --defsym=__isthreaded=vlc_ps5_isthreaded \
     --allow-multiple-definition --defsym=__cxa_thread_atexit_impl=0 --defsym=__syscall=0 \
-    "$B/app_crt.o" "$B/shims.o" "$B/console_curl.o" "$B/ps5_modules.o" \
+    "$B/app_crt.o" "$B/shims.o" "$B/console_curl.o" "$B/console_dns.o" "$B/ps5_modules.o" \
     "$B/heap.o" "$B/posix_fixes.o" "$B/opengl_shims.o" "$B/vlc_memory.o" "$B/videoout_capture.o" \
     --whole-archive "$B/cmake/libstremio.a" --no-whole-archive \
     --start-group "${VLC_INPUTS[@]}" "$GL/lib/libPS5OpenGL.a" "$HB/libdht.a" "$HB/libminiupnpc.a" \
@@ -120,6 +120,11 @@ make -C "$HERE/filesystem/helper" PS5_PAYLOAD_SDK="$SDK" OUTPUT="$B/sandbox-elev
 python3 "$HERE/filesystem/validate-helper.py" "$B/sandbox-elevator.elf"
 make -C "$HERE/download_writer/helper" PS5_PAYLOAD_SDK="$SDK" OUTPUT="$B/download-writer.elf"
 python3 "$HERE/filesystem/validate-helper.py" "$B/download-writer.elf"
+if [[ -n ${PS5_GO_ROOT:-} ]]; then
+    OUTPUT="$B/wireguard-sidecar.elf" bash "$HERE/wireguard_sidecar/build-ps5.sh"
+else
+    echo "Skipping WireGuard sidecar: PS5_GO_ROOT is not set"
+fi
 
 # Assemble separately; the previous output survives any compile/sign/asset error.
 APP=$(mktemp -d "$OUT/.$TITLE.assemble.XXXXXX")
@@ -132,6 +137,9 @@ sha256sum --check --strict "$B/vlc-dependencies.sha256"
 cp "$BP/runtime/libc.prx" "$APP/sce_module/libc.prx"
 cp "$B/sandbox-elevator.elf" "$APP/sandbox-elevator.elf"
 cp "$B/download-writer.elf" "$APP/download-writer.elf"
+if [[ -n ${PS5_GO_ROOT:-} ]]; then
+    cp "$B/wireguard-sidecar.elf" "$APP/wireguard-sidecar.elf"
+fi
 python3 - "$APP_FILES/sce_sys/param.json" "$APP/sce_sys/param.json" "$TITLE" "$NAME" <<'PY'
 import json, pathlib, sys
 data = json.loads(pathlib.Path(sys.argv[1]).read_text())

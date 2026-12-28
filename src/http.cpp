@@ -2,9 +2,11 @@
 
 #include <curl/curl.h>
 #include <algorithm>
+#include <chrono>
 #include <limits>
 
 #include "util.h"
+#include "vpn.h"
 
 const char* kUserAgent = "Mozilla/5.0 (PlayStation; PlayStation 5/1.00) Stremio-PS5/1.0";
 
@@ -40,6 +42,246 @@ void http_setup_handle(void* curl) {
 #else
 	(void)curl;
 #endif
+}
+
+HttpRouting::HttpRouting() : generation(vpn::routing_generation()), vpn(vpn::enabled()) {}
+
+bool HttpRouting::valid(bool loopback) const {
+	return vpn == vpn::enabled() && ((vpn && loopback) ||
+	       (generation == vpn::routing_generation() && (!vpn || vpn::healthy())));
+}
+
+bool HttpRouting::setup(void* handle, const std::string& url) const {
+	auto* c = static_cast<CURL*>(handle);
+	const bool loopback = http_loopback_url(url);
+	if (!c || !valid(loopback)) return false;
+#if LIBCURL_VERSION_NUM >= 0x075500
+	if (curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "http,https") != CURLE_OK ||
+	    curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_STR, "http,https") != CURLE_OK) return false;
+#else
+	if (curl_easy_setopt(c, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS) != CURLE_OK ||
+	    curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS) != CURLE_OK) return false;
+#endif
+	if (curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L) != CURLE_OK) return false;
+	if (vpn) {
+		if (loopback) {
+			return curl_easy_setopt(c, CURLOPT_PROXY, "") == CURLE_OK &&
+			       curl_easy_setopt(c, CURLOPT_NOPROXY, "") == CURLE_OK && valid(true);
+		}
+		const std::string proxy = vpn::proxy_url();
+		// Never resolve the proxy name outside the tunnel, or accept an empty
+		// proxy (which curl interprets as direct routing).
+		if (proxy.compare(0, 20, "socks5h://127.0.0.1:") != 0 ||
+		    proxy.size() == 20 || proxy.find_first_not_of("0123456789", 20) != std::string::npos) return false;
+		if (curl_easy_setopt(c, CURLOPT_PROXY, proxy.c_str()) != CURLE_OK ||
+		    curl_easy_setopt(c, CURLOPT_PROXYTYPE, CURLPROXY_SOCKS5_HOSTNAME) != CURLE_OK ||
+		    curl_easy_setopt(c, CURLOPT_NOPROXY, "") != CURLE_OK) return false;
+	}
+	return valid(loopback);
+}
+
+namespace {
+struct UrlIdentity {
+	std::string origin, host, user, password;
+};
+
+bool url_identity(const std::string& url, UrlIdentity& identity) {
+	CURLU* parsed = curl_url();
+	if (!parsed) return false;
+	bool ok = curl_url_set(parsed, CURLUPART_URL, url.c_str(), 0) == CURLUE_OK;
+	auto part = [&](CURLUPart key, unsigned flags, std::string& out, bool required) {
+		char* value = nullptr;
+		const CURLUcode result = curl_url_get(parsed, key, &value, flags);
+		if (result == CURLUE_OK) { out = value; curl_free(value); return true; }
+		return !required && (result == CURLUE_NO_USER || result == CURLUE_NO_PASSWORD);
+	};
+	std::string scheme, host, port;
+	ok = ok && part(CURLUPART_SCHEME, 0, scheme, true) &&
+	     part(CURLUPART_HOST, 0, host, true) &&
+	     part(CURLUPART_PORT, CURLU_DEFAULT_PORT, port, true) &&
+	     part(CURLUPART_USER, 0, identity.user, false) &&
+	     part(CURLUPART_PASSWORD, 0, identity.password, false);
+	curl_url_cleanup(parsed);
+	if (ok) {
+		identity.host = lower(host);
+		identity.origin = lower(scheme) + "://" + identity.host + ":" + port;
+	}
+	return ok;
+}
+
+struct RedirectContext {
+	const HttpRouting& routing;
+	const HttpCurlCallbacks& callbacks;
+	std::chrono::steady_clock::time_point deadline;
+	bool loopback = false, final_headers = false, redirect = false, location = false;
+	long status = 0;
+	size_t header_bytes = 0;
+	std::vector<std::string> pending_headers;
+};
+
+size_t redirect_header(char* data, size_t size, size_t count, void* opaque) {
+	auto& ctx = *static_cast<RedirectContext*>(opaque);
+	if ((size && count > SIZE_MAX / size) || !ctx.routing.valid(ctx.loopback)) return 0;
+	const size_t bytes = size * count;
+	if (bytes > 128u * 1024 - std::min<size_t>(ctx.header_bytes, 128u * 1024)) return 0;
+	ctx.header_bytes += bytes;
+	try {
+		std::string line(data, bytes);
+		if (starts_with(line, "HTTP/")) {
+			const auto pos = line.find(' ');
+			ctx.status = pos == std::string::npos ? 0 : std::atol(line.c_str() + pos + 1);
+			ctx.redirect = ctx.status == 301 || ctx.status == 302 || ctx.status == 303 ||
+			               ctx.status == 307 || ctx.status == 308;
+			ctx.location = false;
+			ctx.pending_headers.clear();
+			ctx.final_headers = false;
+		}
+		if (ctx.redirect) {
+			ctx.pending_headers.push_back(line);
+			const auto colon = line.find(':');
+			if (colon != std::string::npos && lower(trim(line.substr(0, colon))) == "location" &&
+			    !trim(line.substr(colon + 1)).empty()) ctx.location = true;
+			if (line == "\r\n" || line == "\n") {
+				if (!ctx.location) {
+					ctx.redirect = false;
+					ctx.final_headers = true;
+					if (ctx.callbacks.header) {
+						for (auto& pending : ctx.pending_headers)
+							if (ctx.callbacks.header(&pending[0], 1, pending.size(), ctx.callbacks.header_data) != pending.size())
+								return 0;
+					}
+				}
+				ctx.pending_headers.clear();
+			}
+			return bytes;
+		}
+		if (ctx.status >= 200 && (line == "\r\n" || line == "\n")) ctx.final_headers = true;
+		return ctx.callbacks.header ? ctx.callbacks.header(data, size, count, ctx.callbacks.header_data) : bytes;
+	} catch (...) { return 0; }
+}
+
+size_t redirect_write(char* data, size_t size, size_t count, void* opaque) {
+	auto& ctx = *static_cast<RedirectContext*>(opaque);
+	if ((size && count > SIZE_MAX / size) || !ctx.routing.valid(ctx.loopback)) return 0;
+	if (ctx.redirect) return size * count;
+	return ctx.callbacks.write ? ctx.callbacks.write(data, size, count, ctx.callbacks.write_data) : size * count;
+}
+
+int redirect_progress(void* opaque, curl_off_t dt, curl_off_t dn, curl_off_t ut, curl_off_t un) {
+	auto& ctx = *static_cast<RedirectContext*>(opaque);
+	if (!ctx.routing.valid(ctx.loopback) ||
+	    (!ctx.final_headers && std::chrono::steady_clock::now() >= ctx.deadline)) return 1;
+	return ctx.callbacks.progress ? ctx.callbacks.progress(dt, dn, ut, un) : 0;
+}
+}
+
+bool http_same_origin(const std::string& first, const std::string& second) {
+	UrlIdentity a, b;
+	return http_valid_url(first) && http_valid_url(second) &&
+	       url_identity(first, a) && url_identity(second, b) && a.origin == b.origin;
+}
+
+bool http_local_redirect_target(const std::string& url) {
+	UrlIdentity parsed;
+	if (!http_valid_url(url) || !url_identity(url, parsed)) return true;
+	auto host = parsed.host;
+	while (!host.empty() && host.back() == '.') host.pop_back();
+	return host == "localhost" || (host.size() > 10 && host.compare(host.size() - 10, 10, ".localhost") == 0) ||
+	       host.compare(0, 4, "127.") == 0 || host == "0.0.0.0" || host == "[::1]" ||
+	       host == "[::]" || host.compare(0, 10, "[::ffff:7f") == 0 ||
+	       host.compare(0, 12, "[::ffff:127.") == 0 || host == "[::ffff:0.0.0.0]";
+}
+
+std::vector<std::string> http_transport_headers(const std::vector<std::string>& headers) {
+	std::vector<std::string> result;
+	for (const auto& header : headers) {
+		const auto name = lower(trim(header.substr(0, header.find(':'))));
+		if (name == "range" || name == "if-range" || name == "accept-encoding") result.push_back(header);
+	}
+	return result;
+}
+
+int http_curl_perform(void* handle, const HttpRouting& routing, const std::string& url,
+                      curl_slist* headers, const HttpCurlCallbacks& callbacks,
+                      long redirect_timeout_s, long total_timeout_s, bool post) {
+	auto* c = static_cast<CURL*>(handle);
+	UrlIdentity initial;
+	if (!c || !http_valid_url(url) || !url_identity(url, initial)) return CURLE_URL_MALFORMAT;
+	curl_slist* filtered = nullptr;
+	for (auto* h = headers; h; h = h->next) {
+		std::string line = h->data;
+		const auto colon = line.find(':');
+		const std::string name = lower(trim(line.substr(0, colon)));
+		if (name != "range" && name != "if-range" && name != "accept-encoding") continue;
+		auto* next = curl_slist_append(filtered, h->data);
+		if (!next) { curl_slist_free_all(filtered); return CURLE_OUT_OF_MEMORY; }
+		filtered = next;
+	}
+	if (post) {
+		auto* next = curl_slist_append(filtered, "Content-Type: application/json");
+		if (!next) { curl_slist_free_all(filtered); return CURLE_OUT_OF_MEMORY; }
+		filtered = next;
+	}
+	RedirectContext ctx{routing, callbacks, std::chrono::steady_clock::now() +
+	                   std::chrono::seconds(std::max(redirect_timeout_s, 1L))};
+	std::string current = url;
+	bool stripped = false;
+	CURLcode result = CURLE_OK;
+	for (int hop = 0; hop <= 8; ++hop) {
+		ctx.loopback = http_loopback_url(current);
+		ctx.final_headers = ctx.redirect = false;
+		if (callbacks.on_hop) callbacks.on_hop(ctx.loopback);
+		if (!routing.setup(c, current) ||
+		    curl_easy_setopt(c, CURLOPT_URL, current.c_str()) != CURLE_OK ||
+		    curl_easy_setopt(c, CURLOPT_HTTPHEADER, stripped ? filtered : headers) != CURLE_OK ||
+		    curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, redirect_header) != CURLE_OK ||
+		    curl_easy_setopt(c, CURLOPT_HEADERDATA, &ctx) != CURLE_OK ||
+		    curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, redirect_write) != CURLE_OK ||
+		    curl_easy_setopt(c, CURLOPT_WRITEDATA, &ctx) != CURLE_OK ||
+		    curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L) != CURLE_OK ||
+		    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, redirect_progress) != CURLE_OK ||
+		    curl_easy_setopt(c, CURLOPT_XFERINFODATA, &ctx) != CURLE_OK ||
+		    curl_easy_setopt(c, CURLOPT_IPRESOLVE, ctx.loopback ? CURL_IPRESOLVE_WHATEVER : CURL_IPRESOLVE_V4) != CURLE_OK) {
+			result = CURLE_ABORTED_BY_CALLBACK; break;
+		}
+		if (total_timeout_s > 0) {
+			auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+			    ctx.deadline - std::chrono::steady_clock::now()).count();
+			if (left <= 0) { result = CURLE_OPERATION_TIMEDOUT; break; }
+			if (curl_easy_setopt(c, CURLOPT_TIMEOUT_MS, static_cast<long>(left)) != CURLE_OK) {
+				result = CURLE_FAILED_INIT; break;
+			}
+		}
+		result = curl_easy_perform(c);
+		if (result != CURLE_OK || !routing.valid(ctx.loopback)) {
+			if (result == CURLE_OK) result = CURLE_ABORTED_BY_CALLBACK;
+			break;
+		}
+		long status = 0;
+		char* redirect = nullptr;
+		curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+		if (!ctx.redirect || curl_easy_getinfo(c, CURLINFO_REDIRECT_URL, &redirect) != CURLE_OK || !redirect) break;
+		if (hop == 8) { result = CURLE_TOO_MANY_REDIRECTS; break; }
+		std::string next = redirect;
+		UrlIdentity target;
+		if (!http_valid_url(next) || !url_identity(next, target) ||
+		    ((!target.user.empty() || !target.password.empty()) &&
+		     (target.origin != initial.origin || target.user != initial.user || target.password != initial.password))) {
+			result = CURLE_URL_MALFORMAT; break;
+		}
+		// A remote server must not redirect into the VPN sidecar's local API.
+		if (routing.vpn && !http_loopback_url(current) && http_local_redirect_target(next)) {
+			result = CURLE_URL_MALFORMAT; break;
+		}
+		if (target.origin != initial.origin) stripped = true;
+		if (post && (status == 301 || status == 302 || status == 303)) {
+			if (curl_easy_setopt(c, CURLOPT_HTTPGET, 1L) != CURLE_OK) { result = CURLE_FAILED_INIT; break; }
+			post = false;
+		}
+		current = std::move(next);
+	}
+	curl_slist_free_all(filtered);
+	return result;
 }
 
 bool http_valid_url(const std::string& url) {
@@ -92,6 +334,20 @@ bool http_valid_url(const std::string& url) {
 	return true;
 }
 
+bool http_loopback_url(const std::string& url) {
+	if (!http_valid_url(url)) return false;
+	const auto start = url.find("://") + 3;
+	const auto end = url.find_first_of("/?#", start);
+	std::string authority = url.substr(start, end == std::string::npos ? end : end - start);
+	const auto at = authority.rfind('@');
+	if (at != std::string::npos) authority.erase(0, at + 1);
+	const auto colon = authority.find(':');
+	const std::string host = authority.front() == '['
+		? authority.substr(0, authority.find(']') + 1)
+		: authority.substr(0, colon);
+	return host == "127.0.0.1" || host == "[::1]";
+}
+
 std::string http_log_target(const std::string& url) {
 	if (!http_valid_url(url)) return "[invalid URL]";
 	auto start = url.find("://") + 3;
@@ -105,12 +361,15 @@ std::string http_log_target(const std::string& url) {
 struct TransferBuffer {
 	HttpResponse* response;
 	size_t limit;
+	const HttpRouting* routing;
+	bool loopback;
 	size_t header_bytes = 0;
 	bool body_limit_hit = false, header_limit_hit = false, allocation_failed = false;
 };
 
 static size_t write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
 	auto* buffer = static_cast<TransferBuffer*>(userdata);
+	if (!buffer->routing->valid(buffer->loopback)) return 0;
 	auto& out = buffer->response->body;
 	if ((size && nmemb > std::numeric_limits<size_t>::max() / size) ||
 	    size * nmemb > buffer->limit - std::min(buffer->limit, out.size())) {
@@ -125,6 +384,7 @@ static size_t write_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
 
 static size_t header_cb(char* ptr, size_t size, size_t nmemb, void* userdata) {
 	auto* buffer = static_cast<TransferBuffer*>(userdata);
+	if (!buffer->routing->valid(buffer->loopback)) return 0;
 	constexpr size_t max_headers = 128u * 1024;
 	if ((size && nmemb > std::numeric_limits<size_t>::max() / size) ||
 	    size * nmemb > max_headers - std::min(max_headers, buffer->header_bytes)) {
@@ -175,9 +435,14 @@ static bool valid_request_header(const std::string& header) {
 	return true;
 }
 
+struct HttpProgress {
+	const std::atomic<bool>* cancel;
+	const HttpRouting* routing;
+	bool loopback;
+};
 static int progress_cb(void* clientp, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
-	auto* cancel = static_cast<const std::atomic<bool>*>(clientp);
-	return (cancel && cancel->load()) ? 1 : 0;
+	auto* progress = static_cast<HttpProgress*>(clientp);
+	return (progress->cancel && progress->cancel->load()) || !progress->routing->valid(progress->loopback);
 }
 
 static HttpResponse perform(const std::string& url, const std::string* post_body, long timeout_s,
@@ -196,8 +461,10 @@ static HttpResponse perform(const std::string& url, const std::string* post_body
 		r.error = "curl_easy_init failed";
 		return r;
 	}
+	const HttpRouting routing;
 	char errbuf[CURL_ERROR_SIZE] = {0};
-	TransferBuffer buffer{&r, max_body_bytes};
+	const bool loopback = http_loopback_url(url);
+	TransferBuffer buffer{&r, max_body_bytes, &routing, loopback};
 	struct curl_slist* hdrs = nullptr;
 	auto add_header = [&](const char* value) {
 		auto* next = curl_slist_append(hdrs, value);
@@ -218,20 +485,19 @@ static HttpResponse perform(const std::string& url, const std::string* post_body
 	curl_easy_setopt(c, CURLOPT_URL, url.c_str());
 	curl_easy_setopt(c, CURLOPT_USERAGENT, kUserAgent);
 	curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 1L);
+	if (!routing.setup(c, url)) {
+		r.error = "VPN routing unavailable";
+		if (hdrs) curl_slist_free_all(hdrs);
+		curl_easy_cleanup(c);
+		return r;
+	}
 	curl_easy_setopt(c, CURLOPT_MAXREDIRS, 8L);
-#if LIBCURL_VERSION_NUM >= 0x075500
-	curl_easy_setopt(c, CURLOPT_PROTOCOLS_STR, "http,https");
-	curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS_STR, "http,https");
-#else
-	curl_easy_setopt(c, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
-	curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
-#endif
 	curl_easy_setopt(c, CURLOPT_ACCEPT_ENCODING, "");  // whatever curl was built with (gzip, br)
 	curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 10L);
 	curl_easy_setopt(c, CURLOPT_TIMEOUT, std::max(timeout_s, 1L));
 	curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L);
 	// The PS5 has no IPv6 route; don't let an AAAA record fail the connect.
-	curl_easy_setopt(c, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
+	if (!loopback) curl_easy_setopt(c, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
 	curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf);
 	curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, write_cb);
 	curl_easy_setopt(c, CURLOPT_WRITEDATA, &buffer);
@@ -243,10 +509,14 @@ static HttpResponse perform(const std::string& url, const std::string* post_body
 	curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L);
 	if (!g_ca_bundle.empty() && file_exists(g_ca_bundle)) curl_easy_setopt(c, CURLOPT_CAINFO, g_ca_bundle.c_str());
 	http_setup_handle(c);
-	if (cancel) {
-		curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L);
-		curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, progress_cb);
-		curl_easy_setopt(c, CURLOPT_XFERINFODATA, (void*)cancel);
+	HttpProgress progress{cancel, &routing, loopback};
+	if (curl_easy_setopt(c, CURLOPT_NOPROGRESS, 0L) != CURLE_OK ||
+	    curl_easy_setopt(c, CURLOPT_XFERINFOFUNCTION, progress_cb) != CURLE_OK ||
+	    curl_easy_setopt(c, CURLOPT_XFERINFODATA, &progress) != CURLE_OK) {
+		r.error = "could not configure HTTP cancellation";
+		if (hdrs) curl_slist_free_all(hdrs);
+		curl_easy_cleanup(c);
+		return r;
 	}
 	if (hdrs) curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
 	if (post_body) {
@@ -255,7 +525,19 @@ static HttpResponse perform(const std::string& url, const std::string* post_body
 		curl_easy_setopt(c, CURLOPT_POSTFIELDSIZE, long(post_body->size()));
 	}
 
-	CURLcode rc = curl_easy_perform(c);
+	HttpCurlCallbacks callbacks;
+	callbacks.header = header_cb;
+	callbacks.header_data = &buffer;
+	callbacks.write = write_cb;
+	callbacks.write_data = &buffer;
+	callbacks.progress = [&](int64_t dt, int64_t dn, int64_t ut, int64_t un) {
+		return progress_cb(&progress, dt, dn, ut, un);
+	};
+	callbacks.on_hop = [&](bool local) { buffer.loopback = progress.loopback = local; };
+	CURLcode rc = static_cast<CURLcode>(http_curl_perform(c, routing, url, hdrs, callbacks,
+	                                                     std::max(timeout_s, 1L), std::max(timeout_s, 1L),
+	                                                     post_body != nullptr));
+	if (!routing.valid(buffer.loopback)) { r.body.clear(); r.error = "VPN routing unavailable"; }
 	if (rc != CURLE_OK) {
 		// Curl's verbose error can echo a URL containing private configuration.
 		r.error = curl_easy_strerror(rc);
