@@ -215,6 +215,20 @@ func (t *tunnel) udpAssociation() (udpTransport, context.Context) {
 	return netstackUDPTransport{network: t.net}, t.ctx
 }
 
+func (t *tunnel) resolveIPv4(ctx context.Context, host string) ([]netip.Addr, error) {
+	transport, tunnelCtx := t.udpAssociation()
+	if transport == nil || tunnelCtx == nil {
+		return nil, errors.New("VPN is not configured")
+	}
+	resolveCtx, cancel := context.WithCancel(ctx)
+	stopTunnelWatch := context.AfterFunc(tunnelCtx, cancel)
+	defer func() {
+		stopTunnelWatch()
+		cancel()
+	}()
+	return transport.resolveIPv4(resolveCtx, host)
+}
+
 type udpTransport interface {
 	resolveIPv4(context.Context, string) ([]netip.Addr, error)
 	dialUDP(context.Context, netip.AddrPort) (net.Conn, error)
@@ -395,15 +409,46 @@ func (writer activityWriter) Write(data []byte) (int, error) {
 }
 
 type api struct {
-	tunnel *tunnel
-	stop   chan struct{}
-	once   sync.Once
+	tunnel  *tunnel
+	stop    chan struct{}
+	once    sync.Once
+	resolve func(context.Context, string) ([]netip.Addr, error)
 }
 
 func (a *api) serveHTTP(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case r.URL.Path == "/health" && r.Method == http.MethodGet:
 		writeJSON(w, http.StatusOK, a.tunnel.status())
+	case r.URL.Path == "/resolve" && r.Method == http.MethodGet:
+		host := r.URL.Query().Get("host")
+		if !validDomainName(host) {
+			http.Error(w, "invalid hostname", http.StatusBadRequest)
+			return
+		}
+		resolve := a.resolve
+		if resolve == nil {
+			resolve = a.tunnel.resolveIPv4
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		addresses, err := resolve(ctx, host)
+		cancel()
+		if err != nil || len(addresses) == 0 {
+			http.Error(w, "tunneled DNS lookup failed", http.StatusBadGateway)
+			return
+		}
+		values := make([]string, 0, len(addresses))
+		for _, address := range addresses {
+			if address.Is4() && safeUDPDestination(address) {
+				values = append(values, address.String())
+			}
+		}
+		if len(values) == 0 {
+			http.Error(w, "tunneled DNS returned no usable IPv4 address", http.StatusBadGateway)
+			return
+		}
+		writeJSON(w, http.StatusOK, struct {
+			Addresses []string `json:"addresses"`
+		}{Addresses: values})
 	case r.URL.Path == "/stop" && r.Method == http.MethodPost:
 		w.WriteHeader(http.StatusNoContent)
 		a.once.Do(func() { close(a.stop) })

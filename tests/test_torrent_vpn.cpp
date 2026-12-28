@@ -11,6 +11,8 @@ std::atomic<bool> enabled{true}, healthy{true};
 std::string url;
 std::atomic<uint64_t> generation{0};
 std::atomic<int> http_calls{0};
+std::atomic<int> resolver_calls{0};
+std::atomic<bool> resolver_available{true};
 #ifdef HAVE_UPNP
 std::atomic<int> upnp_discoveries{0};
 #endif
@@ -235,6 +237,128 @@ void test_udp_invalid_ports() {
 	require(poll(&pf, 1, 0) == 0, "invalid ports never contact the proxy");
 	close(listener);
 }
+
+void test_vpn_bootstrap_resolution() {
+	auto& state = bt::impl();
+	{
+		std::lock_guard<std::mutex> lock(state.boot_m);
+		state.boot.clear();
+	}
+	resolver_calls = 0;
+	resolver_available = true;
+	bt::resolve_bootstrap();
+	if (resolver_calls != 4)
+		throw std::runtime_error("DHT sidecar resolver call count = " + std::to_string(int(resolver_calls.load())));
+	{
+		std::lock_guard<std::mutex> lock(state.boot_m);
+		require(state.boot.size() == 4, "tunneled DNS results populate the DHT bootstrap list");
+		for (const auto& address : state.boot)
+			require(address.sin_addr.s_addr == htonl(0x08080808), "bootstrap result is the tunneled DNS address");
+		state.boot.clear();
+	}
+	resolver_calls = 0;
+	resolver_available = false;
+	bt::resolve_bootstrap();
+	require(resolver_calls == 4, "failed tunneled DNS queries do not skip to direct resolution");
+	{
+		std::lock_guard<std::mutex> lock(state.boot_m);
+		require(state.boot.empty(), "failed tunneled DNS leaves DHT bootstrap empty");
+	}
+	resolver_available = true;
+}
+
+#ifdef HAVE_DHT
+void test_dht_udp_association() {
+	std::string inbound("\0\0\0\x01", 4);
+	inbound.append("\x08\x08\x08\x08\x1a\xe1", 6);
+	inbound += "response";
+	size_t inbound_size = inbound.size();
+	sockaddr_in source{};
+	require(bt::dht_unframe(inbound.data(), inbound_size, source) && inbound_size == 8 &&
+	        inbound.substr(0, inbound_size) == "response" && source.sin_addr.s_addr == htonl(0x08080808) &&
+	        ntohs(source.sin_port) == 6881, "DHT incoming SOCKS datagram restores source and payload");
+	std::string malformed("\0\x01\0\x01\x08\x08\x08\x08\x1a\xe1response", 18);
+	inbound_size = malformed.size();
+	require(!bt::dht_unframe(malformed.data(), inbound_size, source), "DHT rejects malformed SOCKS framing");
+
+	sockaddr_in proxy{}, relay{};
+	int listener = loopback_socket(SOCK_STREAM, proxy);
+	int datagram = loopback_socket(SOCK_DGRAM, relay);
+	require(listen(listener, 1) == 0, "DHT proxy listen");
+	url = "socks5h://127.0.0.1:" + std::to_string(ntohs(proxy.sin_port));
+	std::string error;
+	std::atomic<bool> datagram_seen{false};
+	int proxy_control = -1;
+	std::thread server([&] {
+		int client = -1;
+		try {
+			pollfd incoming{listener, POLLIN, 0};
+			require(poll(&incoming, 1, 3000) > 0, "DHT proxy connection arrived");
+			client = accept(listener, nullptr, nullptr);
+			require(client >= 0, "DHT proxy accept");
+			timeval timeout{3, 0};
+			setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
+			require(read_exact(client, 3) == std::string("\x05\x01\x00", 3), "DHT UDP greeting");
+			write_bytes(client, std::string("\x05\x00", 2));
+			require(read_exact(client, 10) == std::string("\x05\x03\x00\x01\0\0\0\0\0\0", 10),
+			        "DHT UDP ASSOCIATE request");
+			std::string response("\x05\x00\x00\x01", 4);
+			response.append(reinterpret_cast<const char*>(&relay.sin_addr.s_addr), 4);
+			response.append(reinterpret_cast<const char*>(&relay.sin_port), 2);
+			write_bytes(client, response);
+			char packet[128];
+			sockaddr_in from{};
+			socklen_t from_len = sizeof(from);
+			ssize_t count = recvfrom(datagram, packet, sizeof(packet), 0,
+			                         reinterpret_cast<sockaddr*>(&from), &from_len);
+			require(count == 14, "DHT proxy receives a SOCKS UDP datagram");
+			std::string expected("\0\0\0\x01\x08\x08\x08\x08\x1a\xe1ping", 14);
+			require(std::string(packet, size_t(count)) == expected, "DHT datagram stays inside SOCKS UDP framing");
+			proxy_control = client;
+			client = -1;
+			datagram_seen = true;
+		} catch (const std::exception& e) {
+			error = e.what();
+		}
+		if (client >= 0) close(client);
+	});
+
+	auto& state = bt::impl();
+	bt::dht_start();
+	if (!state.dht_ok || !state.dht_proxied || state.dht_fd < 0 || state.dht_control_fd < 0) {
+		server.join();
+		close(listener);
+		close(datagram);
+		require(false, "VPN DHT starts only with SOCKS UDP association");
+	}
+	sockaddr_in target{};
+	target.sin_family = AF_INET;
+	target.sin_addr.s_addr = htonl(0x08080808);
+	target.sin_port = htons(6881);
+	const int sent = dht_sendto(state.dht_fd, "ping", 4, 0, reinterpret_cast<sockaddr*>(&target), sizeof(target));
+	for (int i = 0; i < 300 && !datagram_seen; ++i)
+		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	server.join();
+	close(listener);
+	close(datagram);
+	require(sent == 4, "DHT outgoing UDP uses the sidecar relay");
+	require(datagram_seen, "DHT SOCKS frame arrived at the relay");
+	require(error.empty(), error.c_str());
+	healthy = false;
+	errno = 0;
+	require(dht_sendto(state.dht_fd, "ping", 4, 0, reinterpret_cast<sockaddr*>(&target), sizeof(target)) == -1 &&
+	        errno == EACCES, "DHT blocks sends when sidecar health fails");
+	healthy = true;
+	++generation;
+	errno = 0;
+	require(dht_sendto(state.dht_fd, "ping", 4, 0, reinterpret_cast<sockaddr*>(&target), sizeof(target)) == -1 &&
+	        errno == EACCES, "DHT blocks sends after a route generation change");
+	dht_uninit();
+	state.dht_ok = false;
+	bt::dht_close_transport(state);
+	if (proxy_control >= 0) close(proxy_control);
+}
+#endif
 }
 
 HttpResponse http_get(const std::string&, long, const std::atomic<bool>*,
@@ -255,6 +379,13 @@ bool enabled() { return ::enabled; }
 bool healthy() { return ::healthy; }
 std::string proxy_url() { return url; }
 uint64_t routing_generation() { return generation; }
+bool resolve_ipv4(const std::string& hostname, std::vector<std::string>& addresses) {
+	++resolver_calls;
+	addresses.clear();
+	if (!::enabled || !::healthy || !resolver_available || hostname.empty()) return false;
+	addresses.push_back("8.8.8.8");
+	return true;
+}
 }
 
 int main() {
@@ -298,6 +429,8 @@ int main() {
 		require(!bt::proxy_address("socks5h://192.0.2.1:1080", address), "proxy must be local");
 		require(!bt::proxy_address("socks5h://127.0.0.2:1080", address), "proxy must use sidecar address");
 		require(!bt::proxy_address("http://127.0.0.1:1080", address), "wrong proxy protocol");
+		healthy = true;
+		test_vpn_bootstrap_resolution();
 		bt::Torrent blocked;
 		sockaddr_in target{}; target.sin_family = AF_INET; target.sin_port = htons(6881);
 		target.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -313,10 +446,7 @@ int main() {
 		bt::open_listener();
 		require(bt::impl().listen_fd < 0, "VPN does not open listener");
 #ifdef HAVE_DHT
-		bt::dht_start();
-		require(bt::impl().dht_fd < 0, "VPN does not open DHT socket");
-		errno = 0;
-		require(dht_sendto(-1, "", 0, 0, nullptr, 0) == -1 && errno == EACCES, "VPN blocks DHT sends");
+		test_dht_udp_association();
 #endif
 #ifdef HAVE_UPNP
 		bt::impl().listen_port = 6881;

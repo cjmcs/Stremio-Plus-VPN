@@ -86,6 +86,86 @@ func TestConfigUploadEndpointIsAbsent(t *testing.T) {
 	}
 }
 
+func TestResolveEndpointUsesConfiguredTunnelResolver(t *testing.T) {
+	resolvedHost := make(chan string, 1)
+	server := httptest.NewServer(http.HandlerFunc((&api{
+		tunnel: &tunnel{},
+		stop:   make(chan struct{}),
+		resolve: func(_ context.Context, host string) ([]netip.Addr, error) {
+			resolvedHost <- host
+			return []netip.Addr{
+				netip.MustParseAddr("8.8.8.8"),
+				netip.MustParseAddr("::1"),
+				netip.MustParseAddr("224.0.0.1"),
+			}, nil
+		},
+	}).serveHTTP))
+	defer server.Close()
+	response, err := http.Get(server.URL + "/resolve?host=router.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	var result struct {
+		Addresses []string `json:"addresses"`
+	}
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("status = %d, want %d", response.StatusCode, http.StatusOK)
+	}
+	if err := json.NewDecoder(response.Body).Decode(&result); err != nil {
+		t.Fatal(err)
+	}
+	if host := <-resolvedHost; host != "router.example" {
+		t.Fatalf("resolved hostname = %q", host)
+	}
+	if len(result.Addresses) != 1 || result.Addresses[0] != "8.8.8.8" {
+		t.Fatalf("addresses=%v", result.Addresses)
+	}
+}
+
+func TestResolveEndpointFailsClosed(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc((&api{
+		tunnel: &tunnel{},
+		stop:   make(chan struct{}),
+		resolve: func(context.Context, string) ([]netip.Addr, error) {
+			return nil, errors.New("tunneled DNS unavailable")
+		},
+	}).serveHTTP))
+	defer server.Close()
+	for _, test := range []struct {
+		path string
+		want int
+	}{
+		{path: "/resolve?host=router.example", want: http.StatusBadGateway},
+		{path: "/resolve?host=bad%2Fname", want: http.StatusBadRequest},
+	} {
+		response, err := http.Get(server.URL + test.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		response.Body.Close()
+		if response.StatusCode != test.want {
+			t.Errorf("%s status = %d, want %d", test.path, response.StatusCode, test.want)
+		}
+	}
+}
+
+func TestResolveEndpointRejectsUnconfiguredTunnel(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc((&api{
+		tunnel: &tunnel{},
+		stop:   make(chan struct{}),
+	}).serveHTTP))
+	defer server.Close()
+	response, err := http.Get(server.URL + "/resolve?host=router.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusBadGateway {
+		t.Fatalf("status = %d, want %d", response.StatusCode, http.StatusBadGateway)
+	}
+}
+
 func TestStopEndpointRequestsGracefulShutdown(t *testing.T) {
 	stop := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc((&api{tunnel: &tunnel{}, stop: stop}).serveHTTP))

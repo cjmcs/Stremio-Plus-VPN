@@ -32,8 +32,12 @@ Defaults are:
 - SOCKS5: `socks5h://127.0.0.1:9022`
 - Config: `/data/Stremio/wg.conf`
 
-Only `GET /health` and `POST /stop` are provided. There is deliberately no
-configuration-upload endpoint. Health returns exactly three fields:
+`GET /health`, `GET /resolve?host=<hostname>`, and `POST /stop` are provided.
+There is deliberately no configuration-upload endpoint. `/resolve` accepts a
+valid hostname and returns IPv4 addresses obtained using the configured DNS
+through the active WireGuard network stack; unavailable tunnel DNS fails with
+an error rather than falling back to the title's resolver. Health returns
+exactly three fields:
 `tunnel` is `"up"` only when the device is configured and its last handshake
 is no more than 180 seconds old; otherwise it is `"down"`. `handshake_age_s`
 is the age in whole seconds rounded up (`-1` means no completed handshake
@@ -50,9 +54,10 @@ The SOCKS5 endpoint supports IPv4 TCP `CONNECT` and IPv4 UDP `ASSOCIATE`.
 Destination hostnames are resolved with the configured DNS through the tunnel.
 UDP associations are tied to their TCP control connection, restricted to a
 loopback client, and bounded to 16 live destination flows with five-second
-response timeouts. UDP trackers use this path when VPN mode is active. IPv6
-destinations remain unsupported. DHT, incoming peers, UPnP, and other UDP
-network paths are not currently routed through the sidecar and remain disabled
+response timeouts. UDP trackers and outgoing DHT datagrams use this path when
+VPN mode is active. DHT bootstrap names are resolved through `/resolve`; a
+failed lookup or association does not use direct DNS or UDP. IPv6 destinations
+remain unsupported. Incoming peers, UPnP, and other UDP paths remain disabled
 in VPN mode. TCP streams close after two minutes without activity. The proxy is
 limited to 64 simultaneous clients and must remain loopback-only.
 
@@ -81,13 +86,11 @@ accessible there. Redirect filtering is not a general SSRF boundary.
 ### Isolation audit status
 
 No complete outbound deny mechanism has been established for the PS5 title.
-The title routes its HTTP transfers and outgoing torrent TCP peers through
-the proxy in VPN mode, routes outgoing UDP tracker announces through SOCKS5
-UDP ASSOCIATE, and disables the torrent listener, DHT, and UPnP. DHT remains
-off because its vendored send and bootstrap resolution paths have not been
-adapted to the sidecar. The loader, download writer and filesystem elevation
-clients use direct local connections. The optional diagnostics server listens
-on all IPv4 interfaces and is disabled in VPN mode.
+The title routes its HTTP transfers, outgoing torrent TCP peers, outgoing UDP
+tracker announces, and outgoing DHT traffic through the sidecar in VPN mode.
+The torrent listener and UPnP remain disabled. The loader, download writer and
+filesystem elevation clients use direct local connections. The optional
+diagnostics server listens on all IPv4 interfaces and is disabled in VPN mode.
 
 These controls cover instrumented application paths, not every native or
 shared-module network operation.
@@ -101,22 +104,20 @@ of these paths. VPN-mode VLC playback remains blocked until all nested inputs
 and fallback paths are contained and a native build and console traffic
 observation verify the result.
 
-The VPN preference takes effect on restart. Routing-generation checks stop
-instrumented transfers when tunnel health changes, but do not prove that
-untracked sockets or operations in shared modules have stopped. The sidecar's
-encrypted packets to the numeric WireGuard peer necessarily travel outside
-the tunnel. IPv6 remains unsupported. SOCKS5 UDP is implemented for the
-outgoing torrent tracker path, but DHT and other UDP application paths remain
-disabled until their own tunnel routing is complete.
+The VPN preference takes effect on restart. Routing-generation and health
+checks stop instrumented transfers, including DHT, when tunnel health changes,
+but do not prove that untracked sockets or operations in shared modules have
+stopped. The sidecar's encrypted packets to the numeric WireGuard peer
+necessarily travel outside the tunnel. IPv6 remains unsupported. This routing
+implementation has host-test coverage only; PS5-native build, sidecar runtime,
+and traffic-path verification remain necessary before claiming native
+compatibility.
 
 ### Backlog: broader sidecar coverage
 
 The following are required extensions of the WireGuard solution, not currently
 supported VPN-mode features:
 
-- Adapt the vendored DHT send/receive and bootstrap-resolution paths to the
-  tunnel-backed UDP transport. DHT must remain disabled until all those paths
-  are routed and fail-closed.
 - Design incoming torrent-peer support around the sidecar's tunnel and
   reachable endpoint/port-forward requirements; current SOCKS5 TCP and UDP
   associations are outbound-only and do not provide an inbound listener.

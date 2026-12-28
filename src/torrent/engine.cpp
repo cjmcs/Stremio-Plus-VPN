@@ -423,6 +423,8 @@ struct Impl {
 
 	// DHT
 	int dht_fd = -1;
+	int dht_control_fd = -1;
+	bool dht_proxied = false;
 	bool dht_ok = false;
 	std::atomic<uint64_t> dht_generation{0};
 	double dht_next = 0, dht_saved = 0;
@@ -2208,6 +2210,112 @@ void upkeep(Torrent* t, double now) {
 // DHT
 
 #ifdef HAVE_DHT
+bool dht_control_exact(int fd, void* data, size_t size, bool writing) {
+	char* bytes = static_cast<char*>(data);
+	size_t offset = 0;
+	while (offset < size) {
+		ssize_t count = writing
+		    ? send(fd, bytes + offset, size - offset, MSG_NOSIGNAL)
+		    : recv(fd, bytes + offset, size - offset, 0);
+		if (count < 0 && errno == EINTR) continue;
+		if (count <= 0) return false;
+		offset += size_t(count);
+	}
+	return true;
+}
+
+bool dht_control_alive(const Impl& I) {
+	if (!I.dht_proxied || I.dht_control_fd < 0) return !I.dht_proxied;
+	pollfd control{I.dht_control_fd, POLLIN, 0};
+	if (poll(&control, 1, 0) < 0) return false;
+	return !(control.revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL));
+}
+
+bool dht_route_ok(const Impl& I) {
+	return I.dht_fd >= 0 && I.dht_generation == vpn::routing_generation() &&
+	       I.dht_proxied == vpn::enabled() && (!I.dht_proxied || (vpn::healthy() && dht_control_alive(I)));
+}
+
+void dht_close_transport(Impl& I) {
+	if (I.dht_fd >= 0) close(I.dht_fd);
+	if (I.dht_control_fd >= 0) close(I.dht_control_fd);
+	I.dht_fd = I.dht_control_fd = -1;
+	I.dht_proxied = false;
+}
+
+bool dht_open_socks_association(Impl& I) {
+	sockaddr_in proxy{};
+	if (!vpn::healthy() || !proxy_address(vpn::proxy_url(), proxy)) return false;
+	const uint64_t generation = vpn::routing_generation();
+	int control = socket(AF_INET, SOCK_STREAM, 0);
+	if (control < 0) return false;
+	timeval timeout{2, 0};
+	if (setsockopt(control, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
+	    setsockopt(control, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0) {
+		close(control);
+		return false;
+	}
+	if (connect(control, reinterpret_cast<sockaddr*>(&proxy), sizeof(proxy)) < 0) {
+		close(control);
+		return false;
+	}
+	const char greeting[] = {5, 1, 0};
+	char method[2]{};
+	const char request[] = {5, 3, 0, 1, 0, 0, 0, 0, 0, 0};
+	char response[10]{};
+	if (!dht_control_exact(control, const_cast<char*>(greeting), sizeof(greeting), true) ||
+	    !dht_control_exact(control, method, sizeof(method), false) ||
+	    method[0] != 5 || method[1] != 0 ||
+	    !dht_control_exact(control, const_cast<char*>(request), sizeof(request), true) ||
+	    !dht_control_exact(control, response, sizeof(response), false) ||
+	    uint8_t(response[0]) != 5 || uint8_t(response[1]) != 0 ||
+	    uint8_t(response[2]) != 0 || uint8_t(response[3]) != 1) {
+		close(control);
+		return false;
+	}
+	sockaddr_in relay{};
+	relay.sin_family = AF_INET;
+	memcpy(&relay.sin_addr.s_addr, response + 4, 4);
+	memcpy(&relay.sin_port, response + 8, 2);
+	if ((ntohl(relay.sin_addr.s_addr) >> 24) != 127 || !ntohs(relay.sin_port) ||
+	    generation != vpn::routing_generation() || !vpn::healthy()) {
+		close(control);
+		return false;
+	}
+	int fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (fd < 0) {
+		close(control);
+		return false;
+	}
+	sockaddr_in local{};
+	local.sin_family = AF_INET;
+	local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	if (bind(fd, reinterpret_cast<sockaddr*>(&local), sizeof(local)) < 0 ||
+	    connect(fd, reinterpret_cast<sockaddr*>(&relay), sizeof(relay)) < 0 ||
+	    generation != vpn::routing_generation() || !vpn::healthy()) {
+		close(fd);
+		close(control);
+		return false;
+	}
+	I.dht_fd = fd;
+	I.dht_control_fd = control;
+	I.dht_proxied = true;
+	I.dht_generation = generation;
+	return true;
+}
+
+bool dht_unframe(char* packet, size_t& size, sockaddr_in& from) {
+	if (size < 10 || packet[0] || packet[1] || packet[2] || uint8_t(packet[3]) != 1) return false;
+	from = {};
+	from.sin_family = AF_INET;
+	memcpy(&from.sin_addr.s_addr, packet + 4, 4);
+	memcpy(&from.sin_port, packet + 8, 2);
+	if (!usable(from)) return false;
+	size -= 10;
+	memmove(packet, packet + 10, size);
+	return true;
+}
+
 void dht_event(void* closure, int event, const unsigned char* info_hash, const void* data, size_t len) {
 	(void)closure;
 	if (event != DHT_EVENT_VALUES) return;
@@ -2218,31 +2326,37 @@ void dht_event(void* closure, int event, const unsigned char* info_hash, const v
 }
 
 void dht_start() {
-	// The DHT library sends directly through dht_sendto; until that path and
-	// bootstrap DNS are proxied, DHT must remain disabled while VPN is on.
-	if (vpn::enabled()) return;
 	Impl& I = impl();
+	const bool proxied = vpn::enabled();
+	if (proxied && !vpn::healthy()) return;
 	I.dht_generation = vpn::routing_generation();
-	I.dht_fd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (I.dht_fd < 0) {
-		dlog("dht: no UDP socket (errno %d)", errno);
-		return;
-	}
-	sockaddr_in any{};
-	any.sin_family = AF_INET;
-	// The same port number as the peer listener, so one router mapping
-	// covers both; any port if that's taken.
-	any.sin_port = htons(uint16_t(I.listen_port));
-	bool bound = I.listen_port && bind(I.dht_fd, reinterpret_cast<sockaddr*>(&any), sizeof(any)) == 0;
-	if (!bound) {
-		any.sin_port = 0;
-		bound = bind(I.dht_fd, reinterpret_cast<sockaddr*>(&any), sizeof(any)) == 0;
-	}
-	if (!bound) {
-		dlog("dht: bind failed (errno %d)", errno);
-		close(I.dht_fd);
-		I.dht_fd = -1;
-		return;
+	if (proxied) {
+		if (!dht_open_socks_association(I)) {
+			dlog("dht: SOCKS UDP association unavailable");
+			return;
+		}
+	} else {
+		I.dht_proxied = false;
+		I.dht_fd = socket(AF_INET, SOCK_DGRAM, 0);
+		if (I.dht_fd < 0) {
+			dlog("dht: no UDP socket (errno %d)", errno);
+			return;
+		}
+		sockaddr_in any{};
+		any.sin_family = AF_INET;
+		// The same port number as the peer listener, so one router mapping
+		// covers both; any port if that's taken.
+		any.sin_port = htons(uint16_t(I.listen_port));
+		bool bound = I.listen_port && bind(I.dht_fd, reinterpret_cast<sockaddr*>(&any), sizeof(any)) == 0;
+		if (!bound) {
+			any.sin_port = 0;
+			bound = bind(I.dht_fd, reinterpret_cast<sockaddr*>(&any), sizeof(any)) == 0;
+		}
+		if (!bound) {
+			dlog("dht: bind failed (errno %d)", errno);
+			dht_close_transport(I);
+			return;
+		}
 	}
 	set_nonblocking(I.dht_fd);
 	std::string saved;
@@ -2252,8 +2366,12 @@ void dht_start() {
 	const unsigned char v[4] = {'S', 'P', 0, 1};
 	if (dht_init(I.dht_fd, -1, I.dht_id, v) < 0) {
 		dlog("dht: init failed");
-		close(I.dht_fd);
-		I.dht_fd = -1;
+		dht_close_transport(I);
+		return;
+	}
+	if (!dht_route_ok(I)) {
+		dht_uninit();
+		dht_close_transport(I);
 		return;
 	}
 	I.dht_ok = true;
@@ -2279,9 +2397,8 @@ void dht_save() {
 }
 
 void dht_poll(bool readable, double now) {
-	if (vpn::enabled()) return;
 	Impl& I = impl();
-	if (!I.dht_ok) return;
+	if (!I.dht_ok || !dht_route_ok(I)) return;
 	{
 		std::lock_guard<std::mutex> lock(I.boot_m);
 		for (auto& a : I.boot) dht_ping_node(reinterpret_cast<sockaddr*>(&a), sizeof(a));
@@ -2296,8 +2413,17 @@ void dht_poll(bool readable, double now) {
 			socklen_t fl = sizeof(from);
 			ssize_t n = recvfrom(I.dht_fd, buf, sizeof(buf) - 1, 0, reinterpret_cast<sockaddr*>(&from), &fl);
 			if (n <= 0) break;
-			buf[n] = 0;  // dht_periodic wants it terminated
-			dht_periodic(buf, size_t(n), reinterpret_cast<sockaddr*>(&from), int(fl), &tosleep, dht_event, nullptr);
+			if (!dht_route_ok(I)) return;
+			size_t packet_size = size_t(n);
+			if (I.dht_proxied) {
+				sockaddr_in source{};
+				if (!dht_unframe(buf, packet_size, source)) continue;
+				memcpy(&from, &source, sizeof(source));
+				fl = sizeof(source);
+			}
+			buf[packet_size] = 0;  // dht_periodic wants it terminated
+			dht_periodic(buf, packet_size, reinterpret_cast<sockaddr*>(&from),
+			             I.dht_proxied ? sizeof(sockaddr_in) : int(fl), &tosleep, dht_event, nullptr);
 		}
 		I.dht_next = now + double(tosleep);
 	}
@@ -2328,12 +2454,27 @@ void dht_poll(bool readable, double now) {
 }
 #endif
 
-void resolve_bootstrap() {
+bool resolve_bootstrap() {
 	const uint64_t generation = vpn::routing_generation();
-	if (vpn::enabled()) return;
+	const bool proxied = vpn::enabled();
+	if (proxied && !vpn::healthy()) return false;
 	std::vector<sockaddr_in> found;
 	for (auto& h : kDhtBootstrap) {
-		if (vpn::enabled() || generation != vpn::routing_generation()) return;
+		if (vpn::enabled() != proxied || generation != vpn::routing_generation() ||
+		    (proxied && !vpn::healthy())) return false;
+		if (proxied) {
+			std::vector<std::string> addresses;
+			if (!vpn::resolve_ipv4(h[0], addresses)) continue;
+			if (generation != vpn::routing_generation() || !vpn::enabled() || !vpn::healthy()) return false;
+			for (const auto& address : addresses) {
+				sockaddr_in node{};
+				node.sin_family = AF_INET;
+				node.sin_port = htons(uint16_t(atoi(h[1])));
+				if (inet_pton(AF_INET, address.c_str(), &node.sin_addr) == 1 && usable(node))
+					found.push_back(node);
+			}
+			continue;
+		}
 		addrinfo hints{}, *res = nullptr;
 		hints.ai_family = AF_INET;
 		hints.ai_socktype = SOCK_DGRAM;
@@ -2342,8 +2483,12 @@ void resolve_bootstrap() {
 			if (r->ai_family == AF_INET) found.push_back(*reinterpret_cast<sockaddr_in*>(r->ai_addr));
 		freeaddrinfo(res);
 	}
+	if (generation != vpn::routing_generation() || proxied != vpn::enabled() ||
+	    (proxied && !vpn::healthy())) return false;
+	if (found.empty()) return false;
 	std::lock_guard<std::mutex> lock(impl().boot_m);
 	impl().boot.insert(impl().boot.end(), found.begin(), found.end());
+	return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -2358,6 +2503,7 @@ void net_loop() {
 	uint64_t generation = vpn::routing_generation();
 #ifdef HAVE_DHT
 	bool dht_attempted = false;
+	double dht_retry_at = 0;
 #endif
 	for (;;) {
 		fds.clear();
@@ -2368,31 +2514,47 @@ void net_loop() {
 			const uint64_t current_generation = vpn::routing_generation();
 			const bool route_changed = generation != current_generation;
 			generation = current_generation;
-			if (route_changed || vpn::enabled()) {
+			if (route_changed) {
 				listener_attempted = false;
 				if (I.listen_fd >= 0) close(I.listen_fd), I.listen_fd = -1;
 				I.listen_port = 0;
 				if (I.mapped_port.load()) unmap_port();
 #ifdef HAVE_DHT
 				dht_attempted = false;
+				dht_retry_at = 0;
+				I.boot_started = false;
+				{
+					std::lock_guard<std::mutex> boot_lock(I.boot_m);
+					I.boot.clear();
+				}
 				if (I.dht_ok) {
 					dht_uninit();
 					I.dht_ok = false;
 				}
+				dht_close_transport(I);
 #endif
-				if (I.dht_fd >= 0) close(I.dht_fd), I.dht_fd = -1;
+			}
+			if (vpn::enabled()) {
+				listener_attempted = false;
+				if (I.listen_fd >= 0) close(I.listen_fd), I.listen_fd = -1;
+				I.listen_port = 0;
+				if (I.mapped_port.load()) unmap_port();
 			} else {
 				if (I.listen_fd < 0 && !listener_attempted) {
 					listener_attempted = true;
 					open_listener();
 				}
-#ifdef HAVE_DHT
-				if (!dht_attempted) {
-					dht_attempted = true;
-					dht_start();
-				}
-#endif
 			}
+#ifdef HAVE_DHT
+			if (!dht_attempted && now_seconds() >= dht_retry_at) {
+				dht_attempted = true;
+				dht_start();
+				if (!I.dht_ok) {
+					dht_attempted = false;
+					dht_retry_at = now_seconds() + 5;
+				}
+			}
+#endif
 			if (I.dht_fd >= 0) fds.push_back({I.dht_fd, POLLIN, 0});
 			if (I.listen_fd >= 0) fds.push_back({I.listen_fd, POLLIN, 0});
 			for (auto& t : I.torrents)
@@ -2492,8 +2654,8 @@ void net_loop() {
 		dht_uninit();
 		I.dht_ok = false;
 	}
+	dht_close_transport(I);
 #endif
-	if (I.dht_fd >= 0) close(I.dht_fd), I.dht_fd = -1;
 	I.cv.notify_all();
 }
 
@@ -2840,9 +3002,23 @@ void tracker_worker(std::shared_ptr<Torrent> t, int worker) {
 	// One-time set-up, beside the first announces: the router mapping first
 	// (so the trackers get a port that works), the DHT's first nodes.
 	if (!vpn::enabled() && worker == 0 && !impl().map_started.exchange(true)) map_port();
-	if (!vpn::enabled() && worker == kTrackerThreads - 1 && !impl().boot_started.exchange(true)) resolve_bootstrap();
 	int round = 0;
+	double next_bootstrap_retry = 0;
+	uint64_t bootstrap_generation = vpn::routing_generation();
 	while (!tp->stopped) {
+		const uint64_t current_generation = vpn::routing_generation();
+		if (bootstrap_generation != current_generation) {
+			bootstrap_generation = current_generation;
+			next_bootstrap_retry = 0;
+		}
+		if (worker == kTrackerThreads - 1 && !impl().boot_started.load() &&
+		    now_seconds() >= next_bootstrap_retry && (!vpn::enabled() || vpn::healthy()) &&
+		    !impl().boot_started.exchange(true)) {
+			if (!resolve_bootstrap()) {
+				impl().boot_started.store(false);
+				next_bootstrap_retry = now_seconds() + 10;
+			}
+		}
 		const uint64_t discovery = tp->discovery_generation.load();
 		std::vector<std::string> list;
 		{
@@ -3226,9 +3402,30 @@ int Engine::guess_file(const std::vector<FileInfo>& files, int season, int episo
 // What the dht library asks of its user.
 extern "C" {
 int dht_sendto(int sockfd, const void* buf, int len, int flags, const struct sockaddr* to, int tolen) {
-	if (vpn::enabled() || bt::impl().dht_generation != vpn::routing_generation()) {
+	bt::Impl& state = bt::impl();
+	if (len < 0 || !to || tolen < int(sizeof(sockaddr_in)) ||
+	    state.dht_generation != vpn::routing_generation() || state.dht_proxied != vpn::enabled() ||
+	    (state.dht_proxied && (!vpn::healthy() || !bt::dht_control_alive(state)))) {
 		errno = EACCES;
 		return -1;
+	}
+	if (state.dht_proxied) {
+		const auto* target = reinterpret_cast<const sockaddr_in*>(to);
+		if (!buf || sockfd != state.dht_fd || to->sa_family != AF_INET || !bt::usable(*target) ||
+		    size_t(len) > 65507u - 10u) {
+			errno = EACCES;
+			return -1;
+		}
+		std::string packet("\0\0\0\x01", 4);
+		packet.append(reinterpret_cast<const char*>(&target->sin_addr.s_addr), 4);
+		packet.append(reinterpret_cast<const char*>(&target->sin_port), 2);
+		packet.append(static_cast<const char*>(buf), size_t(len));
+		const int result = int(send(sockfd, packet.data(), packet.size(), flags));
+		if (result < 0 || size_t(result) != packet.size() || !bt::dht_route_ok(state)) {
+			if (result >= 0) errno = EACCES;
+			return -1;
+		}
+		return len;
 	}
 	return int(sendto(sockfd, buf, size_t(len), flags, to, socklen_t(tolen)));
 }
