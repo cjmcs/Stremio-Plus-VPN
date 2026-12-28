@@ -72,6 +72,7 @@ class VlcVpnSafeguard(unittest.TestCase):
         self.assertTrue({"adaptive", "playlist", "xml", "avformat"} <= plugins)
         self.assertFalse({"http", "https", "ftp", "udp", "rtp", "gnutls",
                           "directory_demux", "memory_keystore"} & plugins)
+        self.assertIn("--disable-network", read("vendor/vlc-ps5/deps/build-deps.sh"))
         setup = read("tools/setup-vlc.sh")
         start = setup.index("if [[ ${STREMIO_VLC_VPN_RESTRICTED")
         end = setup.index("if [[ $TARGET == ps5 ]]; then", start)
@@ -81,6 +82,8 @@ class VlcVpnSafeguard(unittest.TestCase):
         self.assertRegex(setup, r'if \[\[ \$\{STREMIO_VLC_VPN_RESTRICTED:-0\} != 1 \]\]; then\s+APP_MODULES\+=" vlc_entry__ps5http"')
         cmake = read("cmake/vlc.cmake")
         self.assertIn('set(STREMIO_VLC_PROFILE "${STREMIO_VLC_TARGET}-vpn")', cmake)
+        generator = read("vendor/vlc-ps5/gen-static-modules.sh")
+        self.assertIn('plugin_list=${VLC_PLUGIN_LIST:-$here/plugins.txt}', generator)
         root_cmake = read("CMakeLists.txt")
         self.assertRegex(root_cmake, r'if\(NOT STREMIO_VLC_VPN_RESTRICTED\)\s+list\(APPEND STREMIO_SOURCES vendor/vlc-ps5/modules/ps5http.c\)')
 

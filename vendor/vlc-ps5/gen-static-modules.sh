@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Turn ps5/plugins.txt into:
+# Turn a VLC plugin list into:
 #   $out/static_modules.c  the vlc_static_modules[] table libvlc reads at startup
 #   $out/link.rsp          the plugin archives, libvlc, libvlccore and their libraries
 # Library dependencies come from each plugin's libtool .la file, as VLCKit does.
