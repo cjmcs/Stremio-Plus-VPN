@@ -14,10 +14,17 @@ http_open = source[source.index('extern "C" int stremio_vlc_http_open('):
                    source.index('extern "C" ssize_t stremio_vlc_input_read(')]
 callback = source[source.index('extern "C" ssize_t stremio_vlc_input_read('):
                   source.index('extern "C" void stremio_vlc_input_close(')]
-start_guard = source[source.index('    bool start_media(double start) {'):
-                     source.index('#ifdef PLATFORM_PS5', source.index('    bool start_media(double start) {'))]
-assert source.index('if (!input.routing_allowed())', source.index('    void run() {')) < source.index('instance = libvlc_new')
-assert source.index('if (!input.routing_allowed())', source.index('    bool start_media(double start) {')) < source.index('media = libvlc_media_new_callbacks')
+start = source.index('    bool start_media(double start) {')
+start_end = source.index('    void clear_output()', start)
+start_media = source[start:start_end]
+start_guard = start_media[:start_media.index('#ifdef PLATFORM_PS5')]
+run = source[source.index('    void run() {'):]
+assert run.index('if (!input.routing_allowed())') < run.index('instance = libvlc_new')
+assert start_media.index('if (!input.routing_allowed())') < min(
+    start_media.index('media = libvlc_media_new_' + kind) for kind in ('callbacks', 'path', 'location'))
+assert start_media.index('libvlc_media_player_set_media') < start_media.rindex(
+    'if (!input.routing_allowed())') < start_media.index('libvlc_media_player_play')
+assert run.index('if (!input.routing_allowed())', run.index('while (!stop_requested)')) < run.index('recover_decoder')
 prefix = r'''
 #include <algorithm>
 #include <atomic>
@@ -37,6 +44,8 @@ prefix = r'''
 constexpr int AVERROR_EOF = -541478725, AVERROR_EXIT = -1414092869;
 constexpr int AVSEEK_SIZE = 0x10000;
 static unsigned source_opens;
+static unsigned source_closes;
+static bool allow_open, change_during_open, enable_during_open, change_during_seek;
 namespace vpn {
 static bool active = false, ready = true;
 static uint64_t generation = 1;
@@ -61,6 +70,12 @@ struct AVIOContext {
  void* opaque; int (*read_packet)(void*, unsigned char*, int);
  int64_t (*seek)(void*, int64_t, int) = nullptr;
 };
+static int mock_read(void*, unsigned char*, int) { return 1; }
+static int64_t mock_seek(void*, int64_t offset, int) {
+ if (change_during_seek) ++vpn::generation;
+ return offset;
+}
+static AVIOContext mock_io{nullptr, mock_read, mock_seek};
 struct GrowingFileStream {
  static AVIOContext* open_avio(std::shared_ptr<Download>, std::atomic<bool>*, void*, std::string*) {
   ++source_opens; return nullptr;
@@ -83,10 +98,13 @@ struct TorrentStream {
 struct NetStream {
  static AVIOContext* open_avio(const std::string&, const std::vector<std::string>&,
                               std::atomic<bool>*, std::string*, bool = false) {
-  ++source_opens; return nullptr;
+  ++source_opens;
+  if (change_during_open) ++vpn::generation;
+  if (enable_during_open) vpn::active = true;
+  return allow_open ? &mock_io : nullptr;
  }
  static NetStream* of(AVIOContext*) { return nullptr; }
- static void close_avio(AVIOContext**) {}
+ static void close_avio(AVIOContext** io) { if (*io) { ++source_closes; *io = nullptr; } }
  std::string failure() { return "HTTP input failed"; }
 };
 static std::vector<std::string> logs;
@@ -98,7 +116,7 @@ static void dlog(const char* format, ...) {
 suffix = r'''
 static unsigned checks, calls;
 static int result;
-static bool cancel_during_read, change_during_read;
+static bool cancel_during_read, change_during_read, enable_during_read;
 static void check(bool value, const char* message) {
  ++checks; if (!value) { fprintf(stderr, "FAIL: %s\n", message); exit(1); }
 }
@@ -106,6 +124,7 @@ static int read_packet(void* opaque, unsigned char*, int size) {
  ++calls; check(size <= 256 * 1024, "bridge bounds read size");
  if (cancel_during_read) static_cast<InputOwner*>(opaque)->abort = true;
  if (change_during_read) ++vpn::generation;
+ if (enable_during_read) vpn::active = true;
  return result;
 }
 int main() {
@@ -171,7 +190,16 @@ int main() {
  vpn::ready = false;
  check(stremio_vlc_input_read(&denied_input, data, 4) == -1 &&
        denied.failure().find("disconnected") != std::string::npos, "callback surfaces VPN disconnection");
+ MediaSelection disconnected;
+ check(!disconnected.start_media(0) && disconnected.selected == 0 &&
+       disconnected.input.failure().find("disconnected") != std::string::npos,
+       "unhealthy VPN blocks media selection with a disconnection error");
  vpn::active = false; vpn::ready = true;
+ MediaSelection stale_selection;
+ ++vpn::generation;
+ check(!stale_selection.start_media(0) && stale_selection.selected == 0 &&
+       stale_selection.input.failure().find("routing changed") != std::string::npos,
+       "a VPN transition blocks media selection even when VPN is off again");
  InputOwner stale;
  ++vpn::generation;
  Input stale_input; stale_input.owner = &stale; stale_input.io = &context;
@@ -188,6 +216,43 @@ int main() {
  prior = calls;
  check(stremio_vlc_input_seek(&stale_input, 0) == -1 && calls == prior,
        "seek rejects stale routing before touching source");
+ InputOwner seek_racing;
+ context.opaque = &seek_racing;
+ Input seek_input; seek_input.owner = &seek_racing; seek_input.io = &context;
+ context.seek = [](void*, int64_t offset, int) { ++calls; ++vpn::generation; return offset; };
+ check(stremio_vlc_input_seek(&seek_input, 5) == -1 && seek_racing.fatal,
+       "seek reports failure when routing changes during source I/O");
+ InputOwner enabling;
+ context.opaque = &enabling;
+ Input enabling_input; enabling_input.owner = &enabling; enabling_input.io = &context;
+ enable_during_read = true;
+ check(stremio_vlc_input_read(&enabling_input, data, 4) == -1 && enabling.fatal,
+       "callback discards data if VPN is enabled during source I/O");
+ enable_during_read = false;
+ vpn::active = false;
+
+ allow_open = true;
+ InputOwner opened_owner;
+ void* opened = nullptr; int64_t size = -1;
+ check(stremio_vlc_http_open(&opened_owner, "https://media.example/movie", &opened, &size) == 0 &&
+       opened != nullptr, "VPN-off nested HTTP open remains available");
+ stremio_vlc_input_close(opened);
+ unsigned closes = source_closes;
+ InputOwner open_racing;
+ change_during_open = true;
+ opened = reinterpret_cast<void*>(1); size = 99;
+ check(stremio_vlc_http_open(&open_racing, "https://media.example/movie", &opened, &size) == -1 &&
+       opened == nullptr && size == -1 && source_closes == closes + 1 && open_racing.fatal,
+       "routing change during open closes the source and does not publish it");
+ change_during_open = false;
+ InputOwner open_enabling;
+ enable_during_open = true;
+ closes = source_closes; opened = reinterpret_cast<void*>(1); size = 99;
+ check(stremio_vlc_http_open(&open_enabling, "https://media.example/movie", &opened, &size) == -1 &&
+       opened == nullptr && size == -1 && source_closes == closes + 1 && open_enabling.fatal,
+       "VPN enable during open closes the source and does not publish it");
+ enable_during_open = false;
+ vpn::active = false;
  MediaSelection normal;
  check(normal.start_media(0) && normal.selected == 1, "VPN-off media selection remains available");
  printf("{\"result\":\"PASS\",\"checks\":%u}\n", checks);
