@@ -97,6 +97,16 @@ def main():
             check(b'"event":1' in request(port, "/events"), "events endpoint")
             check(b"404 Not Found" in request(port, "/unknown"), "unknown endpoint")
 
+            pending = connect(port); pending.sendall(b"GET /status HTTP/1.1\r\n")
+            command("vpn-on"); state(False)
+            check(pending.recv(1) == b"", "VPN mode closes diagnostics clients")
+            pending.close()
+            command("enable")
+            time.sleep(0.1)
+            check(not command("state")[0], "VPN mode prevents diagnostics listener")
+            command("vpn-off"); port = state(True)
+            check(b"200 OK" in request(port, "/status"), "diagnostics resumes without VPN")
+
             # Bytes arriving every half-second cannot renew the total request deadline.
             partial = connect(port); partial.sendall(b"GET /status HTTP/1.1\r\nHost:")
             start = time.monotonic()

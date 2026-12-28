@@ -1630,7 +1630,8 @@ bool proxy_address(const std::string& url, sockaddr_in& address) {
 	address = {};
 	address.sin_family = AF_INET;
 	address.sin_port = htons(uint16_t(port));
-	return port && inet_pton(AF_INET, url.substr(start, colon - start).c_str(), &address.sin_addr) == 1;
+	return port && inet_pton(AF_INET, url.substr(start, colon - start).c_str(), &address.sin_addr) == 1 &&
+	       address.sin_addr.s_addr == htonl(INADDR_LOOPBACK);
 }
 
 void connected_peer(Torrent* t, Peer* p, double now) {

@@ -235,8 +235,8 @@ void App::settings_refresh() {
           "Switches the console to HDR10 while an HDR10, HLG or Dolby Vision (profile 7 or 8) video plays on an HDR display. Needs the PS5 setting HDR: On When Supported."));
     toggle(HdrOutput, settings_.hdr_output);
     row(DiagServer, "diagnostics_server", t("Server di diagnostica", "Diagnostics server"),
-        t("Pubblica il registro dell'app via HTTP sulla porta 9029, per i test da un computer sulla stessa rete. Nessuna autenticazione: solo in casa.",
-          "Serves the app log over HTTP on port 9029, for testing from a computer on the same network. No authentication: home networks only."));
+        t("Pubblica il registro dell'app via HTTP sulla porta 9029, per i test da un computer sulla stessa rete. Nessuna autenticazione: solo in casa. Disabilitato quando la VPN è attiva.",
+          "Serves the app log over HTTP on port 9029, for testing from a computer on the same network. No authentication: home networks only. Disabled while VPN mode is active."));
     toggle(DiagServer, settings_.diagnostics_server);
     const std::string vpn_status = vpn::status_text();
     vpn_status_display_ = vpn_status;

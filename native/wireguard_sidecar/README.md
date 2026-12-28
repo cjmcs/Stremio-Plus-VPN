@@ -83,8 +83,8 @@ No complete outbound deny mechanism has been established for the PS5 title.
 The title routes its HTTP transfers and outgoing torrent TCP peers through
 the proxy in VPN mode, and disables the torrent listener, DHT, UDP trackers
 and UPnP. The loader, download writer and filesystem elevation clients use
-direct local connections. The optional diagnostics server instead listens on
-all IPv4 interfaces; it is not a loopback-only service.
+direct local connections. The optional diagnostics server listens on all IPv4
+interfaces and is disabled in VPN mode.
 
 VLC's compiled plugin list also contains network access and adaptive media
 modules, and the PS5 HTTP module uses platform networking. Its compatibility

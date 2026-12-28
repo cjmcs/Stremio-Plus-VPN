@@ -86,6 +86,8 @@ int main() {
 		sockaddr_in address{};
 		require(bt::proxy_address("socks5h://127.0.0.1:1080", address), "valid proxy");
 		require(!bt::proxy_address("socks5h://localhost:1080", address), "no blocking proxy DNS");
+		require(!bt::proxy_address("socks5h://192.0.2.1:1080", address), "proxy must be local");
+		require(!bt::proxy_address("socks5h://127.0.0.2:1080", address), "proxy must use sidecar address");
 		require(!bt::proxy_address("http://127.0.0.1:1080", address), "wrong proxy protocol");
 		bt::Torrent blocked;
 		sockaddr_in target{}; target.sin_family = AF_INET; target.sin_port = htons(6881);
