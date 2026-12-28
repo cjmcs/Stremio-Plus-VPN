@@ -73,8 +73,10 @@ class VlcVpnSafeguard(unittest.TestCase):
         self.assertFalse({"http", "https", "ftp", "udp", "rtp", "gnutls",
                           "directory_demux", "memory_keystore"} & plugins)
         setup = read("tools/setup-vlc.sh")
-        restricted = setup[setup.index("if [[ ${STREMIO_VLC_VPN_RESTRICTED"):setup.index("if [[ $TARGET == ps5 ]]")]
-        self.assertIn("static-$TARGET-vpn", restricted)
+        start = setup.index("if [[ ${STREMIO_VLC_VPN_RESTRICTED")
+        end = setup.index("if [[ $TARGET == ps5 ]]; then", start)
+        restricted = setup[start:end]
+        self.assertIn('STATIC_SUFFIX="$TARGET-vpn"', restricted)
         self.assertIn("plugins-vpn.txt", restricted)
         self.assertRegex(setup, r'if \[\[ \$\{STREMIO_VLC_VPN_RESTRICTED:-0\} != 1 \]\]; then\s+APP_MODULES\+=" vlc_entry__ps5http"')
         cmake = read("cmake/vlc.cmake")
