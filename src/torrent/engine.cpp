@@ -2699,6 +2699,9 @@ bool udp_exchange(Torrent* t, TrackerUdp& udp, const std::string& req, std::stri
 
 bool announce_udp(Torrent* t, const std::string& url, bool first, std::vector<sockaddr_in>& peers, int* interval) {
 	TrackerUdp udp;
+	// Routing mode is fixed during App::init before torrent workers start.
+	// The settings toggle is restart-required; shutdown joins these workers
+	// before stopping the sidecar, so direct mode cannot flip mid-announce.
 	udp.generation = vpn::routing_generation();
 	udp.proxied = vpn::enabled();
 	if (!udp_route_ok(t, udp.generation, udp.proxied)) return false;
