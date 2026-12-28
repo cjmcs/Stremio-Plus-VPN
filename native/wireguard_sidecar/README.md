@@ -46,14 +46,15 @@ responds `204` and gracefully closes the proxy, tunnel, and process.
 The sidecar exits nonzero before opening its API if the local config cannot be
 opened securely, is invalid, or cannot start the WireGuard device.
 
-The SOCKS5 endpoint supports IPv4 TCP `CONNECT`; hostnames are resolved using
-the configured DNS through the tunnel, then dialed as numeric IPv4 addresses
-on the userspace network stack. IPv6 destinations and SOCKS5 `UDP ASSOCIATE`
-are rejected (`0x08` and `0x07`, respectively). This sidecar does not proxy
-UDP; consumers must disable UDP trackers, DHT, UPnP, and other UDP network
-paths while using it. TCP proxy streams close after two minutes without
-activity. The proxy is limited to 64 simultaneous clients and must remain
-loopback-only.
+The SOCKS5 endpoint supports IPv4 TCP `CONNECT` and IPv4 UDP `ASSOCIATE`.
+Destination hostnames are resolved with the configured DNS through the tunnel.
+UDP associations are tied to their TCP control connection, restricted to a
+loopback client, and bounded to 16 live destination flows with five-second
+response timeouts. UDP trackers use this path when VPN mode is active. IPv6
+destinations remain unsupported. DHT, incoming peers, UPnP, and other UDP
+network paths are not currently routed through the sidecar and remain disabled
+in VPN mode. TCP streams close after two minutes without activity. The proxy is
+limited to 64 simultaneous clients and must remain loopback-only.
 
 To avoid a health-check bootstrap deadlock, the sidecar immediately performs
 a bounded five-second `example.com` DNS lookup through the configured tunnel
@@ -81,10 +82,12 @@ accessible there. Redirect filtering is not a general SSRF boundary.
 
 No complete outbound deny mechanism has been established for the PS5 title.
 The title routes its HTTP transfers and outgoing torrent TCP peers through
-the proxy in VPN mode, and disables the torrent listener, DHT, UDP trackers
-and UPnP. The loader, download writer and filesystem elevation clients use
-direct local connections. The optional diagnostics server listens on all IPv4
-interfaces and is disabled in VPN mode.
+the proxy in VPN mode, routes outgoing UDP tracker announces through SOCKS5
+UDP ASSOCIATE, and disables the torrent listener, DHT, and UPnP. DHT remains
+off because its vendored send and bootstrap resolution paths have not been
+adapted to the sidecar. The loader, download writer and filesystem elevation
+clients use direct local connections. The optional diagnostics server listens
+on all IPv4 interfaces and is disabled in VPN mode.
 
 These controls cover instrumented application paths, not every native or
 shared-module network operation.
@@ -102,19 +105,21 @@ The VPN preference takes effect on restart. Routing-generation checks stop
 instrumented transfers when tunnel health changes, but do not prove that
 untracked sockets or operations in shared modules have stopped. The sidecar's
 encrypted packets to the numeric WireGuard peer necessarily travel outside
-the tunnel. IPv6 and proxied UDP remain unsupported.
+the tunnel. IPv6 remains unsupported. SOCKS5 UDP is implemented for the
+outgoing torrent tracker path, but DHT and other UDP application paths remain
+disabled until their own tunnel routing is complete.
 
 ### Backlog: broader sidecar coverage
 
 The following are required extensions of the WireGuard solution, not currently
 supported VPN-mode features:
 
-- Add a tunnel-backed UDP transport for UDP trackers and DHT, or keep those
-  features disabled until the transport and its fail-closed behavior are
-  validated.
+- Adapt the vendored DHT send/receive and bootstrap-resolution paths to the
+  tunnel-backed UDP transport. DHT must remain disabled until all those paths
+  are routed and fail-closed.
 - Design incoming torrent-peer support around the sidecar's tunnel and
-  reachable endpoint/port-forward requirements; the current SOCKS5 proxy only
-  initiates outbound TCP connections.
+  reachable endpoint/port-forward requirements; current SOCKS5 TCP and UDP
+  associations are outbound-only and do not provide an inbound listener.
 - Route VLC playback and every nested network input through the sidecar without
   direct DNS or socket fallbacks. VLC playback remains blocked in VPN mode.
 - Invalidate active connections and reject new traffic when tunnel health or

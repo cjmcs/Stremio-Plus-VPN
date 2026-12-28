@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -14,6 +15,7 @@ import (
 	"os"
 	"os/signal"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -25,19 +27,24 @@ import (
 )
 
 const (
-	defaultAPIAddress   = "127.0.0.1:9023"
-	defaultProxyAddress = "127.0.0.1:9022"
-	defaultConfigPath   = "/data/Stremio/wg.conf"
-	maxConfigSize       = 64 * 1024
-	maxProxyConnections = 64
-	shutdownTimeout     = 5 * time.Second
-	proxyIdleTimeout    = 2 * time.Minute
+	defaultAPIAddress         = "127.0.0.1:9023"
+	defaultProxyAddress       = "127.0.0.1:9022"
+	defaultConfigPath         = "/data/Stremio/wg.conf"
+	maxConfigSize             = 64 * 1024
+	maxProxyConnections       = 64
+	maxUDPFlowsPerAssociation = 16
+	maxSOCKSUDPDatagramSize   = 65507
+	maxUDPReplyPayloadSize    = maxSOCKSUDPDatagramSize - 10
+	shutdownTimeout           = 5 * time.Second
+	proxyIdleTimeout          = 2 * time.Minute
+	udpResponseTimeout        = 5 * time.Second
 )
 
 type tunnel struct {
 	mu          sync.RWMutex
 	device      *device.Device
 	net         *netstack.Net
+	ctx         context.Context
 	cancel      context.CancelFunc
 	connections atomic.Int64
 }
@@ -115,6 +122,7 @@ func (t *tunnel) replace(input []byte) error {
 	oldCancel := t.cancel
 	t.device = wg
 	t.net = tunnelNet
+	t.ctx = ctx
 	t.cancel = cancel
 	t.mu.Unlock()
 	if oldCancel != nil {
@@ -133,6 +141,7 @@ func (t *tunnel) clear() {
 	oldCancel := t.cancel
 	t.device = nil
 	t.net = nil
+	t.ctx = nil
 	t.cancel = nil
 	t.mu.Unlock()
 	if oldCancel != nil {
@@ -195,6 +204,61 @@ func (t *tunnel) network() *netstack.Net {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 	return t.net
+}
+
+func (t *tunnel) udpAssociation() (udpTransport, context.Context) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	if t.net == nil || t.ctx == nil {
+		return nil, nil
+	}
+	return netstackUDPTransport{network: t.net}, t.ctx
+}
+
+type udpTransport interface {
+	resolveIPv4(context.Context, string) ([]netip.Addr, error)
+	dialUDP(context.Context, netip.AddrPort) (net.Conn, error)
+}
+
+type udpAssociationProvider interface {
+	udpAssociation() (udpTransport, context.Context)
+}
+
+type netstackUDPTransport struct {
+	network *netstack.Net
+}
+
+func (transport netstackUDPTransport) resolveIPv4(ctx context.Context, host string) ([]netip.Addr, error) {
+	addresses, err := transport.network.LookupContextHost(ctx, host)
+	if err != nil {
+		return nil, err
+	}
+	candidates := ipv4Candidates(addresses)
+	filtered := candidates[:0]
+	for _, address := range candidates {
+		if safeUDPDestination(address) {
+			filtered = append(filtered, address)
+		}
+	}
+	if len(filtered) == 0 {
+		return nil, errors.New("tunneled DNS returned no usable IPv4 address")
+	}
+	return filtered, nil
+}
+
+func (transport netstackUDPTransport) dialUDP(ctx context.Context, address netip.AddrPort) (net.Conn, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !address.IsValid() || !address.Addr().Is4() || address.Port() == 0 || !safeUDPDestination(address.Addr()) {
+		return nil, errors.New("invalid IPv4 UDP destination")
+	}
+	return transport.network.DialUDPAddrPort(netip.AddrPort{}, address)
+}
+
+func safeUDPDestination(address netip.Addr) bool {
+	return address.Is4() && !address.IsUnspecified() && !address.IsMulticast() &&
+		address != netip.MustParseAddr("255.255.255.255")
 }
 
 const (
@@ -506,7 +570,7 @@ func serveSOCKS5(ctx context.Context, client net.Conn, dialer tcpDialer) {
 	if _, err := io.ReadFull(reader, request[:]); err != nil || request[0] != 5 || request[2] != 0 {
 		return
 	}
-	if request[1] != 1 {
+	if request[1] != 1 && request[1] != 3 {
 		writeSOCKSReply(client, 7)
 		return
 	}
@@ -524,11 +588,31 @@ func serveSOCKS5(ctx context.Context, client net.Conn, dialer tcpDialer) {
 		return
 	}
 	port := uint16(portBytes[0])<<8 | uint16(portBytes[1])
-	if host == "" || port == 0 {
+	if host == "" || (request[1] == 1 && port == 0) {
 		writeSOCKSReply(client, 8)
 		return
 	}
 	_ = client.SetDeadline(time.Time{})
+	if request[1] == 3 {
+		provider, ok := dialer.(udpAssociationProvider)
+		if !ok {
+			writeSOCKSReply(client, 7)
+			return
+		}
+		transport, tunnelCtx := provider.udpAssociation()
+		if transport == nil || tunnelCtx == nil {
+			writeSOCKSReply(client, 5)
+			return
+		}
+		associationCtx, cancel := context.WithCancel(ctx)
+		stopTunnelWatch := context.AfterFunc(tunnelCtx, cancel)
+		defer func() {
+			stopTunnelWatch()
+			cancel()
+		}()
+		serveSOCKS5UDP(associationCtx, client, transport, host, port)
+		return
+	}
 	dialCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	upstream, err := dialer.dial(dialCtx, net.JoinHostPort(host, strconv.Itoa(int(port))))
 	cancel()
@@ -565,8 +649,429 @@ func readSOCKSHost(reader io.Reader, addressType byte) (string, error) {
 }
 
 func writeSOCKSReply(writer io.Writer, reply byte) error {
-	_, err := writer.Write([]byte{5, reply, 0, 1, 0, 0, 0, 0, 0, 0})
-	return err
+	return writeSOCKSBytes(writer, []byte{5, reply, 0, 1, 0, 0, 0, 0, 0, 0})
+}
+
+func writeSOCKSUDPAssociateReply(writer io.Writer, address *net.UDPAddr) error {
+	ip := address.IP.To4()
+	if ip == nil || address.Port < 1 || address.Port > 65535 {
+		return errors.New("invalid UDP relay address")
+	}
+	reply := []byte{5, 0, 0, 1, ip[0], ip[1], ip[2], ip[3], 0, 0}
+	reply[8] = byte(address.Port >> 8)
+	reply[9] = byte(address.Port)
+	return writeSOCKSBytes(writer, reply)
+}
+
+func writeSOCKSBytes(writer io.Writer, response []byte) error {
+	for len(response) > 0 {
+		n, err := writer.Write(response)
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return io.ErrShortWrite
+		}
+		response = response[n:]
+	}
+	return nil
+}
+
+func serveSOCKS5UDP(ctx context.Context, control net.Conn, transport udpTransport, requestedHost string, requestedPort uint16) {
+	controlIP := controlPeerIPv4(control)
+	requestedIP, err := netip.ParseAddr(requestedHost)
+	if controlIP == nil || err != nil || !requestedIP.Is4() ||
+		(!requestedIP.IsUnspecified() && (!requestedIP.IsLoopback() || requestedIP != *controlIP)) {
+		_ = writeSOCKSReply(control, 8)
+		return
+	}
+
+	relay, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		_ = writeSOCKSReply(control, 1)
+		return
+	}
+	relayAddr := relay.LocalAddr().(*net.UDPAddr)
+	if err := writeSOCKSUDPAssociateReply(control, relayAddr); err != nil {
+		_ = relay.Close()
+		return
+	}
+
+	associationCtx, cancel := context.WithCancel(ctx)
+	controlClosed := make(chan struct{})
+	go func() {
+		var extra [1]byte
+		_, _ = control.Read(extra[:])
+		close(controlClosed)
+		cancel()
+	}()
+
+	var flows sync.WaitGroup
+	flowSlots := make(chan struct{}, maxUDPFlowsPerAssociation)
+	var flowsMu sync.Mutex
+	udpFlows := make(map[netip.AddrPort]*udpFlow)
+	selections := make(map[string]*udpCandidateSelection)
+	var clientUDP *net.UDPAddr
+	var lastActivity atomic.Int64
+	lastActivity.Store(time.Now().UnixNano())
+	packet := make([]byte, maxSOCKSUDPDatagramSize+1)
+
+	for {
+		if associationCtx.Err() != nil ||
+			time.Since(time.Unix(0, lastActivity.Load())) >= proxyIdleTimeout {
+			break
+		}
+		_ = relay.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+		n, from, readErr := relay.ReadFromUDP(packet)
+		if readErr != nil {
+			if timeout, ok := readErr.(net.Error); ok && timeout.Timeout() {
+				continue
+			}
+			break
+		}
+		if n > maxSOCKSUDPDatagramSize || !from.IP.IsLoopback() || !from.IP.Equal(controlIP.AsSlice()) {
+			continue
+		}
+		if requestedPort != 0 && from.Port != int(requestedPort) {
+			continue
+		}
+		if clientUDP == nil {
+			clientUDP = &net.UDPAddr{IP: append(net.IP(nil), from.IP...), Port: from.Port, Zone: from.Zone}
+		} else if !clientUDP.IP.Equal(from.IP) || clientUDP.Port != from.Port {
+			continue
+		}
+
+		datagram, parseErr := parseSOCKSUDPDatagram(packet[:n])
+		if parseErr != nil {
+			continue
+		}
+		lastActivity.Store(time.Now().UnixNano())
+
+		resolveCtx, resolveCancel := context.WithTimeout(associationCtx, udpResponseTimeout)
+		var candidates []netip.Addr
+		if ip, parseIPErr := netip.ParseAddr(datagram.host); parseIPErr == nil {
+			if safeUDPDestination(ip) {
+				candidates = []netip.Addr{ip}
+			}
+		} else if validDomainName(datagram.host) {
+			candidates, _ = transport.resolveIPv4(resolveCtx, datagram.host)
+		}
+		resolveCancel()
+		if len(candidates) == 0 {
+			continue
+		}
+		if len(candidates) > maxUDPFlowsPerAssociation {
+			candidates = candidates[:maxUDPFlowsPerAssociation]
+		}
+		var selection *udpCandidateSelection
+		start := 0
+		if _, ipErr := netip.ParseAddr(datagram.host); ipErr != nil {
+			key := net.JoinHostPort(strings.ToLower(datagram.host), strconv.Itoa(int(datagram.port)))
+			selection = udpSelectionFor(selections, key, time.Now())
+			start = selection.candidateIndex(candidates, time.Now())
+		}
+		client := cloneUDPAddr(clientUDP)
+		for i := 0; i < len(candidates); i++ {
+			candidate := candidates[(start+i)%len(candidates)]
+			destination := netip.AddrPortFrom(candidate, datagram.port)
+			flowsMu.Lock()
+			flow := udpFlows[destination]
+			if flow != nil {
+				flow.lastActivity.Store(time.Now().UnixNano())
+				responses := flow.responses.Load()
+				sentAt := time.Now()
+				_, writeErr := flow.connection.Write(datagram.payload)
+				if selection != nil {
+					selection.record(candidate, flow, responses, sentAt, writeErr)
+				}
+				if writeErr == nil {
+					flowsMu.Unlock()
+					break
+				}
+				delete(udpFlows, destination)
+				flow.close()
+				flowsMu.Unlock()
+				break
+			}
+			flowsMu.Unlock()
+
+			acquiredSlot := false
+			select {
+			case flowSlots <- struct{}{}:
+				acquiredSlot = true
+			default:
+			}
+			if !acquiredSlot {
+				break
+			}
+			dialCtx, dialCancel := context.WithTimeout(associationCtx, udpResponseTimeout)
+			upstream, dialErr := transport.dialUDP(dialCtx, destination)
+			dialCancel()
+			if dialErr != nil {
+				<-flowSlots
+				continue
+			}
+			flowCtx, flowCancel := context.WithCancel(associationCtx)
+			flow = &udpFlow{connection: upstream, cancel: flowCancel}
+			flow.lastActivity.Store(time.Now().UnixNano())
+			flowsMu.Lock()
+			if associationCtx.Err() != nil {
+				flowsMu.Unlock()
+				flow.close()
+				<-flowSlots
+				break
+			}
+			udpFlows[destination] = flow
+			flowsMu.Unlock()
+
+			flows.Add(1)
+			go func(destination netip.AddrPort, flow *udpFlow, flowCtx context.Context, client *net.UDPAddr) {
+				defer flows.Done()
+				defer func() {
+					flowsMu.Lock()
+					if udpFlows[destination] == flow {
+						delete(udpFlows, destination)
+					}
+					flowsMu.Unlock()
+					<-flowSlots
+				}()
+				stopClose := context.AfterFunc(flowCtx, func() { _ = flow.connection.Close() })
+				defer stopClose()
+				defer flow.close()
+
+				response := make([]byte, maxUDPReplyPayloadSize+1)
+				for associationCtx.Err() == nil {
+					_ = flow.connection.SetReadDeadline(time.Now().Add(udpResponseTimeout))
+					responseSize, readErr := flow.connection.Read(response)
+					if readErr != nil {
+						if timeout, ok := readErr.(net.Error); ok && timeout.Timeout() &&
+							time.Since(time.Unix(0, flow.lastActivity.Load())) < udpResponseTimeout {
+							continue
+						}
+						return
+					}
+					if responseSize > maxUDPReplyPayloadSize {
+						continue
+					}
+					flow.lastResponseAt.Store(time.Now().UnixNano())
+					flow.responses.Add(1)
+					frame := make([]byte, 10+responseSize)
+					frame[0], frame[1], frame[2], frame[3] = 0, 0, 0, 1
+					copy(frame[4:8], destination.Addr().AsSlice())
+					binary.BigEndian.PutUint16(frame[8:10], destination.Port())
+					copy(frame[10:], response[:responseSize])
+					if _, writeErr := relay.WriteToUDP(frame, client); writeErr == nil {
+						flow.lastActivity.Store(time.Now().UnixNano())
+						lastActivity.Store(time.Now().UnixNano())
+					}
+				}
+			}(destination, flow, flowCtx, client)
+
+			responses := flow.responses.Load()
+			sentAt := time.Now()
+			_, writeErr := flow.connection.Write(datagram.payload)
+			if selection != nil {
+				selection.record(candidate, flow, responses, sentAt, writeErr)
+			}
+			if writeErr != nil {
+				flow.close()
+				break
+			}
+			flow.lastActivity.Store(time.Now().UnixNano())
+			break
+		}
+	}
+
+	cancel()
+	_ = relay.Close()
+	_ = control.SetReadDeadline(time.Now())
+	<-controlClosed
+	flows.Wait()
+}
+
+type socksUDPDatagram struct {
+	host    string
+	port    uint16
+	payload []byte
+}
+
+type udpFlow struct {
+	connection     net.Conn
+	cancel         context.CancelFunc
+	lastActivity   atomic.Int64
+	lastResponseAt atomic.Int64
+	responses      atomic.Uint64
+	closed         atomic.Bool
+	closeOnce      sync.Once
+}
+
+func (flow *udpFlow) close() {
+	flow.closeOnce.Do(func() {
+		flow.closed.Store(true)
+		flow.cancel()
+		_ = flow.connection.Close()
+	})
+}
+
+type udpCandidateSelection struct {
+	candidate      netip.Addr
+	flow           *udpFlow
+	responses      uint64
+	sentAt         time.Time
+	lastSentAt     time.Time
+	lastResponseAt time.Time
+	lastUsed       time.Time
+	failed         bool
+}
+
+func udpSelectionFor(selections map[string]*udpCandidateSelection, key string, now time.Time) *udpCandidateSelection {
+	selection := selections[key]
+	if selection == nil {
+		if len(selections) >= maxUDPFlowsPerAssociation {
+			var oldestKey string
+			var oldest time.Time
+			for existingKey, existing := range selections {
+				if oldestKey == "" || existing.lastUsed.Before(oldest) {
+					oldestKey, oldest = existingKey, existing.lastUsed
+				}
+			}
+			delete(selections, oldestKey)
+		}
+		selection = &udpCandidateSelection{}
+		selections[key] = selection
+	}
+	selection.lastUsed = now
+	return selection
+}
+
+// Only a later client datagram may use another candidate; an already submitted
+// datagram cannot safely be replayed just because its response is missing.
+func (selection *udpCandidateSelection) candidateIndex(candidates []netip.Addr, now time.Time) int {
+	for i, candidate := range candidates {
+		if candidate != selection.candidate {
+			continue
+		}
+		if selection.flow != nil {
+			selection.observeResponses(selection.flow.responses.Load())
+			if selection.flow.closed.Load() {
+				return (i + 1) % len(candidates)
+			}
+		}
+		if selection.failed || (!selection.sentAt.IsZero() && now.Sub(selection.sentAt) >= udpResponseTimeout) {
+			return (i + 1) % len(candidates)
+		}
+		return i
+	}
+	return 0
+}
+
+func (selection *udpCandidateSelection) record(candidate netip.Addr, flow *udpFlow, responses uint64, now time.Time, writeErr error) {
+	if selection.candidate != candidate || selection.flow != flow {
+		selection.candidate = candidate
+		selection.flow = flow
+		selection.responses = responses
+		selection.sentAt = now
+		selection.lastResponseAt = time.Time{}
+	} else {
+		selection.observeResponses(responses)
+		if selection.sentAt.IsZero() {
+			selection.sentAt = now
+		}
+	}
+	selection.lastSentAt = now
+	selection.failed = writeErr != nil
+}
+
+func (selection *udpCandidateSelection) observeResponses(responses uint64) {
+	if responses <= selection.responses {
+		return
+	}
+	selection.responses = responses
+	selection.lastResponseAt = time.Unix(0, selection.flow.lastResponseAt.Load())
+	if !selection.lastSentAt.After(selection.lastResponseAt) {
+		selection.sentAt = time.Time{}
+	} else if selection.sentAt.IsZero() || selection.sentAt.Before(selection.lastResponseAt) {
+		selection.sentAt = selection.lastResponseAt
+	}
+}
+
+func parseSOCKSUDPDatagram(packet []byte) (socksUDPDatagram, error) {
+	if len(packet) < 4 || packet[0] != 0 || packet[1] != 0 || packet[2] != 0 {
+		return socksUDPDatagram{}, errors.New("invalid SOCKS UDP header")
+	}
+	offset := 4
+	host := ""
+	switch packet[3] {
+	case 1:
+		if len(packet) < offset+4+2 {
+			return socksUDPDatagram{}, errors.New("short IPv4 SOCKS UDP datagram")
+		}
+		host = netip.AddrFrom4([4]byte(packet[offset : offset+4])).String()
+		offset += 4
+	case 3:
+		if len(packet) < offset+1 {
+			return socksUDPDatagram{}, errors.New("short domain SOCKS UDP datagram")
+		}
+		length := int(packet[offset])
+		offset++
+		if length == 0 || len(packet) < offset+length+2 {
+			return socksUDPDatagram{}, errors.New("invalid domain SOCKS UDP datagram")
+		}
+		host = string(packet[offset : offset+length])
+		offset += length
+	case 4:
+		return socksUDPDatagram{}, errors.New("IPv6 SOCKS UDP is unsupported")
+	default:
+		return socksUDPDatagram{}, errors.New("unsupported SOCKS UDP address type")
+	}
+	port := binary.BigEndian.Uint16(packet[offset : offset+2])
+	offset += 2
+	if port == 0 {
+		return socksUDPDatagram{}, errors.New("zero SOCKS UDP destination port")
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		if !safeUDPDestination(ip) {
+			return socksUDPDatagram{}, errors.New("unsafe SOCKS UDP destination")
+		}
+	} else if !validDomainName(host) {
+		return socksUDPDatagram{}, errors.New("invalid SOCKS UDP domain")
+	}
+	return socksUDPDatagram{host: host, port: port, payload: packet[offset:]}, nil
+}
+
+func validDomainName(name string) bool {
+	if len(name) == 0 || len(name) > 253 || strings.HasSuffix(name, ".") {
+		return false
+	}
+	for _, label := range strings.Split(name, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, character := range label {
+			if !(character >= 'a' && character <= 'z') &&
+				!(character >= 'A' && character <= 'Z') &&
+				!(character >= '0' && character <= '9') && character != '-' {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func controlPeerIPv4(control net.Conn) *netip.Addr {
+	tcpAddr, ok := control.RemoteAddr().(*net.TCPAddr)
+	if !ok || tcpAddr.IP == nil {
+		return nil
+	}
+	ip, ok := netip.AddrFromSlice(tcpAddr.IP)
+	if !ok || !ip.Is4() || !ip.IsLoopback() {
+		return nil
+	}
+	return &ip
+}
+
+func cloneUDPAddr(address *net.UDPAddr) *net.UDPAddr {
+	return &net.UDPAddr{IP: append(net.IP(nil), address.IP...), Port: address.Port, Zone: address.Zone}
 }
 
 func loopbackAddress(address string) bool {

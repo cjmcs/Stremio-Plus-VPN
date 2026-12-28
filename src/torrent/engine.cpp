@@ -2218,6 +2218,8 @@ void dht_event(void* closure, int event, const unsigned char* info_hash, const v
 }
 
 void dht_start() {
+	// The DHT library sends directly through dht_sendto; until that path and
+	// bootstrap DNS are proxied, DHT must remain disabled while VPN is on.
 	if (vpn::enabled()) return;
 	Impl& I = impl();
 	I.dht_generation = vpn::routing_generation();
@@ -2537,19 +2539,156 @@ bool announce_http(Torrent* t, const std::string& url, bool first, std::vector<s
 	return true;
 }
 
-bool udp_exchange(Torrent* t, int fd, const std::string& req, std::string& resp, uint32_t tid,
-                  uint64_t generation) {
+bool udp_route_ok(Torrent* t, uint64_t generation, bool proxied) {
+	return !t->stopped && generation == vpn::routing_generation() &&
+	       proxied == vpn::enabled() && (!proxied || vpn::healthy());
+}
+
+// Each tracker owns a UDP association, including its TCP control connection.
+struct TrackerUdp {
+	int fd = -1, control = -1;
+	uint64_t generation = 0;
+	bool proxied = false;
+	std::string destination, pinned_source;
+	~TrackerUdp() {
+		if (fd >= 0) close(fd);
+		if (control >= 0) close(control);
+	}
+	bool control_alive() const {
+		if (!proxied) return true;
+		pollfd p{control, POLLIN, 0};
+		if (poll(&p, 1, 0) < 0) return false;
+		// The server must not send data after the association reply.
+		return !(p.revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL));
+	}
+};
+
+bool tracker_control_io(Torrent* t, TrackerUdp& udp, void* data, size_t size, bool writing) {
+	char* p = static_cast<char*>(data);
+	double deadline = now_seconds() + 4;
+	while (size && now_seconds() < deadline) {
+		if (!udp_route_ok(t, udp.generation, true)) return false;
+		pollfd pf{udp.control, short(writing ? POLLOUT : POLLIN), 0};
+		int r = poll(&pf, 1, 100);
+		if (r < 0 && errno == EINTR) continue;
+		if (r < 0 || (pf.revents & (POLLERR | POLLHUP | POLLNVAL))) return false;
+		if (!r) continue;
+		ssize_t n = writing ? send(udp.control, p, size, MSG_NOSIGNAL) : recv(udp.control, p, size, 0);
+		if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+		if (n <= 0) return false;
+		p += n;
+		size -= size_t(n);
+	}
+	return size == 0 && udp_route_ok(t, udp.generation, true);
+}
+
+bool tracker_associate(Torrent* t, TrackerUdp& udp, const std::string& host, uint16_t port) {
+	sockaddr_in proxy{};
+	if (!udp_route_ok(t, udp.generation, true) || !proxy_address(vpn::proxy_url(), proxy)) return false;
+	udp.control = socket(AF_INET, SOCK_STREAM, 0);
+	if (udp.control < 0) return false;
+	set_nonblocking(udp.control);
+	int r = connect(udp.control, reinterpret_cast<sockaddr*>(&proxy), sizeof(proxy));
+	if (r < 0 && errno != EINPROGRESS) return false;
+	if (r < 0) {
+		double deadline = now_seconds() + 4;
+		for (;;) {
+			if (!udp_route_ok(t, udp.generation, true) || now_seconds() >= deadline) return false;
+			pollfd pf{udp.control, POLLOUT, 0};
+			r = poll(&pf, 1, 100);
+			if (r < 0 && errno == EINTR) continue;
+			if (r < 0 || (pf.revents & (POLLERR | POLLHUP | POLLNVAL))) return false;
+			if (r > 0) break;
+		}
+		int error = 0;
+		socklen_t len = sizeof(error);
+		if (getsockopt(udp.control, SOL_SOCKET, SO_ERROR, &error, &len) || error) return false;
+	}
+	char greeting[] = {5, 1, 0}, reply[4];
+	if (!tracker_control_io(t, udp, greeting, sizeof(greeting), true) ||
+	    !tracker_control_io(t, udp, reply, 2, false) || reply[0] != 5 || reply[1] != 0) return false;
+	char request[] = {5, 3, 0, 1, 0, 0, 0, 0, 0, 0};
+	if (!tracker_control_io(t, udp, request, sizeof(request), true) ||
+	    !tracker_control_io(t, udp, reply, 4, false) || reply[0] != 5 || reply[1] != 0 ||
+	    reply[2] != 0) return false;
+	sockaddr_in to{};
+	to.sin_family = AF_INET;
+	if (reply[3] == 1) {
+		char relay[6];
+		if (!tracker_control_io(t, udp, relay, sizeof(relay), false)) return false;
+		memcpy(&to.sin_addr, relay, 4);
+		memcpy(&to.sin_port, relay + 4, 2);
+	} else if (reply[3] == 3) {
+		unsigned char length;
+		if (!tracker_control_io(t, udp, &length, 1, false) || !length) return false;
+		std::string name(size_t(length), '\0');
+		if (!tracker_control_io(t, udp, &name[0], name.size(), false) ||
+		    !tracker_control_io(t, udp, &to.sin_port, 2, false)) return false;
+		if (name.find('\0') != std::string::npos) return false;
+		if (name == "localhost") to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+		else if (inet_pton(AF_INET, name.c_str(), &to.sin_addr) != 1) return false;
+	} else return false;
+	if (to.sin_addr.s_addr == htonl(INADDR_ANY)) to.sin_addr = proxy.sin_addr;
+	if (to.sin_addr.s_addr != htonl(INADDR_LOOPBACK) || !to.sin_port) return false;
+	in_addr ip{};
+	if (inet_pton(AF_INET, host.c_str(), &ip) == 1) {
+		udp.destination.assign(1, char(1));
+		udp.destination.append(reinterpret_cast<const char*>(&ip), 4);
+	} else {
+		if (host.empty() || host.size() > 255 || host.find('\0') != std::string::npos) return false;
+		udp.destination.assign(1, char(3));
+		udp.destination += char(host.size());
+		udp.destination += host;
+	}
+	udp.destination += char(port >> 8);
+	udp.destination += char(port);
+	udp.fd = socket(AF_INET, SOCK_DGRAM, 0);
+	if (udp.fd < 0 || !udp_route_ok(t, udp.generation, true) || !udp.control_alive()) return false;
+	return connect(udp.fd, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == 0;
+}
+
+bool tracker_unframe(TrackerUdp& udp, const char* data, size_t size, std::string& payload, uint32_t tid) {
+	if (size < 4 || data[0] || data[1] || data[2]) return false;
+	size_t address_size;
+	if (uint8_t(data[3]) == 1) address_size = 7;
+	else if (uint8_t(data[3]) == 3 && size >= 5 && uint8_t(data[4])) address_size = 4 + uint8_t(data[4]);
+	else if (uint8_t(data[3]) == 4) address_size = 19;
+	else return false;
+	if (size < 3 + address_size + 8) return false;
+	std::string source(data + 3, address_size);
+	if (source.substr(source.size() - 2) != udp.destination.substr(udp.destination.size() - 2)) return false;
+	if (!udp.pinned_source.empty()) {
+		if (source != udp.pinned_source) return false;
+	} else if (uint8_t(udp.destination[0]) == 1 || uint8_t(source[0]) == 3) {
+		if (source != udp.destination) return false;
+	}
+	const char* body = data + 3 + address_size;
+	if (be32(body + 4) != tid) return false;
+	// A relay may resolve a domain to IPv4. Pin the first transaction-matched
+	// source, so the subsequent announce must come from the same endpoint.
+	udp.pinned_source = source;
+	payload.assign(body, size - 3 - address_size);
+	return true;
+}
+
+bool udp_exchange(Torrent* t, TrackerUdp& udp, const std::string& req, std::string& resp, uint32_t tid) {
 	for (int attempt = 0; attempt < 2; attempt++) {
-		if (vpn::enabled() || generation != vpn::routing_generation()) return false;
-		if (send(fd, req.data(), req.size(), 0) < 0) return false;
+		if (!udp_route_ok(t, udp.generation, udp.proxied) || !udp.control_alive()) return false;
+		std::string packet = udp.proxied ? std::string(3, '\0') + udp.destination + req : req;
+		if (send(udp.fd, packet.data(), packet.size(), 0) != ssize_t(packet.size())) return false;
 		double until = now_seconds() + 4 + attempt * 4;
 		while (now_seconds() < until) {
-			if (t->stopped || vpn::enabled() || generation != vpn::routing_generation()) return false;
-			pollfd pf{fd, POLLIN, 0};
-			if (poll(&pf, 1, 250) <= 0) continue;
-			char buf[4096];
-			ssize_t n = recv(fd, buf, sizeof(buf), 0);
+			if (!udp_route_ok(t, udp.generation, udp.proxied) || !udp.control_alive()) return false;
+			pollfd pf{udp.fd, POLLIN, 0};
+			if (poll(&pf, 1, 100) <= 0) continue;
+			char buf[65536];
+			ssize_t n = recv(udp.fd, buf, sizeof(buf), 0);
 			if (n < 8) continue;
+			if (!udp_route_ok(t, udp.generation, udp.proxied) || !udp.control_alive()) return false;
+			if (udp.proxied) {
+				if (tracker_unframe(udp, buf, size_t(n), resp, tid)) return true;
+				continue;
+			}
 			if (be32(buf + 4) != tid) continue;
 			resp.assign(buf, size_t(n));
 			return true;
@@ -2559,8 +2698,10 @@ bool udp_exchange(Torrent* t, int fd, const std::string& req, std::string& resp,
 }
 
 bool announce_udp(Torrent* t, const std::string& url, bool first, std::vector<sockaddr_in>& peers, int* interval) {
-	const uint64_t generation = vpn::routing_generation();
-	if (vpn::enabled()) return false;
+	TrackerUdp udp;
+	udp.generation = vpn::routing_generation();
+	udp.proxied = vpn::enabled();
+	if (!udp_route_ok(t, udp.generation, udp.proxied)) return false;
 	// udp://host:port[/announce]
 	std::string rest = url.substr(6);
 	size_t slash = rest.find('/');
@@ -2568,17 +2709,32 @@ bool announce_udp(Torrent* t, const std::string& url, bool first, std::vector<so
 	size_t colon = rest.rfind(':');
 	if (colon == std::string::npos) return false;
 	std::string host = rest.substr(0, colon), port = rest.substr(colon + 1);
-	addrinfo hints{}, *res = nullptr;
-	hints.ai_family = AF_INET;
-	hints.ai_socktype = SOCK_DGRAM;
-	if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) return false;
-	sockaddr_in to = *reinterpret_cast<sockaddr_in*>(res->ai_addr);
-	freeaddrinfo(res);
-	if (vpn::enabled() || generation != vpn::routing_generation()) return false;
-	int fd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (fd < 0) return false;
+	bool connected = false;
+	if (udp.proxied) {
+		unsigned value = 0;
+		if (port.empty()) return false;
+		for (char c : port) {
+			if (c < '0' || c > '9') return false;
+			unsigned digit = unsigned(c - '0');
+			if (value > (65535u - digit) / 10u) return false;
+			value = value * 10 + digit;
+		}
+		if (!value) return false;
+		connected = tracker_associate(t, udp, host, uint16_t(value));
+	} else {
+		addrinfo hints{}, *res = nullptr;
+		hints.ai_family = AF_INET;
+		hints.ai_socktype = SOCK_DGRAM;
+		if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) return false;
+		sockaddr_in to = *reinterpret_cast<sockaddr_in*>(res->ai_addr);
+		freeaddrinfo(res);
+		if (!udp_route_ok(t, udp.generation, false)) return false;
+		udp.fd = socket(AF_INET, SOCK_DGRAM, 0);
+		if (udp.fd >= 0 && udp_route_ok(t, udp.generation, false))
+			connected = connect(udp.fd, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == 0;
+	}
 	bool ok = false;
-	if (connect(fd, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == 0) {
+	if (connected) {
 		uint32_t tid;
 		random_bytes(&tid, 4);
 		std::string req;
@@ -2586,7 +2742,7 @@ bool announce_udp(Torrent* t, const std::string& url, bool first, std::vector<so
 		put32(req, 0);  // connect
 		put32(req, tid);
 		std::string resp;
-		if (udp_exchange(t, fd, req, resp, tid, generation) && resp.size() >= 16 && be32(resp.data()) == 0) {
+		if (udp_exchange(t, udp, req, resp, tid) && resp.size() >= 16 && be32(resp.data()) == 0) {
 			std::string conn = resp.substr(8, 8);
 			random_bytes(&tid, 4);
 			uint32_t key;
@@ -2606,14 +2762,14 @@ bool announce_udp(Torrent* t, const std::string& url, bool first, std::vector<so
 			put32(req, 200);  // num want
 			int port = announce_port();
 			req += char(port >> 8), req += char(port & 0xff);
-			if (udp_exchange(t, fd, req, resp, tid, generation) && resp.size() >= 20 && be32(resp.data()) == 1) {
+			if (udp_exchange(t, udp, req, resp, tid) && resp.size() >= 20 && be32(resp.data()) == 1 &&
+			    udp_route_ok(t, udp.generation, udp.proxied) && udp.control_alive()) {
 				*interval = int(be32(resp.data() + 8));
 				parse_compact(resp.substr(20), peers);
 				ok = true;
 			}
 		}
 	}
-	close(fd);
 	return ok;
 }
 
@@ -2693,12 +2849,13 @@ void tracker_worker(std::shared_ptr<Torrent> t, int worker) {
 		int min_interval = 0;
 		if (!tp->idle) {
 			for (size_t i = size_t(worker); i < list.size() && !tp->stopped; i += kTrackerThreads) {
-				if (vpn::enabled() && (!vpn::healthy() || starts_with(list[i], "udp://"))) continue;
+				if (vpn::enabled() && !vpn::healthy()) continue;
 				std::vector<sockaddr_in> peers;
 				int interval = 0;
+				uint64_t route = vpn::routing_generation();
 				bool ok = starts_with(list[i], "udp://") ? announce_udp(tp, list[i], round == 0, peers, &interval)
 				                                         : announce_http(tp, list[i], round == 0, peers, &interval);
-				if (ok) {
+				if (ok && route == vpn::routing_generation() && (!vpn::enabled() || vpn::healthy())) {
 					std::lock_guard<std::mutex> lock(tp->trk_m);
 					tp->tracker_peers.insert(tp->tracker_peers.end(), peers.begin(), peers.end());
 					if (interval > 0 && (min_interval == 0 || interval < min_interval)) min_interval = interval;
