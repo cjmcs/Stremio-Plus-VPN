@@ -20,13 +20,22 @@ mkdir -p -- "$launcher_dir"
 
 launcher_archive="$build_dir/ps5-tailscale.tar.gz"
 launcher_sha256=f46185013815438e84f05bcd03174a0a9faec80664fa456028d933dd2f36a3fd
-curl -fL --retry 3 --connect-timeout 20 --max-time 600 \
-    -o "$launcher_archive" \
-    https://github.com/holdmysocks/ps5-tailscale/archive/872a4e9e9b25fa2605ed21a0c59161654cd24715.tar.gz
+launcher_cache="$repo_root/.deps/downloads/ps5-tailscale-872a4e9e.tar.gz"
+if [[ -f $launcher_cache ]]; then
+    cp -- "$launcher_cache" "$launcher_archive"
+else
+    curl -fL --retry 3 --connect-timeout 20 --max-time 600 \
+        -o "$launcher_archive" \
+        https://github.com/holdmysocks/ps5-tailscale/archive/872a4e9e9b25fa2605ed21a0c59161654cd24715.tar.gz
+fi
 printf '%s  %s\n' "$launcher_sha256" "$launcher_archive" | sha256sum --check --strict
 tar -xzf "$launcher_archive" --strip-components=1 -C "$launcher_dir"
 patch -d "$launcher_dir" -p1 --forward < "$script_dir/launcher.patch"
 
+# Use the module copies restored by tools/restore-deps.sh; go.sum still applies.
+if [[ -d $repo_root/.deps/go-modules/download ]]; then
+    export GOPROXY="file://$repo_root/.deps/go-modules/download"
+fi
 go_bin="$build_dir/wireguard-sidecar.bin"
 (
     cd -- "$script_dir"

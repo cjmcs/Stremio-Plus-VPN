@@ -19,7 +19,8 @@ Not verified: anything on a console. Sidecar launch through the loader,
 netstack throughput and VPN isolation still need PS5 testing.
 
 Build outputs and caches (`.deps/`, `build/`, `dist/`) are ignored by Git and
-are absent from a fresh clone; rebuild them with the steps below.
+are absent from a fresh clone; rebuild them with the steps below. The
+dependency inputs themselves are stored in `source-archives/`.
 
 ## Source archives
 
@@ -74,13 +75,16 @@ and 1.4.7 but not 1.4.6; `github.com/videolan/dav1d` has no release asset.
 
 ## Rebuild
 
-1. Install the host packages from [`BUILDING.md`](../BUILDING.md).
-2. Create `.deps/vlc/dl/` and place the archives from the table above there
-   under the listed filenames. The build scripts check each cached archive
-   and refuse a checksum mismatch.
-3. Build the patched Go root (for example in `.deps/go1.27.1-ps5`) and export
-   `PS5_GO_ROOT` to it. Without it the sidecar is skipped and not packaged.
-4. Run `BUILD_JOBS=4 ./build.sh ps5` from the repository root.
+All of the archives above, the toolchain packages, the Git snapshots, the
+MkPFS wheels and the Go inputs are stored in
+[`source-archives/`](../source-archives/README.md), so no downloads are needed.
+
+1. Install the host packages from [`BUILDING.md`](../BUILDING.md), and a host
+   Go (1.26 worked) if the WireGuard sidecar is wanted.
+2. Run `bash tools/restore-deps.sh`. It verifies every stored file, fills
+   `.deps/`, and builds the patched Go in `.deps/go1.27.1-ps5`, which the
+   build then uses as `PS5_GO_ROOT` unless that variable is already set.
+3. Run `BUILD_JOBS=4 ./build.sh ps5` from the repository root.
 
 Do not put a WireGuard configuration, keys, or credentials in the repository,
 dependency cache, build logs, or this checkpoint. The console configuration

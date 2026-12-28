@@ -136,9 +136,9 @@ operating system's development packages.
 The [dependency source index](docs/DEPENDENCY_SOURCES.md) records exact
 source revisions and retrieval links for the native SDK, PacBrew libraries,
 SDL, LLVM runtimes and OpenGL components. The repository also includes the
-exact NASM and FreeType source archives used by this release in
-`source-archives/`. Copy them into the appropriate build cache with the
-commands below; the normal checksum checks still apply.
+dependency archives used by the native build in `source-archives/`;
+`tools/restore-deps.sh` copies them into the build cache, and the normal
+checksum checks still apply.
 
 ## Prerequisites
 
@@ -161,11 +161,16 @@ SDK; a proprietary Sony SDK is not required.
 ## Native PS5 build
 
 ```sh
-mkdir -p .deps/vlc/dl
-cp source-archives/nasm-2.16.03.tar.xz source-archives/freetype-2.13.3.tar.xz .deps/vlc/dl/
+bash tools/restore-deps.sh
 BUILD_JOBS=4 ./build.sh deps
 BUILD_JOBS=4 ./build.sh ps5
 ```
+
+`tools/restore-deps.sh` fills `.deps/` from the archives stored in
+[`source-archives/`](source-archives/README.md), so the build needs no
+downloads. It also builds the patched Go for the WireGuard sidecar when a
+host Go is installed. Skipping it makes the setup scripts download the
+dependencies instead.
 
 The `./build.sh deps` command prepares the toolchain and builds the pinned
 static VLC engine and its media dependencies. The `./build.sh ps5` command
