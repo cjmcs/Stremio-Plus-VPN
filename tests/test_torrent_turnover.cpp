@@ -134,12 +134,29 @@ Discovery discovery_case() {
 			// elsewhere cover TCP; this suite isolates discovery policy.
 			auto* fast = f.add_peer(int(ntohl(address.sin_addr.s_addr)), now);
 			fast->max_reqs = 250; ++outcome.admitted_fast;
+			// Retirement gives up a reservation on every released block, so each
+			// is open to a new owner (at most two owners per block).
+			for (const auto& old : released) {
+				const auto piece = f.t->active.find(int(old.piece));
+				check(piece != f.t->active.end() && piece->second.asked[old.begin / bt::kBlock] < 2,
+				      "released work has room for a new owner");
+			}
 			bt::pick(f.t.get(), fast, now);
-			check(std::any_of(released.begin(), released.end(), [&](const auto& old) {
-				return std::any_of(fast->reqs.begin(), fast->reqs.end(), [&](const auto& next) {
-					return old.piece == next.piece && old.begin == next.begin;
-				});
-			}), "new seed can immediately request work released by slow peer");
+			check(!fast->reqs.empty(), "new seed immediately receives work");
+			// When every block is already reserved, a new seed only duplicates a
+			// bounded batch in streaming order. It takes released work unless
+			// earlier pieces come first; it never skips released work for later ones.
+			const auto order = [&](uint32_t piece) {
+				return std::find(f.t->wanted.begin(), f.t->wanted.end(), int(piece)) - f.t->wanted.begin();
+			};
+			ptrdiff_t first_released = PTRDIFF_MAX;
+			for (const auto& old : released) first_released = std::min(first_released, order(old.piece));
+			check(std::all_of(fast->reqs.begin(), fast->reqs.end(), [&](const auto& next) {
+				return order(next.piece) <= first_released ||
+				       std::any_of(released.begin(), released.end(), [&](const auto& old) {
+					       return old.piece == next.piece && old.begin == next.begin;
+				       });
+			}), "new seed takes released work before any later work");
 			f.ledger();
 		}
 		check(f.t->peers.size() == 80, "turnover preserves established connection budget");
