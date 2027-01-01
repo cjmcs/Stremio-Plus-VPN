@@ -22,6 +22,8 @@ namespace hui::gfx::font_format
 
 constexpr std::uint32_t kMagic = 0x46505a50; // "PZPF"
 constexpr std::uint32_t kVersion = 1;
+// Thai substitution glyphs are keyed by face glyph index, beyond Unicode.
+constexpr std::uint32_t kThaiGlyph = 0x110000;
 
 struct Header
 {

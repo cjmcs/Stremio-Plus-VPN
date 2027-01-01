@@ -10,8 +10,10 @@
 #include "download_text.h"
 #include "http.h"
 #include "stream_presentation.h"
+#include "torbox.h"
 #include "torrent/engine.h"
 #include "torrent/torrent_stream.h"
+#include "vpn.h"
 
 static std::string random_id() {
 	static const char* hex = "0123456789abcdef";
@@ -1103,10 +1105,17 @@ void App::play_stream(const Stream& st, bool transcode) {
 
 void App::start_stream_playback(const Stream& st, bool transcode, double start) {
 	std::string srv = server();
+	const bool usenet_source = st.kind == StreamKind::Nzb;
+	if (usenet_source && (!vpn::enabled() || !vpn::healthy() || transcode)) {
+		show_toast(transcode ? "Usenet cannot be transcoded by the streaming server."
+		                     : "Connect to WireGuard before opening Usenet.", 8);
+		return;
+	}
 	bool torrent = st.url.empty() && !st.info_hash.empty();
 	// Torrents play with the app's own engine, unless Settings says to use
 	// the server; transcoding is always the server's.
 	bool builtin = torrent && !transcode && (settings_.builtin_torrents || srv.empty());
+	const std::string torbox_key = builtin ? settings_.torbox_key : std::string();
 	if (torrent && !builtin && srv.empty()) {
 		show_toast("Torrent streams need your Stremio streaming server: set it in Settings.", 6);
 		return;
@@ -1149,8 +1158,10 @@ void App::start_stream_playback(const Stream& st, bool transcode, double start) 
 	launch_image = art(w_item_.background, ArtKind::Background);
 	launch_logo = art(w_item_.logo, ArtKind::LaunchLogo);
 	launch_progress = -1;
-	launch_status = builtin   ? "Finding peers..."
+	launch_status = !torbox_key.empty() ? "Checking TorBox cache..."
+	                : builtin ? "Finding peers..."
 	                : torrent ? "Preparing torrent..."
+	                : usenet_source ? "Opening Usenet source..."
 	                : transcode ? "Starting transcoding on the server..."
 	                            : "Opening stream...";
 	if (start > 0) launch_status += "  Resume at " + format_time(start);
@@ -1161,6 +1172,8 @@ void App::start_stream_playback(const Stream& st, bool transcode, double start) 
 		std::vector<std::string> headers;
 		int file_idx = -1;
 		uint64_t file_size = 0;
+		bool from_torbox = false;
+		std::shared_ptr<const usenet::Media> usenet_input;
 	};
 	int season = -1, episode = -1;
 	if (d_series)
@@ -1176,11 +1189,28 @@ void App::start_stream_playback(const Stream& st, bool transcode, double start) 
 	// Only the worker owns the lease; its UI completion callback does not.
 	auto torrent_resolution = builtin ? downloads_.acquire_torrent_resolution() : std::shared_ptr<void>{};
 	bg<Res>(
-	    [s, srv, torrent, builtin, transcode, season, episode, cancel, download_manager = &downloads_,
+	    [s, srv, torrent, builtin, transcode, usenet_source, season, episode, cancel, torbox_key, download_manager = &downloads_,
 	     torrent_resolution = std::move(torrent_resolution)]() {
 		    Res r;
+		    if (usenet_source) {
+			    r.usenet_input = usenet::prepare_media(s.nzb_url, s.nzb_servers, season, episode, cancel.get(), r.error);
+			    if (r.usenet_input) r.url = "usenet-input";
+			    else if (r.error.empty()) r.error = "Usenet playback could not be prepared.";
+			    return r;
+		    }
 		    std::string media = s.url;
 		    if (!s.url.empty()) r.headers = s.request_headers;
+		    if (!torbox_key.empty()) {
+			    auto cached = torbox::resolve(torbox_key, s.info_hash, s.file_idx, season, episode, cancel.get());
+			    if (!cached.error.empty()) { r.error = std::move(cached.error); return r; }
+			    if (!cached.url.empty()) {
+				    r.url = std::move(cached.url);
+				    r.filename = std::move(cached.filename);
+				    r.file_size = cached.size;
+				    r.from_torbox = true;
+				    return r;
+			    }
+		    }
 		    if (builtin) {
 			    if (!download_manager->wait_for_torrent_idle(*cancel)) { r.error = "cancelled"; return r; }
 			    // The app's own engine: start it, wait for the file list (the
@@ -1315,7 +1345,10 @@ void App::start_stream_playback(const Stream& st, bool transcode, double start) 
 			    dirty_all();
 			    return;
 		    }
-		    if (builtin) t_stats_url_ = r.url;
+		    if (r.from_torbox) {
+			    t_visible = false;
+			    if (w_torrent_slot_) { downloads_.set_torrent_playback_active(false); w_torrent_slot_ = false; }
+		    } else if (builtin) t_stats_url_ = r.url;
 		    else if (r.file_idx >= 0)
 			    t_stats_url_ = srv + "/" + s.info_hash + "/" + std::to_string(r.file_idx) + "/stats.json";
 		    if (r.file_idx >= 0) w_stream_.file_idx = r.file_idx;
@@ -1329,6 +1362,6 @@ void App::start_stream_playback(const Stream& st, bool transcode, double start) 
 		    // connection from the server gave 3-6 MB/s, six 8 MB/s; PS5
 		    // 2026-10-06). Not for transcoding, which is a playlist of pieces.
 		    bool par = r.url.find("/hlsv2/") == std::string::npos;
-		    watch_start(r.url, r.headers, start, title, subtitle, par);
+		    watch_start(r.url, r.headers, start, title, subtitle, par, std::move(r.usenet_input));
 	    });
 }

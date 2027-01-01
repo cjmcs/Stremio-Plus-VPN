@@ -12,6 +12,7 @@ std::string url;
 std::atomic<uint64_t> generation{0};
 std::atomic<int> http_calls{0};
 std::string last_http_url;
+std::vector<std::string> last_http_headers;
 std::atomic<int> resolver_calls{0};
 std::atomic<bool> resolver_available{true};
 #ifdef HAVE_UPNP
@@ -444,9 +445,10 @@ void test_dht_udp_association() {
 }
 
 HttpResponse http_get(const std::string& target, long, const std::atomic<bool>*,
-                      const std::vector<std::string>&, size_t) {
+                      const std::vector<std::string>& headers, size_t) {
 	++http_calls;
 	last_http_url = target;
+	last_http_headers = headers;
 	HttpResponse response;
 	if (target.find("/scrape") != std::string::npos) {
 		response.status = 200;
@@ -506,7 +508,8 @@ int main() {
 		bt::announce_http(&blocked, "http://127.0.0.1:9", true, peers, &interval);
 		require(http_calls == 0, "VPN rejects local tracker URLs");
 		bt::announce_http(&blocked, "https://tracker.invalid.example/announce", true, peers, &interval);
-		require(http_calls == 1, "HTTP trackers use the shared HTTP transport");
+		require(http_calls == 1 && last_http_headers == std::vector<std::string>{"User-Agent: Stremio-PS5/1.0"},
+		        "HTTP announces use the shared transport with a non-browser tracker user agent");
 		require(bt::scrape_url("https://t.example/x/announce.php?passkey=k") == "https://t.example/x/scrape.php?passkey=k" &&
 		        bt::scrape_url("https://t.example/announce") == "https://t.example/scrape" &&
 		        bt::scrape_url("https://t.example/a/b") == "" && bt::scrape_url("https://t.example/") == "",
@@ -515,7 +518,8 @@ int main() {
 		bt::SwarmCounts scraped;
 		require(bt::scrape_http(&blocked, "https://tracker.invalid.example/announce", scraped) && http_calls == 2 &&
 		        scraped.seeders == 9 && scraped.leechers == 2 && scraped.completed == 12 &&
-		        last_http_url.rfind("https://tracker.invalid.example/scrape?info_hash=SSSS", 0) == 0,
+		        last_http_url.rfind("https://tracker.invalid.example/scrape?info_hash=SSSS", 0) == 0 &&
+		        last_http_headers == std::vector<std::string>{"User-Agent: Stremio-PS5/1.0"},
 		        "HTTP scrape uses the shared HTTP transport");
 		require(!bt::scrape_http(&blocked, "https://tracker.invalid.example/a", scraped) && http_calls == 2,
 		        "tracker without a scrape URL is not scraped");
@@ -624,6 +628,34 @@ int main() {
 		generation += 2;
 		bt::on_writable(&blocked, &stale, now_seconds());
 		require(stale.dead, "rapid route changes invalidate old peers");
+
+		enabled = true;
+		healthy = false;
+		impl.quit = false;
+		auto stopped = std::make_shared<bt::Torrent>();
+		stopped->stopped = true;
+		auto current = std::make_shared<bt::Torrent>();
+		std::promise<void> release;
+		stopped->discovery_workers.push_back(std::async(std::launch::async, [done = release.get_future()] {
+			done.wait();  // model noninterruptible DNS on the stopped torrent
+		}));
+		impl.torrents = {stopped, current};
+		std::thread next_network(bt::net_loop);
+		auto observer = std::async(std::launch::async, [&] {
+			std::unique_lock<std::mutex> lock(impl.mu);
+			return impl.cv.wait_for(lock, std::chrono::seconds(1), [&] {
+				return impl.torrents.size() == 1 && impl.torrents.front() == current;
+			});
+		});
+		const bool retired_while_blocked = observer.wait_for(std::chrono::seconds(2)) == std::future_status::ready &&
+		    observer.get();
+		release.set_value();
+		{
+			std::lock_guard<std::mutex> lock(impl.mu);
+			impl.quit = true;
+		}
+		next_network.join();
+		require(retired_while_blocked, "blocked discovery must not hold up the next torrent");
 		std::cout << "PASS: SOCKS5 negotiation and VPN fail-closed routing\n";
 		return 0;
 	} catch (const std::exception& e) {

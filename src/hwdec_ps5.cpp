@@ -10,6 +10,7 @@
 
 void HwDecoder::load_module() {}
 bool HwDecoder::available() { return false; }
+void HwDecoder::release_idle() {}
 HwDecoder* HwDecoder::open(const AVCodecParameters*, std::string* why) {
 	if (why) *why = "no hardware decoder on this platform";
 	return nullptr;
@@ -28,6 +29,7 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <mutex>
 
@@ -166,9 +168,9 @@ struct CodecDesc {
 // max_level: AVC level x10, HEVC general_level_idc (x30), VP9 x10.
 const CodecDesc kCodecs[KIND_COUNT] = {
     {H264, kCodecAvc, 100, 51, 52, "h264_mp4toannexb", false, "H.264", 4},
-    {HEVC, kCodecHevc, 1, 123, 153, "hevc_mp4toannexb", false, "HEVC", 4},
+    {HEVC, kCodecHevc, 1, 153, 153, "hevc_mp4toannexb", false, "HEVC", 4},
     {VP9, kCodecVp9, 0, 41, 51, "vp9_superframe_split", true, "VP9", 4},
-    {HEVC10, kCodecHevc, 2, 123, 153, "hevc_mp4toannexb", false, "HEVC 10-bit", 4},
+    {HEVC10, kCodecHevc, 2, 153, 153, "hevc_mp4toannexb", false, "HEVC 10-bit", 4},
 };
 
 size_t align16k(size_t v) { return (v + 0x3fffu) & ~size_t(0x3fff); }
@@ -188,6 +190,7 @@ void free_direct(void* addr, int64_t start, size_t size) {
 struct Slot {
 	bool ready = false, owned = false;
 	void* compute_queue = nullptr;
+	bool shared_queue = false;  // VLC's queue: borrowed, never released here
 	void* compute_mem = nullptr;
 	int64_t compute_start = -1;
 	size_t compute_size = 0;
@@ -216,6 +219,20 @@ struct Slot {
 std::mutex g_slots_m;
 Slot g_slots[KIND_COUNT];
 
+#ifdef STREMIO_USE_LIBVLC
+}  // namespace
+// vendor/vlc-ps5/modules/ps5vdec.c: the compute queue and decoder memory
+// answers made before the filesystem grant. After it, the console refuses a
+// new compute queue (0x811D0111) and may refuse fresh memory queries.
+extern "C" void* vlc_ps5_vdec_shared_compute_queue(void);
+extern "C" bool vlc_ps5_vdec_cached_query(void* config, void* memory);
+namespace {
+static_assert(sizeof(SceVideodec2DecoderConfigInfo) == 0x48, "VideoDec2 config ABI");
+static_assert(offsetof(SceVideodec2DecoderConfigInfo, compute_queue) == 0x28, "VideoDec2 queue ABI");
+static_assert(offsetof(SceVideodec2DecoderConfigInfo, optimize_progressive) == 0x3c, "VideoDec2 flags ABI");
+static_assert(sizeof(SceVideodec2DecoderMemoryInfo) == 0x48, "VideoDec2 memory ABI");
+#endif
+
 void slot_teardown(Slot& s) {
 	if (s.decoder) sceVideodec2DeleteDecoder(s.decoder);
 	free_direct(s.frame_mem, s.frame_start, s.frame_pool);
@@ -230,7 +247,7 @@ void slot_teardown(Slot& s) {
 			sceKernelMunmap(s.cpu_mem, s.cpu_map);
 		}
 	}
-	if (s.compute_queue) sceVideodec2ReleaseComputeQueue(s.compute_queue);
+	if (s.compute_queue && !s.shared_queue) sceVideodec2ReleaseComputeQueue(s.compute_queue);
 	free_direct(s.compute_mem, s.compute_start, s.compute_size);
 	s = Slot();
 }
@@ -249,6 +266,13 @@ int slot_bringup(Slot& s, const CodecDesc& d, int w, int h) {
 	SceVideodec2ComputeMemoryInfo cm{};
 	SceVideodec2ComputeConfigInfo cc{};
 	cm.size = sizeof cm;
+#ifdef STREMIO_USE_LIBVLC
+	if (void* shared = vlc_ps5_vdec_shared_compute_queue()) {
+		s.compute_queue = shared;
+		s.shared_queue = true;
+		goto have_queue;
+	}
+#endif
 	STAGE("QueryComputeMemoryInfo");
 	if ((rc = sceVideodec2QueryComputeMemoryInfo(&cm)) != 0) goto fail;
 	s.compute_size = align16k(size_t(cm.cpu_gpu_size));
@@ -263,6 +287,9 @@ int slot_bringup(Slot& s, const CodecDesc& d, int w, int h) {
 		rc = -1;
 		goto fail;
 	}
+#ifdef STREMIO_USE_LIBVLC
+have_queue:
+#endif
 	{
 		SceVideodec2DecoderConfigInfo config{};
 		SceVideodec2DecoderMemoryInfo mem{};
@@ -280,8 +307,15 @@ int slot_bringup(Slot& s, const CodecDesc& d, int w, int h) {
 		config.cpu_priority = 700;
 		config.optimize_progressive = 1;
 		mem.size = sizeof mem;
-		STAGE("QueryDecoderMemoryInfo");
-		if ((rc = sceVideodec2QueryDecoderMemoryInfo(&config, &mem)) != 0) goto fail;
+#ifdef STREMIO_USE_LIBVLC
+		if (s.shared_queue && vlc_ps5_vdec_cached_query(&config, &mem)) {
+			STAGE("cached QueryDecoderMemoryInfo");
+		} else
+#endif
+		{
+			STAGE("QueryDecoderMemoryInfo");
+			if ((rc = sceVideodec2QueryDecoderMemoryInfo(&config, &mem)) != 0) goto fail;
+		}
 		{
 			int64_t st = 0;
 			size_t avail = 0;
@@ -802,6 +836,12 @@ void HwDecoder::load_module() {
 }
 
 bool HwDecoder::available() { return g_module_loaded; }
+
+void HwDecoder::release_idle() {
+	std::lock_guard<std::mutex> lock(g_slots_m);
+	for (auto& slot : g_slots)
+		if (slot.ready && !slot.owned) slot_teardown(slot);
+}
 
 HwDecoder* HwDecoder::open(const AVCodecParameters* par, std::string* why) {
 	auto refuse = [&](const std::string& w) {

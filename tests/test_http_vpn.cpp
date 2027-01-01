@@ -134,6 +134,10 @@ int main(int argc, char** argv) {
 	assert(!response.ok());
 	response = http_get("http://nonexistent.invalid/relative", 5);
 	assert(response.ok() && response.body == "ok");
+	response = http_get_no_redirect("http://nonexistent.invalid/fixed-origin", 5, {}, 256);
+	assert(response.status == 302 && !response.ok());
+	response = http_post_json_no_redirect("http://nonexistent.invalid/pairing", R"({"device_code":"loopback-demo"})", 5, 256);
+	assert(response.status == 307 && !response.ok());
 	response = http_get("http://nonexistent.invalid/cross", 5, nullptr,
 	                    {"Authorization: secret", "Cookie: session=secret", "X-API-Key: secret",
 	                     "Range: bytes=0-1"});

@@ -293,6 +293,9 @@ void GlBatch::release()
         glDeleteProgram(mesh_program_);
     if (font_count_ != 0)
         glDeleteTextures(static_cast<GLsizei>(font_count_), font_textures_);
+    if (!unslotted_fonts_.empty())
+        glDeleteTextures(static_cast<GLsizei>(unslotted_fonts_.size()), unslotted_fonts_.data());
+    unslotted_fonts_.clear();
     for (GLuint &texture : font_textures_)
         texture = 0;
     font_count_ = 0;
@@ -337,6 +340,8 @@ std::uint32_t GlBatch::create_font_texture(const Font &font)
 {
     GLuint texture = 0;
     glGenTextures(1, &texture);
+    if (!texture)
+        return 0;
     glBindTexture(GL_TEXTURE_2D, texture);
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     glTexImage2D(GL_TEXTURE_2D, 0, GL_R8, font.atlas_width(), font.atlas_height(), 0, GL_RED,
@@ -353,6 +358,7 @@ std::uint32_t GlBatch::create_font_texture(const Font &font)
         ++font_count_;
         return kFontHandleBase | font_count_;
     }
+    unslotted_fonts_.push_back(texture);
     return texture;
 }
 
@@ -414,7 +420,7 @@ void GlBatch::draw(const DrawList &list, const Viewport &viewport, int surface_w
     }
     glUseProgram(program_);
     glUniform1i(2, 0);
-    // Font atlases on units 1..4 for the whole frame; unit 0 changes per run.
+    // Slotted font atlases stay bound for the whole frame; unit 0 changes per run.
     const GLint font_units[kFontSlots] = {1, 2, 3, 4, 5, 6};
     glUniform1iv(3, static_cast<GLsizei>(kFontSlots), font_units);
     for (std::uint32_t slot = 0; slot < font_count_; ++slot)

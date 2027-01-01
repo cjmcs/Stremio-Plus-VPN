@@ -602,9 +602,10 @@ void App::addons_button(Btn b) {
 // Dropdown
 
 void App::open_dropdown(const std::string& title, const std::vector<std::string>& options, int active,
-                        std::function<void(int)> chosen) {
+                        std::function<void(int)> chosen, const std::string& message) {
 	dd_multiselect = false;
 	dd_title = title;
+	dd_message = message;
 	dd_options.clear();
 	for (size_t i = 0; i < options.size(); i++) dd_options.push_back({options[i], int(i) == active});
 	dd_sel = std::max(0, std::min(active, int(options.size()) - 1));
@@ -633,6 +634,7 @@ void App::dropdown_button(Btn b) {
 		int sel = dd_sel;
 		if (!dd_multiselect) {
 			dd_visible = false;
+			dd_message.clear();
 			dd_chosen_ = nullptr;
 		}
 		if (fn && sel >= 0 && sel < int(dd_options.size())) fn(sel);
@@ -642,6 +644,7 @@ void App::dropdown_button(Btn b) {
 		++dd_generation_;
 		dd_visible = false;
 		dd_multiselect = false;
+		dd_message.clear();
 		dd_chosen_ = nullptr;
 		break;
 	default: break;

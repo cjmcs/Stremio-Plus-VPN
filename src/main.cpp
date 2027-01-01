@@ -4,6 +4,7 @@
 
 #include "app.h"
 #include "artcache.h"
+#include "bidi.h"
 #include "diagnostics.h"
 #include "native_memory.h"
 #include "controller_ambient.h"
@@ -68,6 +69,7 @@ extern "C" bool stremio_ps5_audio_pcm_available(void);
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <span>
 #include <string>
 #include <thread>
@@ -251,15 +253,52 @@ struct Surface {
 
 bool load_font(hui::gfx::Renderer& renderer, const std::string& path,
                hui::gfx::Font& font, hui::ui::FontRef& ref) {
-    std::string bytes;
-    if (!hui::save::read_file(path, &bytes) || !font.load(bytes)) {
-        dlog("Font failed: %s", font.error().c_str());
-        return false;
+    {
+        std::string bytes;
+        // A 4K single-channel page plus its glyph records.
+        if (!hui::save::read_file(path, &bytes, 17u << 20) || !font.load(bytes)) {
+            dlog("Font failed: %s %s", path.c_str(), font.error().c_str());
+            return false;
+        }
     }
-    ref.font = &font;
-    ref.texture = renderer.batch().create_font_texture(font);
-    return ref.texture != 0;
+    const auto texture = renderer.batch().create_font_texture(font);
+    if (!texture) return false;
+    ref = {&font, texture};
+    return true;
 }
+
+bool title_visual_order(std::string_view logical, std::string& visual) {
+    if (!has_rtl(logical)) return false;
+    visual = bidi_visual(std::string(logical));
+    return true;
+}
+
+struct InternationalFonts {
+    hui::gfx::Font regular, bold, cjk, hangul;
+
+    void connect(hui::gfx::Renderer& renderer, const std::string& base, hui::gfx::Font& semibold,
+                 std::initializer_list<hui::gfx::Font*> other_faces) {
+        const auto load_page = [&](const char* filename, hui::gfx::Font& page) {
+            hui::ui::FontRef ref;
+            if (load_font(renderer, base + "/hui/fonts/" + filename, page, ref)) page.discard_atlas();
+            return ref.texture;
+        };
+        const auto normal = load_page("international-regular.huifont", regular);
+        const auto heavy = load_page("international-bold.huifont", bold);
+        const auto east_asian = load_page("international-cjk.huifont", cjk);
+        const auto korean = load_page("international-hangul.huifont", hangul);
+        regular.set_thai_shaping(false);
+        bold.set_thai_shaping(true);
+        const auto connect_face = [&](hui::gfx::Font& face, bool prefer_bold) {
+            if (prefer_bold && heavy) face.add_fallback(bold, heavy);
+            else face.add_fallback(regular, normal);
+            face.add_fallback(cjk, east_asian);
+            face.add_fallback(hangul, korean);
+        };
+        connect_face(semibold, true);
+        for (auto* face : other_faces) connect_face(*face, false);
+    }
+};
 
 #ifdef PLATFORM_PS5
 // Storage failure is shown before an account or any cache worker is opened.
@@ -501,6 +540,7 @@ int run_interface(App& app, const Options& o) {
     struct HdrLifetime { ~HdrLifetime() { hdr_out::release(); } } hdr_lifetime;
     // Also cancel HTTP workers on an exception or an early preview return.
     struct DiagnosticsServerLifetime { ~DiagnosticsServerLifetime() { diag_server::stop(); } } diag_server_lifetime;
+    InternationalFonts international;
     hui::gfx::Font regular, semibold, mono, subtitles, subtitles_serif, subtitles_mono;
     hui::ui::Fonts fonts;
     boot_step("loading UI font textures");
@@ -521,6 +561,12 @@ int run_interface(App& app, const Options& o) {
             subtitle_mono = subtitle_font;
         ui.set_subtitle_fonts(subtitle_font, subtitle_serif, subtitle_mono);
     }
+    international.connect(renderer, o.base, semibold,
+                          {&regular, &mono, &subtitles, &subtitles_serif, &subtitles_mono});
+    regular.set_visual_order(title_visual_order);
+    mono.set_visual_order(title_visual_order);
+    // Captions have already been reordered; semibold is their emergency fallback.
+    if (subtitle_font.font) semibold.set_visual_order(title_visual_order);
     InterfaceAudio audio;
     audio.open(o.base, !o.snapshot.empty());
     struct PlaybackHook {
@@ -919,7 +965,7 @@ int main(int argc, char** argv) {
     o.data = native_storage.data;
 #endif
     if (o.help) {
-        std::puts("Stremio Plus for PS5\n  --base APP_DIR --data DATA_DIR\nHost only:\n  --snapshot OUTPUT_DIR --scenario home|detail|streams|discover|library|downloads|addons|settings|dropdown|login|keyboard|player|source_info|all\n  --fixture JSON --width 1920 --height 1080");
+        std::puts("Stremio Plus for PS5\n  --base APP_DIR --data DATA_DIR\nHost only:\n  --snapshot OUTPUT_DIR --scenario home|detail|streams|discover|library|downloads|addons|settings|dropdown|login|keyboard|player|source_info|subtitles_international|all\n  --fixture JSON --width 1920 --height 1080");
         return 0;
     }
 #ifndef PLATFORM_PS5

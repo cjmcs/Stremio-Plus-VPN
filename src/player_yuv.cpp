@@ -6,8 +6,7 @@
 #include <cstring>
 #include <cstdlib>
 
-#ifndef STREMIO_USE_LIBVLC
-bool Player::pack_yuv(const YuvPicture& pic, Frame& f) {
+bool FfmpegPlayer::pack_yuv(const YuvPicture& pic, Frame& f) {
     if (!pic.y || !pic.u || (!pic.interleaved && !pic.v) || pic.width <= 0 || pic.height <= 0 ||
         pic.width > 8192 || pic.height > 8192) return false;
     const int bytes = pic.wide ? 2 : 1;
@@ -31,4 +30,3 @@ bool Player::pack_yuv(const YuvPicture& pic, Frame& f) {
     }
     return true;
 }
-#endif

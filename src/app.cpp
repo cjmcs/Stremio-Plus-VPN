@@ -104,12 +104,13 @@ bool App::init(const std::string& base_dir, const std::string& data_dir, bool of
 }
 
 void App::start_network() {
+	if (!account_profiles_.valid()) return;
 	if (signed_in()) {
 		load_addons();
 		load_library();
-	} else {
+	} else if (legacy_profile_only()) {
 		login_start();
-	}
+	} else load_addons();
 }
 
 void App::vpn_tick() {
@@ -147,6 +148,8 @@ void App::vpn_tick() {
 
 void App::shutdown() {
 	close_download_directory_picker(true);
+	if (update_check_cancel_) update_check_cancel_->store(true);
+	cancel_update_install();
 	watch_cancel_next_episode();
 	for (auto* cancel : {&home_cancel_, &search_cancel_, &disc_cancel_, &d_stream_cancel_,
 	                     &d_meta_cancel_, &w_sub_cancel_, &launch_cancel_, &preview_metadata_cancel_, &download_art_cancel_})
@@ -180,6 +183,7 @@ void App::load_settings() {
 	settings_.builtin_torrents = true;
 #endif
 	settings_.ui_language = resolve_ui_language(settings_.ui_language_mode, system_ui_language_);
+	account_profiles_.load(data_dir_);
 	json j;
 	if (load_json(data_dir_ + "/settings.json", j)) {
 #ifndef PLATFORM_PS5_NATIVE
@@ -210,8 +214,6 @@ void App::load_settings() {
 		const double next_delay = jnum(j, "next_episode_delay_seconds", 15);
 		settings_.next_episode_delay_seconds = std::isfinite(next_delay) ?
 			int(std::clamp(next_delay, 5.0, 120.0)) : 15;
-		settings_.auth_key = jstr(j, "auth_key");
-		settings_.user_email = jstr(j, "user_email");
         settings_.reduced_motion = jbool(j, "reduced_motion", false);
         settings_.ui_sounds = jbool(j, "ui_sounds", true);
         settings_.high_contrast = jbool(j, "high_contrast", false);
@@ -233,6 +235,7 @@ void App::load_settings() {
 		};
 		settings_.display_refresh = video_choice("display_refresh", 2);
 		settings_.audio_passthrough = jbool(j, "audio_passthrough", false);
+		settings_.builtin_player = jstr(j, "player_engine", "vlc") == "builtin";
         // A language saved by an older build is retained as an explicit choice.
         const auto legacy_language = jstr(j, "ui_language");
         settings_.ui_language_mode = known("ui_language_mode",
@@ -254,17 +257,13 @@ void App::load_settings() {
         settings_.vpn_forwarded_port = vpn_port("vpn_forwarded_port", 0);
         settings_.vpn_tunnel_tcp_port = vpn_port("vpn_tunnel_tcp_port", 0);
         settings_.vpn_tunnel_udp_port = vpn_port("vpn_tunnel_udp_port", -1);
-
-		const json& ex = jobj(j, "extra_addons");
-		if (ex.is_array())
-			for (auto& v : ex)
-				if (v.is_string()) settings_.extra_addons.push_back(v.get<std::string>());
 	}
 
 	// config.json next to the data (or the app) can preset things, e.g. a
 	// server address or an account, without typing on the controller.
 	json cfg;
 	std::string err;
+	configured_addons_.clear();
 	std::string cfg_path = data_dir_ + "/config.json";
 	if (!file_exists(cfg_path)) cfg_path = base_dir_ + "/config.json";
 	if (file_exists(cfg_path)) {
@@ -281,18 +280,39 @@ void App::load_settings() {
 				for (auto& v : ex)
 					if (v.is_string()) {
 						std::string u = normalize_addon_url(v.get<std::string>());
-						if (std::find(settings_.extra_addons.begin(), settings_.extra_addons.end(), u) ==
-						    settings_.extra_addons.end())
-							settings_.extra_addons.push_back(u);
+						if (std::find(configured_addons_.begin(), configured_addons_.end(), u) ==
+						    configured_addons_.end())
+							configured_addons_.push_back(u);
 					}
             if (cfg.contains("login_password"))
                 config_note_ = "Use the Stremio sign-in code in Settings to connect your account.";
 
 		}
 	}
+	load_profile_account(j);
 	w_sub_size = settings_.sub_size;
 	bt::Engine::get().set_speed_profile(static_cast<bt::SpeedProfile>(settings_.torrent_speed_profile));
 	save_settings();
+}
+
+void App::load_profile_account(const json& legacy_settings) {
+    const bool legacy = account_profiles_.active() == AccountProfiles::legacy_id;
+    json profile;
+    if (account_profiles_.valid() && !legacy)
+        load_json(AccountProfiles::account_path(data_dir_, account_profiles_.active()), profile);
+    const auto& account = account_profiles_.valid() && legacy ? legacy_settings : profile;
+    settings_.auth_key = jstr(account, "auth_key");
+    settings_.user_email = jstr(account, "user_email");
+    settings_.torbox_key = jstr(account, "torbox_key");
+    settings_.extra_addons.clear();
+    const auto& addons = jobj(account, "extra_addons");
+    if (addons.is_array())
+        for (const auto& addon : addons)
+            if (addon.is_string()) settings_.extra_addons.push_back(addon.get<std::string>());
+    if (legacy && account_profiles_.valid())
+        for (const auto& addon : configured_addons_)
+            if (std::find(settings_.extra_addons.begin(), settings_.extra_addons.end(), addon) == settings_.extra_addons.end())
+                settings_.extra_addons.push_back(addon);
 }
 
 void App::save_settings() {
@@ -313,8 +333,8 @@ void App::save_settings() {
     settings_save_at_ = now_seconds() + 0.4;
 }
 
-void App::flush_settings(bool synchronous) {
-    if (offline_ || (!synchronous && (!settings_pending_ || settings_writing_))) return;
+bool App::flush_settings(bool synchronous) {
+    if (offline_ || (!synchronous && (!settings_pending_ || settings_writing_))) return true;
     json j = {
         {"schema_version", 8}, {"server_url", settings_.server_url},
         {"download_directory", settings_.download_directory},
@@ -325,9 +345,8 @@ void App::flush_settings(bool synchronous) {
         {"subtitle_size", settings_.sub_size}, {"audio_languages", settings_.audio_langs},
         {"subtitle_color", settings_.sub_color}, {"subtitle_effect", settings_.sub_effect},
         {"subtitle_font", settings_.sub_font}, {"subtitle_background_opacity", settings_.sub_background_opacity},
-        {"autoplay_next", settings_.autoplay_next}, {"extra_addons", settings_.extra_addons},
+        {"autoplay_next", settings_.autoplay_next},
         {"next_episode_delay_seconds", settings_.next_episode_delay_seconds},
-        {"auth_key", settings_.auth_key}, {"user_email", settings_.user_email},
         {"reduced_motion", settings_.reduced_motion}, {"ui_sounds", settings_.ui_sounds},
         {"high_contrast", settings_.high_contrast}, {"show_stats", settings_.show_stats},
         {"sound_volume", settings_.sound_volume}, {"seek_seconds", settings_.seek_seconds},
@@ -342,29 +361,54 @@ void App::flush_settings(bool synchronous) {
         {"display_output_mode", display_output_preference_name(settings_.display_resolution)},
 		{"display_refresh", settings_.display_refresh},
 		{"audio_passthrough", settings_.audio_passthrough},
+		{"player_engine", settings_.builtin_player ? "builtin" : "vlc"},
         {"ui_language", settings_.ui_language}, {"ui_language_mode", settings_.ui_language_mode}
     };
+    json account = {{"auth_key", settings_.auth_key}, {"user_email", settings_.user_email},
+                    {"torbox_key", settings_.torbox_key},
+                    {"extra_addons", settings_.extra_addons}};
     const auto path = data_dir_ + "/settings.json";
+    const bool profile_writable = account_profiles_.valid();
+    const bool legacy_active = profile_writable && account_profiles_.active() == AccountProfiles::legacy_id;
+    const bool keep_legacy = account_profiles_.contains(AccountProfiles::legacy_id);
+    const auto account_path = AccountProfiles::account_path(data_dir_, account_profiles_.active());
     auto mutex = settings_io_mutex_;
     auto epoch = settings_io_epoch_;
     const auto version = epoch->load();
-    auto write = [j = std::move(j), path, mutex, epoch, version]() {
+    auto write = [j = std::move(j), account = std::move(account), path, account_path,
+                  profile_writable, legacy_active, keep_legacy, mutex, epoch, version]() mutable {
         std::lock_guard<std::mutex> lock(*mutex);
         if (epoch->load() != version) return true;
+        if (legacy_active) j.update(account);
+        else {
+            if (profile_writable && !save_json(account_path, account)) return false;
+            if (keep_legacy) {
+                // Device preferences remain global without overwriting the inactive
+                // legacy profile's account keys in the shared settings file.
+                json legacy;
+                if (load_json(path, legacy) && legacy.is_object())
+                    for (const auto& [key, value] : account.items()) {
+                        const auto it = legacy.find(key);
+                        if (it != legacy.end()) j[key] = *it;
+                    }
+            }
+        }
         return save_json(path, j);
     };
     settings_pending_ = false;
-    if (synchronous) { write(); return; }
+    if (synchronous) return write();
     settings_writing_ = true;
-    g_tasks.run<bool>(std::move(write), [this](bool& ok) {
+    g_tasks.run<bool>(std::move(write), [this, epoch, version](bool& ok) {
         settings_writing_ = false;
-        if (!ok) show_toast("Could not save Stremio settings.");
+        if (!ok && epoch->load() == version) show_toast("Could not save Stremio settings.");
     });
+    return true;
 }
 
 void App::load_progress() {
+	if (!account_profiles_.valid()) return;
 	json j;
-	if (!load_json(data_dir_ + "/progress.json", j)) return;
+	if (!load_json(AccountProfiles::progress_path(data_dir_, account_profiles_.active()), j)) return;
 	const auto load = [&](const json& items, std::map<std::string, Progress>& destination) {
 		if (!items.is_object()) return;
 		for (auto it = items.begin(); it != items.end(); ++it) {
@@ -404,7 +448,12 @@ void App::load_progress() {
 }
 
 void App::save_progress() {
-	if (offline_) return;
+	if (!persist_progress())
+		dlog("Playback progress could not be saved to %s (errno %d)", data_dir_.c_str(), errno);
+}
+
+bool App::persist_progress() {
+	if (offline_ || !account_profiles_.valid()) return true;
 	json j;
 	const auto save = [](const std::map<std::string, Progress>& entries) {
 		json items = json::object();
@@ -421,8 +470,7 @@ void App::save_progress() {
 	j["items"] = save(progress_);
 	j["videos"] = save(video_progress_);
 	j["watched"] = json(std::vector<std::string>(watched_.begin(), watched_.end()));
-	if (!save_json(data_dir_ + "/progress.json", j))
-		dlog("Playback progress could not be saved to %s (errno %d)", data_dir_.c_str(), errno);
+	return save_json(AccountProfiles::progress_path(data_dir_, account_profiles_.active()), j);
 }
 
 std::string App::server() const {
@@ -650,7 +698,7 @@ void App::on_button(Btn b) {
 	if (dd_visible) return dropdown_button(b);
 	if (login_visible) {
 		if (b == Btn::Circle) {
-			if (signed_in()) login_close();
+			if (login_dismissible()) login_close();
 			else exit_ = true;
 		}
 		else if (b == Btn::Cross) request_login_code();
@@ -893,6 +941,7 @@ void App::update() {
 		dirty("busy");
 	}
 	if (login_visible) login_poll();
+	update_install_tick();
 	if (t_visible) torrent_stats_poll();
 	saved_stream_tick();
 	if (watching_ || launch_visible) watch_update();

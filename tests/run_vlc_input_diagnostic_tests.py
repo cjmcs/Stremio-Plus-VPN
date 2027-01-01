@@ -13,7 +13,7 @@ opener = source[source.index('int open_input(InputOwner*'):source.index('void vl
 http_open = source[source.index('extern "C" int stremio_vlc_http_open('):
                    source.index('extern "C" ssize_t stremio_vlc_input_read(')]
 callback = source[source.index('extern "C" ssize_t stremio_vlc_input_read('):
-                  source.index('struct Player::Vlc {')]
+                  source.index('struct VlcPlayer::Vlc {')]
 start = source.index('    bool start_media(double start) {')
 start_end = source.index('    void clear_output()', start)
 start_media = source[start:start_end]
@@ -54,9 +54,20 @@ bool healthy() { return ready; }
 uint64_t routing_generation() { return generation; }
 }
 struct Download { std::string torrent_hash; };
+struct AVIOContext;
+namespace usenet {
+struct Media {};
+AVIOContext* open_media(const std::shared_ptr<const Media>&, const std::atomic<bool>*, std::string& error) {
+ error = "usenet unavailable"; return nullptr;
+}
+bool owns_media(const AVIOContext*) { return false; }
+void close_media(AVIOContext** io) { *io = nullptr; }
+std::string media_error(const AVIOContext*) { return {}; }
+}
 struct Player { struct Options {
  std::string url = "https://private.example/token";
  std::shared_ptr<Download> growing_download;
+ std::shared_ptr<const usenet::Media> usenet_input;
  std::vector<std::string> headers;
  bool parallel = false;
 }; };

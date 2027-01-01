@@ -241,6 +241,27 @@ static std::string cp1256_to_utf8(const std::string& s) {
 	return out;
 }
 
+static bool cp874_thai_byte(unsigned char c) {
+	return (c >= 0xa1 && c <= 0xda) || (c >= 0xdf && c <= 0xfb);
+}
+
+// Windows-874 covers the Thai letters in TIS-620 plus Windows punctuation.
+static std::string cp874_to_utf8(const std::string& s) {
+	constexpr uint16_t punctuation[] = {0x2018, 0x2019, 0x201c, 0x201d, 0x2022, 0x2013, 0x2014};
+	std::string out;
+	out.reserve(s.size() * 2);
+	for (unsigned char c : s) {
+		if (c < 0x80) out += char(c);
+		else if (cp874_thai_byte(c)) put_utf8(out, 0x0e00 + c - 0xa0);
+		else if (c >= 0x91 && c <= 0x97) put_utf8(out, punctuation[c - 0x91]);
+		else if (c == 0x80) put_utf8(out, 0x20ac);
+		else if (c == 0x85) put_utf8(out, 0x2026);
+		else if (c == 0xa0) put_utf8(out, 0x00a0);
+		else put_utf8(out, 0xfffd);
+	}
+	return out;
+}
+
 std::string to_utf8(const std::string& in, const std::string& lang_hint) {
 	std::string s = in;
 	// Strip a UTF-8 byte order mark.
@@ -264,15 +285,24 @@ std::string to_utf8(const std::string& in, const std::string& lang_hint) {
 	if (l == "gre" || l == "ell" || l == "el" || l == "greek") return cp1253_to_utf8(s);
 	if (l == "ara" || l == "ar" || l == "arabic" || l == "per" || l == "fas" || l == "fa" || l == "urd" || l == "ur")
 		return cp1256_to_utf8(s);
-	// Guess Greek when the high bytes are mostly in the Greek letter range.
-	size_t high = 0, greek = 0;
-	for (unsigned char c : s) {
+	if (l == "tha" || l == "th" || l == "thai" || starts_with(l, "th-") || starts_with(l, "th_"))
+		return cp874_to_utf8(s);
+	// Preserve the Greek guess; Thai needs adjacent letter-range bytes to
+	// distinguish it from isolated Western accents and punctuation.
+	size_t high = 0, greek = 0, thai = 0, adjacent_thai = 0;
+	bool previous_thai = false;
+	for (const unsigned char c : s) {
 		if (c >= 0x80) {
 			high++;
 			if (c >= 0xC1 && c <= 0xFE) greek++;
 		}
+		const bool is_thai = cp874_thai_byte(c);
+		thai += is_thai;
+		adjacent_thai += previous_thai && is_thai;
+		previous_thai = is_thai;
 	}
 	if (high > 20 && greek * 10 > high * 8 && l.empty()) return cp1253_to_utf8(s);
+	if (high > 20 && thai * 10 > high * 8 && adjacent_thai * 2 > high && l.empty()) return cp874_to_utf8(s);
 	return cp1252_to_utf8(s);
 }
 

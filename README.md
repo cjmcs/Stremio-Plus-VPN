@@ -1,6 +1,6 @@
 # Stremio Plus
 
-> **Stremio Plus 0.6.00.** Improved 4K HEVC hardware playback, HDR10 output, compatible Dolby Vision base-layer decoding, TrueHD/Atmos passthrough and playback-bar seeking. See the [changelog](CHANGELOG.md) and [build instructions](BUILDING.md).
+> **Stremio Plus 0.7.00 (prerelease).** A selectable built-in video player, in-app updates, local profiles, TorBox, Usenet, intro/credits skipping and Hebrew, Thai and CJK text, adapted from Sp9nky's PS5 port. See the [changelog](CHANGELOG.md) and [build instructions](BUILDING.md).
 
 A native Stremio app for PlayStation 5, built around the way you watch on a TV.
 Browse your catalogs, pick a stream, save something for later, and keep your
@@ -63,6 +63,10 @@ PS5 modules supply hardware decoding for supported H.264, HEVC, and 8-bit
 VP9 profile 0 streams. FFmpeg 8.1.2 and dav1d provide software decoding for
 other supported formats.
 The app follows the PS5's output resolution, with 1080p, 1440p, and 4K options.
+**Settings → Playback → Video player** switches to the experimental
+[built-in FFmpeg player](BUILDING.md#native-ps5-build), adapted from
+Sp9nky's PS5 port, for the next video. VLC remains the default and keeps the
+VLC-specific hardware, Dolby Vision and audio passthrough paths.
 
 **Audio to your receiver.** Settings → Audio passthrough sends Dolby
 Digital, Dolby Digital Plus, DTS core and 48 kHz Dolby TrueHD (including source Atmos data) to the
@@ -120,7 +124,8 @@ You can turn the effect off in Settings.
 **Subtitles your way.** Choose a font, size, color, background opacity, and
 effects such as an outline, shadow, or embossing. A live preview shows each
 change before you return to the video. Audio and subtitle language preferences
-are available separately.
+are available separately. The bundled fonts support Hebrew, Thai, Korean,
+and subsets of Chinese and Japanese.
 
 **Quick add-on sync.** Your account's add-on collection loads in the background,
 bringing existing configurations across without entering provider URLs on
@@ -148,7 +153,7 @@ completed entries, together with a revised Discover layout.
 You need a PS5 with a working native homebrew loader, a Stremio account, and
 the add-ons you want to use configured on that account. Download the native
 `PPSA74126.ffpfsc` image or folder archive from the
-[WireGuard prerelease](https://github.com/cjmcs/Stremio-Plus-VPN/releases/tag/v0.6.00-rc.1),
+[0.7.00 prerelease](https://github.com/cjmcs/Stremio-Plus-VPN/releases/tag/v0.7.00-rc.1),
 then install the format supported by your loader. Firmware 13.60 VPN
 validation is still pending. Build instructions are in [BUILDING.md](BUILDING.md).
 The application's title ID is `PPSA74126`.
@@ -237,12 +242,39 @@ position is offered again only when the same source and its saved byte prefix
 are available. If a crash rolls a download back to an earlier checkpoint,
 the later bookmark is preserved until the required prefix has been recovered.
 
-When a series episode ends, an optional card shows the next episode's
+During an identified intro, press D-pad Up to skip it. For series, intro and
+credits timing comes from labeled media chapters first. For IMDb episodes,
+the app can send the episode ID to IntroDB for timings not found in chapters;
+it never sends the playback URL or contacts IntroDB for offline downloads.
+
+At the credits, or at the end if no credits timing is available, an optional
+card shows the next episode's
 thumbnail, title, and number. Its countdown defaults to 15 seconds. Choose
 **Watch now** to open the start/resume choice or **Ignore** to dismiss the
 card; Circle also dismisses it. When the countdown reaches zero, the same
 choice opens and waits for confirmation before starting the next episode.
 Autoplay and the countdown duration can be changed in Settings.
+
+Use **Settings → TorBox** to pair with a code or enter an API key for the
+active profile. With TorBox connected, starting a built-in torrent first
+checks for a cached copy. A cache miss uses the built-in torrent engine; it
+does not ask TorBox to download an uncached torrent.
+
+Usenet sources from compatible addons can play directly posted
+Matroska/WebM, AVI and MPEG-TS videos. Usenet requires a connected WireGuard
+tunnel and a TLS-capable provider. Archived posts, PAR repair, and offline
+Usenet downloads are not supported.
+
+**Settings → Local profiles** separates Stremio accounts, addons, watch
+history, and TorBox connections on a shared console. Device preferences
+remain shared. **Settings → Application → Check for updates** checks stable
+releases and can install them itself: it downloads the folder ZIP or
+`.ffpfsc` image matching how the app is installed (in `homebrew` on internal,
+extended or USB storage), verifies its GitHub SHA-256, replaces the
+installation and closes the app. The old copy is kept in a hidden
+`.PPSA74126-update` folder beside `homebrew`, and `/data/Stremio` is never
+touched. Manual instructions remain available when the installation cannot
+be identified safely.
 
 ## Video and display options
 

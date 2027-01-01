@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <functional>
 #include <string>
+#include <utility>
 #include <vector>
 
 struct curl_slist;
@@ -24,8 +25,22 @@ void http_init(const std::string& ca_bundle_path);
 // Blocking requests, for worker threads. `cancel` may be flipped to abort.
 HttpResponse http_get(const std::string& url, long timeout_s = 20, const std::atomic<bool>* cancel = nullptr,
                       const std::vector<std::string>& headers = {}, size_t max_body_bytes = 64u * 1024 * 1024);
+HttpResponse http_get_no_redirect(const std::string& url, long timeout_s,
+                                 const std::vector<std::string>& headers, size_t max_body_bytes,
+                                 const std::atomic<bool>* cancel = nullptr);
 HttpResponse http_post_json(const std::string& url, const std::string& body, long timeout_s = 20,
                             const std::atomic<bool>* cancel = nullptr, size_t max_body_bytes = 64u * 1024 * 1024);
+HttpResponse http_post_json_no_redirect(const std::string& url, const std::string& body,
+                                       long timeout_s, size_t max_body_bytes);
+HttpResponse http_post_form(const std::string& url, const std::vector<std::string>& headers,
+                            const std::vector<std::pair<std::string, std::string>>& fields,
+                            long timeout_s, const std::atomic<bool>* cancel, size_t max_body_bytes);
+
+// Streams a large HTTPS body to `sink` (returning false stops it) through the
+// current routing. Redirects are followed, never to a local address. `body`
+// stays empty; the status is the final hop's.
+HttpResponse http_download(const std::string& url, const std::function<bool(const char*, size_t)>& sink,
+                           uint64_t max_bytes, const std::atomic<bool>* cancel = nullptr);
 
 bool http_valid_url(const std::string& url);
 bool http_loopback_url(const std::string& url);
@@ -69,6 +84,7 @@ struct HttpCurlCallbacks {
 	std::function<int(int64_t, int64_t, int64_t, int64_t)> progress;
 	std::function<void(bool)> on_hop;
 	bool reject_loopback_redirect = false;
+	bool follow_redirects = true;
 };
 
 // Performs an HTTP request with per-hop routing. Returns a CURLcode as int.

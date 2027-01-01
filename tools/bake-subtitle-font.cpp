@@ -3,7 +3,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //
 // usage: bake_font <font.ttf> <out.huifont> [pixel_size=56] [sdf_range=8] [atlas=1024]
-//                  [glyphs=basic|european]
+//                  [glyphs=basic|european|thai-regular|thai-bold|cjk|hangul] [additional.ttf ...]
 // Bakes printable ASCII plus a few UI symbols into a single-channel signed
 // distance field atlas with metrics and kerning (see src/gfx/font_format.hpp).
 
@@ -11,6 +11,7 @@
 #include "../vendor/ps5-homebrew-ui/third_party/stb/stb_truetype.h"
 
 #include "../vendor/ps5-homebrew-ui/src/gfx/font_format.hpp"
+#include "../vendor/ps5-homebrew-ui/src/gfx/thai_anchors.hpp"
 
 #include <algorithm>
 #include <cstdio>
@@ -18,6 +19,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <string_view>
 #include <vector>
 
 namespace
@@ -37,6 +39,28 @@ struct Baked
     int x = 0;
     int y = 0;
 };
+
+struct Face
+{
+    std::vector<unsigned char> bytes;
+    stbtt_fontinfo font{};
+
+    bool load(const char *path)
+    {
+        std::ifstream input(path, std::ios::binary);
+        bytes.assign(std::istreambuf_iterator<char>(input), {});
+        if (!bytes.empty() && stbtt_InitFont(&font, bytes.data(), stbtt_GetFontOffsetForIndex(bytes.data(), 0)))
+            return true;
+        std::fprintf(stderr, "cannot read font %s\n", path);
+        return false;
+    }
+};
+
+void add_range(std::vector<int> &out, int first, int last)
+{
+    for (int cp = first; cp <= last; ++cp)
+        out.push_back(cp);
+}
 
 // european adds the letters of western and central European languages,
 // modern Greek and basic Cyrillic (Latin-1 Supplement, Latin Extended-A,
@@ -97,39 +121,101 @@ int main(int argc, char **argv)
 {
     if (argc < 3)
     {
-        std::fprintf(stderr, "usage: %s font.ttf out.huifont [pixel_size] [sdf_range] [atlas] [basic|european]\n", argv[0]);
+        std::fprintf(stderr, "usage: %s font.ttf out.huifont [pixel_size] [sdf_range] [atlas]"
+                             " [basic|european|thai-regular|thai-bold|cjk|hangul] [additional.ttf ...]\n", argv[0]);
         return 2;
     }
     const float pixel_size = argc > 3 ? std::strtof(argv[3], nullptr) : 56.0f;
     const int range = argc > 4 ? std::atoi(argv[4]) : 8;
     const int atlas_size = argc > 5 ? std::atoi(argv[5]) : 1024;
-    const bool european = argc > 6 && std::strcmp(argv[6], "european") == 0;
-
-    std::ifstream input(argv[1], std::ios::binary);
-    std::vector<unsigned char> ttf((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-    stbtt_fontinfo font;
-    if (ttf.empty() || !stbtt_InitFont(&font, ttf.data(), stbtt_GetFontOffsetForIndex(ttf.data(), 0)))
-    {
-        std::fprintf(stderr, "cannot read font %s\n", argv[1]);
-        return 1;
-    }
+    const std::string_view mode = argc > 6 ? argv[6] : "basic";
+    const bool cjk = mode == "cjk" || mode == "hangul";
+    const bool thai = mode == "thai-regular" || mode == "thai-bold";
+    const bool extra = cjk || thai;
+    std::vector<Face> faces(1 + std::max(0, argc - 7));
+    for (std::size_t i = 0; i < faces.size(); ++i)
+        if (!faces[i].load(i == 0 ? argv[1] : argv[6 + i]))
+            return 1;
+    const stbtt_fontinfo &font = faces[0].font;
     const float scale = stbtt_ScaleForMappingEmToPixels(&font, pixel_size);
 
-    std::vector<Baked> glyphs;
-    for (int codepoint : codepoints(european))
+    std::vector<int> requested;
+    if (thai)
     {
-        if (codepoint != ' ' && stbtt_FindGlyphIndex(&font, codepoint) == 0)
+        requested = {0x00a0, 0x200b, 0x20aa};
+        add_range(requested, 0x0590, 0x05ff);
+        add_range(requested, 0xfb1d, 0xfb4f);
+        add_range(requested, 0x0e00, 0x0e7f);
+        const auto &anchors = mode == "thai-bold" ? thai_anchors::kBold : thai_anchors::kRegular;
+        auto add_form = [&](int index) {
+            if (index > 0) requested.push_back(ff::kThaiGlyph + index);
+        };
+        for (int i = 0; i < anchors.n_narrow; ++i)
+            add_form(anchors.narrow[i].glyph);
+        for (int i = 0; i < anchors.n_stacked; ++i)
+            add_form(anchors.stacked[i].small_glyph);
+        for (int i = 0; i < anchors.n_forms; ++i)
         {
-            std::fprintf(stderr, "skipping U+%04X (not in font)\n", codepoint);
+            add_form(anchors.forms[i].base_glyph);
+            add_form(anchors.forms[i].mark_glyph);
+        }
+        std::sort(requested.begin(), requested.end());
+        requested.erase(std::unique(requested.begin(), requested.end()), requested.end());
+    }
+    else if (mode == "hangul")
+    {
+        add_range(requested, 0x1100, 0x11ff);
+        add_range(requested, 0x3130, 0x318f);
+        add_range(requested, 0xa960, 0xa97f);
+        add_range(requested, 0xac00, 0xd7ff);
+        add_range(requested, 0xffa0, 0xffdc);
+    }
+    else if (cjk)
+    {
+        add_range(requested, 0x2000, 0x2e7f);
+        add_range(requested, 0x2e80, 0x312f);
+        add_range(requested, 0x3190, 0x9fff);
+        add_range(requested, 0xf900, 0xfaff);
+        add_range(requested, 0xfe10, 0xfe6f);
+        add_range(requested, 0xff00, 0xff9f);
+        add_range(requested, 0xffdd, 0xffef);
+        add_range(requested, 0x1aff0, 0x1b16f);
+        add_range(requested, 0x20000, 0x323af);
+    }
+    else
+        requested = codepoints(mode == "european");
+
+    std::vector<Baked> glyphs;
+    for (int codepoint : requested)
+    {
+        const bool thai_glyph = thai && (codepoint >= int(ff::kThaiGlyph) ||
+                                        (codepoint >= 0x0e00 && codepoint <= 0x0e7f));
+        const stbtt_fontinfo *source = nullptr;
+        int index = 0;
+        for (const Face &face : faces)
+        {
+            index = codepoint >= int(ff::kThaiGlyph) ? codepoint - int(ff::kThaiGlyph)
+                                                    : stbtt_FindGlyphIndex(&face.font, codepoint);
+            if (index != 0 || (!extra && codepoint == ' '))
+            {
+                source = &face.font;
+                break;
+            }
+        }
+        if (source == nullptr)
+        {
+            if (!extra) std::fprintf(stderr, "skipping U+%04X (not in font)\n", codepoint);
             continue;
         }
+        const float glyph_scale = stbtt_ScaleForMappingEmToPixels(source, pixel_size) *
+                                  (thai_glyph ? thai_anchors::kEmScale : cjk ? 0.94f : 1.0f);
         Baked glyph;
         glyph.codepoint = codepoint;
         int advance = 0;
         int bearing = 0;
-        stbtt_GetCodepointHMetrics(&font, codepoint, &advance, &bearing);
-        glyph.advance = static_cast<float>(advance) * scale;
-        glyph.bitmap = stbtt_GetCodepointSDF(&font, scale, codepoint, range, 128,
+        stbtt_GetGlyphHMetrics(source, index, &advance, &bearing);
+        glyph.advance = static_cast<float>(advance) * glyph_scale;
+        glyph.bitmap = stbtt_GetGlyphSDF(source, glyph_scale, index, range, 128,
                                              128.0f / static_cast<float>(range), &glyph.w, &glyph.h,
                                              &glyph.xoff, &glyph.yoff);
         glyphs.push_back(glyph);
@@ -173,15 +259,18 @@ int main(int argc, char **argv)
     }
 
     std::vector<ff::Kern> kerns;
-    for (const Baked &a : glyphs)
+    if (!extra)
     {
-        for (const Baked &b : glyphs)
+        for (const Baked &a : glyphs)
         {
-            const int kern = stbtt_GetCodepointKernAdvance(&font, a.codepoint, b.codepoint);
-            if (kern != 0)
-                kerns.push_back(ff::Kern{static_cast<std::uint32_t>(a.codepoint),
-                                         static_cast<std::uint32_t>(b.codepoint),
-                                         static_cast<float>(kern) * scale});
+            for (const Baked &b : glyphs)
+            {
+                const int kern = stbtt_GetCodepointKernAdvance(&font, a.codepoint, b.codepoint);
+                if (kern != 0)
+                    kerns.push_back(ff::Kern{static_cast<std::uint32_t>(a.codepoint),
+                                             static_cast<std::uint32_t>(b.codepoint),
+                                             static_cast<float>(kern) * scale});
+            }
         }
     }
 

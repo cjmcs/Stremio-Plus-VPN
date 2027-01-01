@@ -20,6 +20,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <deque>
+#include <future>
 #include <map>
 #include <mutex>
 #include <new>
@@ -78,6 +79,7 @@ const double kUrgentRetry = 1;      // rescue a waiting reader before fetching m
 const double kPauseAfter = 45;       // no reader for this long: stop downloading
 const int kTrackerThreads = 2;
 const double kScrapeInterval = 600;  // per tracker; announces already refresh swarm counts
+const std::vector<std::string> kTrackerHeaders{"User-Agent: Stremio-PS5/1.0"};
 // HTTP web seeds (BEP 19): whole pieces by range request, a few at a time.
 const size_t kMaxWebSeeds = 4;
 const double kWebSeedRetry = 15, kWebSeedMaxRetry = 600;
@@ -255,6 +257,7 @@ struct Peer {
 	std::deque<std::shared_ptr<UploadRequest>> uploads;
 	int ut_metadata = 0, ut_pex = 0;
 	int64_t metadata_size = 0;
+	double metadata_requested_at = -1e9;
 	int reqq = 250;
 	std::vector<uint8_t> has;
 	int has_count = 0;
@@ -327,7 +330,7 @@ struct Torrent : std::enable_shared_from_this<Torrent> {
 	std::atomic<bool> want_peers{true};
 	std::atomic<bool> idle{false};
 	std::atomic<uint64_t> discovery_generation{0};
-	std::vector<std::thread> tracker_threads;
+	std::vector<std::future<void>> discovery_workers;
 	std::map<std::string, SwarmCounts> swarm;  // per tracker, from announces and scrapes (trk_m)
 
 	// HTTP web seeds (BEP 19), guarded by the engine mutex. A claimed piece is
@@ -340,7 +343,6 @@ struct Torrent : std::enable_shared_from_this<Torrent> {
 	};
 	std::vector<WebSeed> web_seeds;
 	std::set<int> web_claimed;
-	std::vector<std::thread> web_threads;
 	int64_t web_bytes = 0;
 	bool multi_file = false;
 
@@ -350,6 +352,7 @@ struct Torrent : std::enable_shared_from_this<Torrent> {
 	int64_t meta_size = 0;
 	std::vector<uint8_t> meta_got;
 	std::vector<double> meta_asked;
+	std::vector<uint8_t> meta_copies;
 	int metadata_waiters = 0;
 	double metadata_progress_at = 0;
 	int64_t plen = 0, total = 0;
@@ -457,6 +460,7 @@ struct Impl {
     size_t disk_inflight = 0;
 	bool running = false, quit = false;
 	std::vector<std::shared_ptr<Torrent>> torrents;
+	std::vector<std::future<void>> retired_discovery;
 	std::string data_dir;
 	int64_t cache_bytes = 1ll << 30;
     uint64_t cache_sequence = 0;
@@ -482,7 +486,7 @@ struct Impl {
 	std::mutex upnp_m;
 	std::string upnp_control, upnp_service;  // to remove the mapping at exit
 	std::atomic<int> mapped_port{0};
-	std::atomic<bool> map_started{false};
+	std::future<void> port_mapping;
 };
 
 Impl& impl() {
@@ -506,6 +510,14 @@ SpeedLimits speed_limits() {
 void tracker_worker(std::shared_ptr<Torrent> t, int worker);
 void net_loop();
 void unmap_port();
+
+void collect_discovery_worker(std::future<void>& worker) {
+	try {
+		worker.get();
+	} catch (const std::exception& error) {
+		dlog("torrent: discovery worker failed: %s", error.what());
+	}
+}
 
 std::shared_ptr<Torrent> find_locked(const std::string& hex) {
 	for (auto& t : impl().torrents)
@@ -1214,16 +1226,26 @@ void request_metadata(Torrent* t, Peer* p, double now) {
 		size_t n = size_t((t->meta_size + kBlock - 1) / kBlock);
 		t->meta_got.assign(n, 0);
 		t->meta_asked.assign(n, 0);
+		t->meta_copies.assign(n, 0);
 	}
-	if (p->metadata_size != t->meta_size) return;
+	if (p->metadata_size != t->meta_size || now - p->metadata_requested_at < 8) return;
+	// Race a second peer on small info dictionaries without multiplying large
+	// metadata transfers. Publication still requires the full info-hash check.
+	const uint8_t copies = t->meta_got.size() <= 4 ? 2 : 1;
+	bool sent = false;
 	for (size_t i = 0; i < t->meta_got.size(); i++) {
-		if (t->meta_got[i] || now - t->meta_asked[i] < 8) continue;
+		if (t->meta_got[i]) continue;
+		if (t->meta_asked[i] == 0 || now - t->meta_asked[i] >= 8) t->meta_copies[i] = 0;
+		if (t->meta_copies[i] >= copies) continue;
 		BValue d = BValue::dict();
 		d.d["msg_type"] = BValue(int64_t(0));
 		d.d["piece"] = BValue(int64_t(i));
 		send_ext(p, p->ut_metadata, bencode(d));
 		t->meta_asked[i] = now;
+		++t->meta_copies[i];
+		sent = true;
 	}
+	if (sent) p->metadata_requested_at = now;
 }
 
 void on_metadata_msg(Torrent* t, Peer* p, const char* data, size_t n, double now) {
@@ -2625,27 +2647,34 @@ void net_loop() {
 		}
 		for (auto it = I.torrents.begin(); it != I.torrents.end();) {
 			if ((*it)->stopped) {
-				for (auto& th : (*it)->tracker_threads)
-					if (th.joinable()) th.join();
-				for (auto& th : (*it)->web_threads)
-					if (th.joinable()) th.join();
+				for (auto& worker : (*it)->discovery_workers)
+					I.retired_discovery.push_back(std::move(worker));
+				(*it)->discovery_workers.clear();
 				dlog("torrent %s: stopped", (*it)->hex.c_str());
 				it = I.torrents.erase(it);
+				I.cv.notify_all();
 			} else {
 				++it;
 			}
 		}
+		for (auto it = I.retired_discovery.begin(); it != I.retired_discovery.end();) {
+			if (it->wait_for(std::chrono::seconds(0)) != std::future_status::ready) {
+				++it;
+				continue;
+			}
+			collect_discovery_worker(*it);
+			it = I.retired_discovery.erase(it);
+		}
 	}
 	// Quitting
-	std::lock_guard<std::mutex> lock(I.mu);
+	std::unique_lock<std::mutex> lock(I.mu);
 	for (auto& t : I.torrents) {
 		t->stopped = true;
 		for (auto& p : t->peers)
 			if (p->fd >= 0) close_peer(t.get(), p.get(), now_seconds());
-		for (auto& th : t->tracker_threads)
-			if (th.joinable()) th.join();
-		for (auto& th : t->web_threads)
-			if (th.joinable()) th.join();
+		for (auto& worker : t->discovery_workers)
+			I.retired_discovery.push_back(std::move(worker));
+		t->discovery_workers.clear();
 	}
 	I.torrents.clear();
 	I.listener.close();
@@ -2659,6 +2688,9 @@ void net_loop() {
 	dht_close_transport(I);
 #endif
 	I.cv.notify_all();
+	auto workers = std::move(I.retired_discovery);
+	lock.unlock();
+	for (auto& worker : workers) collect_discovery_worker(worker);
 }
 
 // ---------------------------------------------------------------------------
@@ -2688,7 +2720,7 @@ bool announce_http(Torrent* t, const std::string& url, bool first, std::vector<s
 	u += "&port=" + std::to_string(announce_port()) + "&uploaded=0&downloaded=0&left=" + std::to_string(bytes_left(t));
 	u += "&compact=1&numwant=200";
 	if (first) u += "&event=started";
-	HttpResponse r = http_get(u, 15, &t->stopped);
+	HttpResponse r = http_get(u, 15, &t->stopped, kTrackerHeaders);
 	if (!r.ok()) return false;
 	BValue d;
 	if (!bdecode(r.body, d) || !d.is_dict() || d.get("failure reason")) return false;
@@ -2760,7 +2792,7 @@ bool scrape_http(Torrent* t, const std::string& url, SwarmCounts& out) {
 	if (u.empty()) return false;
 	u += (u.find('?') == std::string::npos ? "?" : "&");
 	u += "info_hash=" + pct_encode(std::string(reinterpret_cast<const char*>(t->ih), 20));
-	HttpResponse r = http_get(u, 15, &t->stopped, {}, 256u * 1024);
+	HttpResponse r = http_get(u, 15, &t->stopped, kTrackerHeaders, 256u * 1024);
 	if (!r.ok()) return false;
 	BValue d;
 	if (!bdecode(r.body, d) || !d.is_dict() || d.get("failure reason")) return false;
@@ -2974,9 +3006,6 @@ void unmap_port() {
 
 void tracker_worker(std::shared_ptr<Torrent> t, int worker) {
 	Torrent* tp = t.get();
-	// One-time set-up, beside the first announces: the router mapping first
-	// (so the trackers get a port that works), the DHT's first nodes.
-	if (!vpn::enabled() && worker == 0 && !impl().map_started.exchange(true)) map_port();
 	int round = 0;
 	TrackerUdp udp;
 	std::map<std::string, double> last_scrape;
@@ -3065,18 +3094,6 @@ void tracker_worker(std::shared_ptr<Torrent> t, int worker) {
 // ---------------------------------------------------------------------------
 // HTTP web seeds (BEP 19), their own threads: HTTP blocks
 
-// The engine mutex may be held while joining this thread (see net_loop), so
-// never block on it: give up as soon as the torrent stops.
-bool lock_unless_stopped(Torrent* t, std::unique_lock<std::mutex>& lock) {
-	while (!lock.try_lock()) {
-		if (t->stopped) return false;
-		usleep(1000);
-	}
-	if (!t->stopped) return true;
-	lock.unlock();
-	return false;
-}
-
 // BEP 19: a single-file torrent's URL names the file itself unless it ends
 // in '/'; otherwise the torrent name and file path are appended.
 std::string web_seed_file_url(const std::string& base, const Torrent* t, const FileInfo& file) {
@@ -3141,8 +3158,8 @@ void web_seed_worker(std::shared_ptr<Torrent> t, size_t index) {
 	Impl& I = impl();
 	Torrent* tp = t.get();
 	while (!tp->stopped) {
-		std::unique_lock<std::mutex> lock(I.mu, std::defer_lock);
-		if (!lock_unless_stopped(tp, lock)) return;
+		std::unique_lock<std::mutex> lock(I.mu);
+		if (tp->stopped) return;
 		const double now = now_seconds();
 		const bool route_usable = !vpn::enabled() || vpn::healthy();
 		if (index >= tp->web_seeds.size() || !tp->has_meta || tp->idle || tp->wanted_dirty || !route_usable ||
@@ -3206,7 +3223,8 @@ void web_seed_worker(std::shared_ptr<Torrent> t, size_t index) {
 		}
 		ok = ok && int64_t(data.size()) == bytes;
 
-		if (!lock_unless_stopped(tp, lock)) return;
+		lock.lock();
+		if (tp->stopped) return;
 		tp->web_claimed.erase(piece);
 		auto& seed = tp->web_seeds[index];
 		const double done = now_seconds();
@@ -3261,6 +3279,9 @@ void ensure_running() {
 	for (int i = 0; i < 12; i++) pid += al[r[i] % 36];
 	I.peer_id = pid;
 	if (!I.listener.is_open()) open_listener();
+#ifdef HAVE_UPNP
+	if (!vpn::enabled()) I.port_mapping = std::async(std::launch::async, map_port);
+#endif
 	I.net = std::thread(net_loop);
 }
 
@@ -3311,6 +3332,7 @@ void Engine::shutdown() {
 	I.cv.notify_all();
 	if (I.net.joinable()) I.net.join();
     stop_disk_worker();
+	if (I.port_mapping.valid()) collect_discovery_worker(I.port_mapping);
 	unmap_port();
 	std::lock_guard<std::mutex> lock(I.mu);
 	I.running = false;
@@ -3338,6 +3360,10 @@ void Engine::start(const std::string& hex_in, const std::vector<std::string>& tr
 		if (std::find(trackers.begin(), trackers.end(), d) == trackers.end()) trackers.push_back(d);
 
 	std::lock_guard<std::mutex> lock(I.mu);
+	if (I.running && I.quit) {
+		dlog("torrent: cannot start while the engine is shutting down");
+		return;
+	}
 	ensure_running();
 	if (auto t = find_locked(hex)) {
 		{
@@ -3350,7 +3376,7 @@ void Engine::start(const std::string& hex_in, const std::vector<std::string>& tr
 			for (const auto& seed : t->web_seeds) known = known || seed.url == url;
 			if (known || t->web_seeds.size() >= kMaxWebSeeds) continue;
 			t->web_seeds.push_back({url});
-			t->web_threads.emplace_back(web_seed_worker, t, t->web_seeds.size() - 1);
+			t->discovery_workers.push_back(std::async(std::launch::async, web_seed_worker, t, t->web_seeds.size() - 1));
 		}
 		t->started = now_seconds();  // fresh grace period before pausing
 		return;
@@ -3380,10 +3406,11 @@ void Engine::start(const std::string& hex_in, const std::vector<std::string>& tr
 	     I.speed_profile == SpeedProfile::UltraFast ? "ultra-fast" : I.speed_profile == SpeedProfile::Fast ? "fast" : "balanced",
 	     limits.peers, limits.floor, limits.requests, (long long)(limits.active_bytes >> 20));
 	I.torrents.push_back(t);
-	for (int w = 0; w < kTrackerThreads; w++) t->tracker_threads.emplace_back(tracker_worker, t, w);
+	for (int w = 0; w < kTrackerThreads; w++)
+		t->discovery_workers.push_back(std::async(std::launch::async, tracker_worker, t, w));
 	for (auto& url : web_seeds) {
 		t->web_seeds.push_back({url});
-		t->web_threads.emplace_back(web_seed_worker, t, t->web_seeds.size() - 1);
+		t->discovery_workers.push_back(std::async(std::launch::async, web_seed_worker, t, t->web_seeds.size() - 1));
 	}
 	if (!web_seeds.empty()) dlog("torrent %s: %zu web seeds", hex.c_str(), web_seeds.size());
 }

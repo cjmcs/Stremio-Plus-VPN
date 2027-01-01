@@ -81,6 +81,8 @@ int main(int argc, char** argv) {
     send(D::none, A::confirm);
     check(app.settings().display_refresh == 2, "display refresh choice resolves the retained setting ID");
     send(D::down);
+    check(app.s_sel == setting("hdr_output"), "HDR output follows the refresh policy in Video and Display");
+    send(D::down);
     check(app.s_sel == setting("audio_languages"), "form headers cannot take focus between display and audio controls");
     send(D::down);
     check(app.s_sel == setting("audio_passthrough"), "audio controls preserve their visual order after removed setting IDs");

@@ -1,6 +1,7 @@
 // Real App/Tasks account state and persistence, with only remote boundaries replaced.
 #include "app.h"
 #include <curl/curl.h>
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <deque>
@@ -476,6 +477,102 @@ struct AppProtocolTest {
                "failed remote logout does not prevent showing a fresh login code");
         app.login_close();
     }
+
+    static void local_profiles(const std::string& directory) {
+        const auto path = directory + "/local-profiles";
+        expect(make_dirs(path), "local profile fixture directory exists");
+        expect(save_json(path + "/settings.json", {{"auth_key", "LEGACY_SESSION"}, {"user_email", "old@example.test"},
+                   {"torbox_key", "legacy-torbox"}, {"extra_addons", json::array({"https://example.test/manifest.json"})},
+                   {"seek_seconds", 25}}), "write legacy settings");
+        expect(save_json(path + "/progress.json", {{"watched", json::array({"legacy-episode"})},
+                   {"items", {{"legacy-show", {{"type", "series"}, {"video_id", "legacy-episode"},
+                                              {"time", 30}, {"duration", 120}}}}}}), "write legacy progress");
+        App app; prepare(app, path);
+        app.load_settings(); app.load_progress();
+        expect(app.settings_.auth_key == "LEGACY_SESSION" && app.watched_.count("legacy-episode") &&
+               app.progress_.count("legacy-show"), "default profile preserves legacy session, bookmarks and watched markers");
+        app.view = "settings"; app.settings_refresh();
+        const auto row = std::find_if(app.s_rows.begin(), app.s_rows.end(),
+                                     [](const auto& setting) { return setting.id == "account_profiles"; });
+        expect(row != app.s_rows.end(), "settings exposes a local profiles action");
+        app.s_sel = int(row - app.s_rows.begin());
+        app.settings_button(Btn::Cross);
+        app.dropdown_button(Btn::Down); app.dropdown_button(Btn::Cross);
+        expect(app.input_visible_, "Create profile opens existing text entry");
+        app.input_value = "Second"; app.input_submit();
+        expect(app.dd_visible && app.dd_options[1].label == "Second" && app.signed_in(),
+               "creation adds a named profile without modifying the current session");
+        const auto second_id = app.account_profiles_.entries()[1].id;
+        const auto blocked_save = path + "/progress.json.tmp";
+        expect(make_dirs(blocked_save), "block the default profile's progress write");
+        app.switch_account_profile(second_id);
+        expect(app.account_profiles_.active() == AccountProfiles::legacy_id && app.settings_.auth_key == "LEGACY_SESSION",
+               "failed outgoing save leaves the current account and selection unchanged");
+        expect(::rmdir(blocked_save.c_str()) == 0, "allow progress writes again");
+
+        app.library_["private"] = {{"_id", "private"}};
+        app.search_rows.emplace_back();
+        active_code(app, "OLD_PROFILE_POLL");
+        auto stale = reads.add(approved("BROWSER_OLD_PROFILE"));
+        auto exchange = exchanges.add(approved("OLD_PROFILE_DEVICE"));
+        auto logout = logouts.add({true, json::object(), {}});
+        app.login_poll();
+        until([&] { return stale->entered.load(); }, "previous profile link poll", false);
+        app.dropdown_button(Btn::Down); app.dropdown_button(Btn::Cross);
+        app.dropdown_button(Btn::Down); app.dropdown_button(Btn::Cross);
+        expect(!app.signed_in() && !app.login_visible && app.settings_.user_email.empty() &&
+               app.settings_.torbox_key.empty() && app.settings_.extra_addons.empty(),
+               "switching to a new profile clears the old auth, pairing and profile-local settings");
+        expect(app.progress_.empty() && app.video_progress_.empty() && app.watched_.empty() &&
+               app.library_.empty() && app.search_rows.empty(), "switching clears prior account UI and playback state");
+        stale->release();
+        until([&] { return exchange->entered.load(); }, "exchange from the previous profile", false);
+        exchange->release();
+        until([&] { return logout->entered.load(); }, "revoke the unused late device session");
+        expect(logout->argument == "OLD_PROFILE_DEVICE", "switching never revokes an existing saved session");
+        logout->release(); flush_tasks();
+        expect(!app.signed_in() && app.settings_.seek_seconds == 25, "late poll cannot authenticate the new profile; device settings remain shared");
+
+        app.settings_.auth_key = "SECOND_SESSION"; app.settings_.torbox_key = "second-torbox";
+        app.watched_.insert("second-episode"); app.save_progress();
+        app.settings_.seek_seconds = 35;
+        app.save_settings(); expect(app.flush_settings(true), "persist the second profile");
+        expect(jstr(saved(path), "auth_key") == "LEGACY_SESSION" && jstr(saved(path), "torbox_key") == "legacy-torbox",
+               "saving the second account does not overwrite the legacy account fields");
+        App restored; prepare(restored, path);
+        restored.load_settings(); restored.load_progress();
+        expect(restored.settings_.auth_key == "SECOND_SESSION" && restored.settings_.torbox_key == "second-torbox" &&
+               restored.settings_.seek_seconds == 35 && restored.watched_.count("second-episode") &&
+               !restored.watched_.count("legacy-episode") && restored.progress_.empty(),
+               "restart remembers the last active profile with its own credentials and history");
+        restored.switch_account_profile(AccountProfiles::legacy_id);
+        expect(restored.settings_.auth_key == "LEGACY_SESSION" && restored.settings_.torbox_key == "legacy-torbox" &&
+               restored.settings_.extra_addons.size() == 1 && restored.progress_.count("legacy-show") &&
+               restored.watched_.count("legacy-episode") && !restored.watched_.count("second-episode"),
+               "switching back restores only the legacy profile data");
+        restored.open_account_profiles();
+        restored.dropdown_button(Btn::Cross); // Active default.
+        restored.dropdown_button(Btn::Down); restored.dropdown_button(Btn::Cross); // Delete.
+        restored.dropdown_button(Btn::Cross); // Default cancel.
+        expect(restored.settings_.auth_key == "LEGACY_SESSION", "profile deletion defaults to cancel");
+        restored.open_account_profiles();
+        restored.dropdown_button(Btn::Cross);
+        restored.dropdown_button(Btn::Down); restored.dropdown_button(Btn::Cross);
+        restored.dropdown_button(Btn::Down); restored.dropdown_button(Btn::Cross);
+        expect(restored.settings_.auth_key == "SECOND_SESSION" && restored.watched_.count("second-episode") &&
+               !file_exists(path + "/progress.json") && jstr(saved(path), "auth_key").empty() &&
+               jstr(saved(path), "torbox_key").empty(), "deleting the active legacy profile switches away and erases only its data");
+        restored.delete_account_profile(restored.account_profiles_.active());
+        expect(restored.settings_.auth_key == "SECOND_SESSION" && restored.account_profiles_.entries().size() == 1,
+               "the final profile cannot be deleted");
+        expect(save_json(path + "/settings.json", {{"auth_key", "STALE_LEGACY_SESSION"}}), "simulate a stale legacy settings file");
+        expect(save_json(path + "/profiles.json", {{"active", "../other"}, {"profiles", json::array({
+                   {{"id", "../other"}, {"name", "Other"}}})}}), "write an invalid, path-like profile identifier");
+        App invalid; prepare(invalid, path);
+        invalid.load_settings(); invalid.load_progress();
+        expect(!invalid.account_profiles_.valid() && !invalid.signed_in() && invalid.watched_.empty(),
+               "invalid profile storage fails closed without loading another account or history");
+    }
 };
 
 int main(int argc, char** argv) {
@@ -494,6 +591,7 @@ int main(int argc, char** argv) {
         AppProtocolTest::late_profile_after_logout(argv[1]);
         AppProtocolTest::late_poll_after_logout(argv[1]);
         AppProtocolTest::logout_choices_and_stale_save(argv[1]);
+        AppProtocolTest::local_profiles(argv[1]);
         expect(unexpected_http == 0, "no real HTTP requests escape the controlled account boundaries");
         expect(qr_requests > 0 && creates.calls > 0 && reads.calls > 0 && users.calls > 0 && logouts.calls > 0 && exchanges.calls >= 5,
                "every account boundary is exercised");

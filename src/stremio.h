@@ -89,6 +89,8 @@ struct Stream {
 	std::string addon_url;          // installation identity; never shown in the interface
 	std::string url;                // direct HTTP(S) URL
 	std::string info_hash;          // torrent
+	std::string nzb_url;
+	std::vector<std::string> nzb_servers;
 	int file_idx = -1;
 	std::vector<std::string> sources;
 	std::string filename;
@@ -104,7 +106,8 @@ struct Stream {
 	StreamKind kind = StreamKind::Unsupported;
 	std::string yt_id, external_url, player_frame_url, unsupported_reason;
 	json raw, behavior_hints;
-	bool playable() const { return unsupported_reason.empty() && (!url.empty() || !info_hash.empty()); }
+	bool playable() const { return unsupported_reason.empty() &&
+	    (!url.empty() || !info_hash.empty() || (kind == StreamKind::Nzb && !nzb_url.empty() && !nzb_servers.empty())); }
 };
 
 // The optional flag lets the UI display recognized non-native sources with a

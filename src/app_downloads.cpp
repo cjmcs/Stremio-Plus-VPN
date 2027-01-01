@@ -157,7 +157,7 @@ void App::download_selected_stream(const Stream& stream) {
         return;
     }
     const bool it = settings_.ui_language == "it";
-    if (!stream.playable()) {
+    if (!stream.playable() || stream.kind == StreamKind::Nzb) {
         show_toast(it ? "Questa sorgente non può essere scaricata." : "This source cannot be downloaded.");
         return;
     }

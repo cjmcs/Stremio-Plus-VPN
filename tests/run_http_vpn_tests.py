@@ -68,7 +68,11 @@ class Proxy(socketserver.BaseRequestHandler):
                 return
             request = self.read_request()
             requests.append((host, request))
-            if b"GET /pool-one " in request:
+            if b"POST /pairing " in request:
+                assert request.endswith(b'{"device_code":"loopback-demo"}')
+                self.request.sendall(b"HTTP/1.1 307 Temporary Redirect\r\n"
+                                     b"Location: http://credentials.invalid/redirected\r\nContent-Length: 0\r\n\r\n")
+            elif b"GET /pool-one " in request:
                 self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
                 self.request.settimeout(2)
                 reused_requests.append(self.read_request())
@@ -119,6 +123,8 @@ class Proxy(socketserver.BaseRequestHandler):
                 self.request.sendall(b"HTTP/1.1 302 Found\r\nLocation: ftp://nonexistent.invalid/file\r\nContent-Length: 0\r\n\r\n")
             elif b"GET /relative " in request:
                 self.request.sendall(b"HTTP/1.1 302 Found\r\nLocation: /test\r\nContent-Length: 4\r\n\r\njunk")
+            elif b"GET /fixed-origin " in request:
+                self.request.sendall(b"HTTP/1.1 302 Found\r\nLocation: http://other.invalid/fixed-origin-final\r\nContent-Length: 0\r\n\r\n")
             elif b"GET /media-redirect " in request:
                 self.request.sendall(b"HTTP/1.1 302 Found\r\nLocation: /media/master.m3u8\r\n"
                                      b"Set-Cookie: media_session=fixture; Path=/media/\r\nContent-Length: 0\r\n\r\n")
@@ -220,10 +226,12 @@ with tempfile.TemporaryDirectory(prefix="http-vpn-test-", dir=root) as folder:
     assert any(b"GET /test " in req and b"Range: bytes=0-" in req for _, req in requests)
     authenticated_same = [req for _, req in requests if b"GET /test " in req and b"Authorization: Basic" in req]
     assert authenticated_same, "URL credentials should survive a same-origin redirect"
+    assert b"credentials.invalid" not in targets, "secret-bearing JSON POST followed a redirect"
     assert all(b"Authorization: Basic" not in req for host, req in requests if host == b"other.invalid")
     assert any(b"GET /post302-final " in req for _, req in requests)
     assert any(b"POST /post307-final " in req and req.endswith(b'{"v":1}') for _, req in requests)
     paths = [request.split(b"\r\n", 1)[0].split(b" ")[1] for _, request in requests]
+    assert b"/fixed-origin" in paths and b"/fixed-origin-final" not in paths
     expected = [b"/hls.m3u8", b"/segment.ts", b"/hls-redirect.m3u8",
                 b"/redirect-segment.ts", b"/hls-direct.m3u8"]
     if int(avformat_version.split(".")[0]) >= 62:

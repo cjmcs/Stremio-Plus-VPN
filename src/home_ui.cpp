@@ -1765,11 +1765,11 @@ struct HomeUi::Impl {
                 if (id == "display_resolution" || id == "display_refresh" || id == "hdr_output") return 1;
                 if (id == "audio_languages" || id == "audio_passthrough") return 2;
                 if (id.rfind("subtitle_", 0) == 0 || id == "auto_subtitles") return 3;
-                if (id == "autoplay_next" || id == "next_episode_delay_seconds" || id == "seek_seconds" || id == "shoulder_seek_seconds" || id == "show_stats") return 4;
+                if (id == "player_engine" || id == "autoplay_next" || id == "next_episode_delay_seconds" || id == "seek_seconds" || id == "shoulder_seek_seconds" || id == "show_stats") return 4;
                 if (id == "download_directory" || id == "torrent_speed_profile" || id == "addons" || id == "reload" || id == "server_url") return 5;
                 if (id == "reduced_motion" || id == "high_contrast" || id == "controller_ambient_light" || id == "ui_sounds" || id == "sound_volume") return 6;
                 if (id.rfind("vpn_", 0) == 0) return 7;
-                if (id == "diagnostics_server" || id == "exit") return 8;
+                if (id == "diagnostics_server" || id == "exit" || id == "check_updates") return 8;
                 return 0;
             };
             const std::array<const char*, 9> headers{{tr("Generali", "General"), tr("Video e schermo", "Video & Display"),
@@ -1929,7 +1929,8 @@ struct HomeUi::Impl {
         if (source_info.is_open() && (app.view != "detail" || app.watching() || app.launch_visible)) source_info.dismiss();
         if (source_info.is_open()) place(source_text, source_info.content_rect());
         if (app.dd_visible) {
-            use_dialog = !app.dd_multiselect && confirmation(app);
+            const bool information = !app.dd_message.empty();
+            use_dialog = !app.dd_multiselect && (information || confirmation(app));
             std::vector<ui::ListItem> options;
             for (const auto& source : app.dd_options) {
                 ui::ListItem item;
@@ -1938,16 +1939,17 @@ struct HomeUi::Impl {
                 item.tag = source.active ? 1 : 0;
                 options.push_back(std::move(item));
             }
-            const std::string signature = app.dd_title + stamp(options);
+            const std::string signature = app.dd_title + '\x1e' + app.dd_message + stamp(options);
             if (use_dialog && (!last_dropdown || signature != dropdown_stamp)) {
                 ui::DialogContent content;
-                content.icon = ui::StatusKind::warning;
+                content.icon = information ? ui::StatusKind::info : ui::StatusKind::warning;
                 content.title = app.dd_title;
-                content.body = tr("Conferma l'operazione selezionata.", "Confirm the selected action.");
+                content.body = information ? app.dd_message : tr("Conferma l'operazione selezionata.", "Confirm the selected action.");
+                dialog.style.body_lines = information ? 16 : 6;
                 for (const auto& option : options) {
                     ui::DialogButton button;
                     button.label = option.title;
-                    button.kind = ui::ButtonKind::secondary;
+                    button.kind = information && content.buttons.empty() ? ui::ButtonKind::primary : ui::ButtonKind::secondary;
                     std::string folded = option.title;
                     for (char& c : folded) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
                     button.destructive = folded.find("remove") != std::string::npos ||
@@ -3139,6 +3141,12 @@ struct HomeUi::Impl {
         paint_caption(c, app, sub_text, 960, bottom, 1600);
     }
     void paint_playback_bar(Canvas& c, const App& app) const {
+        if (app.skip_intro_visible && !app.menu_visible && !app.launch_visible && !app.next_episode_visible) {
+            constexpr Rect skip{1480, 680, 344, 72};
+            ui::draw_overlay_panel(c, theme, skip, true, .66f, 18);
+            hint_row(c, theme, {{ui::Button::dpad, tr("Su: salta intro", "Up: skip intro")}},
+                     skip.y + 38, skip.x + 20, skip.w - 40);
+        }
         if (watch_alpha.value <= .001f || app.menu_visible || app.launch_visible || app.next_episode_visible) return;
         c.list.push_opacity(watch_alpha.value);
         // The transport and its controller legend are one surface. Their
@@ -3264,7 +3272,7 @@ struct HomeUi::Impl {
         const auto dpad = ui::Button::dpad;
         if (app.login_visible) {
             hint_row(c, theme, {{cross, tr("Richiedi nuovo link", "Request a new link")},
-                                {circle, app.settings().auth_key.empty() ? tr("Esci", "Exit") : tr("Indietro", "Back")}});
+                                {circle, app.login_dismissible() ? tr("Indietro", "Back") : tr("Esci", "Exit")}});
         } else if (app.download_directory_notice) {
             hint_row(c, theme, {{cross, "OK"}});
         } else if (app.next_episode_visible) {

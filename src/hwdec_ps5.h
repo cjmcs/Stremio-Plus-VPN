@@ -30,6 +30,9 @@ public:
 	// Loads the decoder module; call once at start-up (before SDL).
 	static void load_module();
 	static bool available();
+	// Frees decoders kept for reuse but not playing, so the other playback
+	// engine has the decoder memory to itself.
+	static void release_idle();
 
 	// A decoder for this stream, or nullptr (why says so) when the hardware
 	// can't take it.

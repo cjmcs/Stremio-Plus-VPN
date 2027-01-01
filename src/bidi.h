@@ -7,9 +7,10 @@
 #pragma once
 
 #include <string>
+#include <string_view>
 
 // True if the UTF-8 text has right-to-left letters.
-bool has_rtl(const std::string& utf8);
+bool has_rtl(std::string_view utf8);
 
 // One line of plain UTF-8 text in display order, Arabic letters joined.
 // Text without right-to-left letters comes back unchanged.

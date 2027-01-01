@@ -77,6 +77,7 @@ struct AppProtocolTest {
         app.d_seasons_ = {1, 2, 0}; app.detail_set_season(current.starts_with("s2") ? 1 : 0);
         app.w_video_id_ = current; app.watching_ = true; app.w_started_ = true;
         app.w_ended_handled_ = false; app.w_offline_ = false;
+        app.w_next_dismissed_ = false; app.w_credits_offered_ = false;
         app.w_stream_.binge_group = "same-binge"; app.w_stream_.addon_url = "https://provider.invalid/installation";
         app.next_episode_visible = false; app.watched_.clear(); app.autoplay_pending_ = false;
         app.dd_visible = false; app.dd_chosen_ = nullptr; app.launch_visible = false;
@@ -85,6 +86,33 @@ struct AppProtocolTest {
     static void run(const std::string& directory) {
         App app; prepare(app);
         app.base_dir_ = app.data_dir_ = directory;
+        const auto database = introdb_times(json{{"intro", {{"start_sec", 21}, {"end_sec", 42}}},
+            {"outro", {{"start_sec", 510}, {"end_sec", 540}}}});
+        const auto timing = skip_times({{"Opening Credits", 10, 20}, {"End credits", 490, 520}}, database, 520);
+        expect(timing.offers_intro(10) && !timing.offers_intro(17) && timing.credits_start == 490,
+               "valid named chapters take precedence over remote times");
+        const auto invalid = skip_times({{"Intro", 20, 2000}, {"End credits", 30, 50}}, database, 500);
+        expect(invalid.intro_start == 21 && invalid.credits_start < 0,
+               "bad embedded times fall back and the longer remote cut cannot trigger autoplay");
+        expect(introdb_url("tt12345:2:3") == "https://api.introdb.app/segments?imdb_id=tt12345&season=2&episode=3" &&
+               introdb_url("tt12345:2:3&auth=bad").empty(), "only canonical episode IDs are sent to IntroDB");
+
+        app.watch_offer_next_episode();
+        expect(app.next_episode_visible && !app.w_ended_handled_, "credits can offer the next episode before EOF");
+        app.watch_next_episode_button(Btn::Circle);
+        expect(!app.next_episode_visible && app.watching_ && closes == 0,
+               "ignoring the credits card does not stop the current episode");
+        app.watch_finish_episode();
+        expect(!app.next_episode_visible && !app.watching_ && closes == 1,
+               "dismissed credits card does not reappear at EOF");
+        prepare(app);
+        app.watch_offer_next_episode();
+        const auto deadline = app.next_episode_deadline_;
+        monotonic_time += 10;
+        app.watch_finish_episode();
+        expect(app.next_episode_visible && app.next_episode_deadline_ == deadline,
+               "EOF does not restart an active credits countdown");
+        prepare(app);
         expect(app.settings_.next_episode_delay_seconds == 15, "default countdown is fifteen seconds");
         const int old_season = app.d_season_idx_, old_selection = app.d_episode_sel;
         art_ready = false; app.watch_finish_episode();

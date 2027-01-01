@@ -1,0 +1,17 @@
+Noto Sans JP, SC, TC and KR (Source Han Sans): Copyright 2014–2021 Adobe
+(https://www.adobe.com/), with Reserved Font Name “Source”.
+Noto Sans Hebrew: Copyright 2024 The Noto Project Authors
+(https://github.com/notofonts/hebrew).
+Noto Sans Thai: Copyright 2022 The Noto Project Authors
+(https://github.com/notofonts/thai).
+All are licensed under the SIL Open Font License, Version 1.1 (see OFL.txt).
+
+The source fonts come from Sp9nky/unofficial-stremio-ps5-port v1.6.3
+(commit 2802991, app/fonts). Thai is instantiated to Regular and Bold with
+overlapping strokes joined. Hebrew and CJK are subsets instantiated to
+Regular/Bold and Medium, respectively, without layout tables. The CJK
+subsets cover common JIS X 0208, GB 2312, Big5 and KS X 1001 characters
+and all Hangul syllables.
+
+The shipped international-*.huifont files are renamed, baked derivatives
+of these OFL fonts; the build recipe is tools/bake-subtitle-font.sh.

@@ -19,6 +19,8 @@ struct GlyphQuad
 {
     float x0, y0, x1, y1;
     float u0, v0, u1, v1;
+    float sdf_range;
+    std::uint32_t texture; // zero uses the primary atlas
 };
 
 enum class Align : std::uint8_t
@@ -33,6 +35,12 @@ class Font
   public:
     // Parses a .huifont blob; returns false (and keeps an error) if invalid.
     bool load(std::string_view data);
+    // Fallback pages and their texture handles must outlive this font's layout.
+    void add_fallback(const Font &font, std::uint32_t texture);
+    void set_thai_shaping(bool bold);
+    using VisualOrder = bool (*)(std::string_view, std::string &);
+    void set_visual_order(VisualOrder transform) { visual_order_ = transform; }
+    void discard_atlas() { std::vector<std::uint8_t>().swap(atlas_); }
     const std::string &error() const
     {
         return error_;
@@ -82,20 +90,24 @@ class Font
     {
         return atlas_;
     }
-    bool has_glyph(std::uint32_t codepoint) const
-    {
-        return find(codepoint) != nullptr;
-    }
+    bool has_glyph(std::uint32_t codepoint) const;
 
   private:
+    struct Fallback { const Font *font; std::uint32_t texture; };
+    struct Resolved { const Font *font; const font_format::Glyph *glyph; std::uint32_t texture; };
+    Resolved resolve(std::uint32_t codepoint) const;
     const font_format::Glyph *find(std::uint32_t codepoint) const;
     float kern(std::uint32_t first, std::uint32_t second) const;
+    float walk(std::string_view text, float size, float tracking, std::vector<GlyphQuad> *quads) const;
 
     font_format::Header header_{};
     std::vector<font_format::Glyph> glyphs_;
     std::vector<font_format::Kern> kerns_;
     std::vector<std::uint8_t> atlas_;
     std::string error_;
+    std::vector<Fallback> fallbacks_;
+    enum class Thai { none, regular, bold } thai_ = Thai::none;
+    VisualOrder visual_order_ = nullptr;
 };
 
 // Decodes the next UTF-8 codepoint from text at *index (advancing it);

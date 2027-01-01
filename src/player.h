@@ -19,6 +19,8 @@
 #include "netstream.h"
 #include "growing_file.h"
 #include "playback_volume.h"
+#include "skip_times.h"
+#include "usenet/media.h"
 #include "subtitles.h"
 #include "yuv_convert.h"
 
@@ -29,11 +31,13 @@ struct SwsContext;
 struct SwrContext;
 struct VideoDoviParams;
 
-// The native backend uses libVLC with PS5 hardware decoding, callback video
-// output and clocked audio. The desktop reference backend uses FFmpeg.
-// Both feed the same Prospero UI, subtitle renderer and OpenGL video path.
-class Player {
-public:
+// Two playback engines share the Prospero UI, subtitle renderer and OpenGL
+// video path: the static libVLC engine and the built-in FFmpeg/SDL player.
+struct PlayerTypes {
+	enum class State { Idle, Opening, Playing, Ended, Failed };
+	// Vlc: the static libVLC engine. Builtin: the FFmpeg/SDL player ported
+	// from Sp9nky's PS5 Stremio. Chosen per video in Settings.
+	enum class Engine { Vlc, Builtin };
 	struct Track {
 		int stream = -1;
 		std::string label, lang;
@@ -51,12 +55,13 @@ public:
 		bool audio_passthrough = false;
 		int volume_percent = playback_volume::default_percent;
 		std::shared_ptr<GrowingFilePlayback> growing_download;
+		std::shared_ptr<const usenet::Media> usenet_input;
 		// A previously presented timestamp whose download identity, total size
 		// and durable prefix have been validated by the caller. Never estimated
 		// from a byte percentage. Zero permits only a fresh progressive start.
 		double progressive_resume_limit = 0;
+		Engine engine = Engine::Vlc;
 	};
-	enum class State { Idle, Opening, Playing, Ended, Failed };
 
 	// Packed source planes are uploaded to OpenGL; no CPU RGB conversion or
 	// mandatory 1080p downscale is needed for the common 4:2:0 formats.
@@ -81,9 +86,34 @@ public:
 		const uint8_t* data() const { return mapped ? mapped : pixels.data(); }
 		size_t size() const { return mapped ? mapped_size : pixels.size(); }
 	};
+};
 
-	Player();
-	~Player();
+class PlayerBackendBase : public PlayerTypes {
+public:
+	std::vector<PlaybackChapter> chapters() const {
+		std::lock_guard lock(chapter_mutex_);
+		return chapters_;
+	}
+	void set_volume(int percent) { volume_percent_.store(playback_volume::clamp_percent(percent), std::memory_order_relaxed); }
+	int volume() const { return volume_percent_.load(std::memory_order_relaxed); }
+
+protected:
+	void set_chapters(std::vector<PlaybackChapter> chapters) {
+		std::lock_guard lock(chapter_mutex_);
+		chapters_ = std::move(chapters);
+	}
+	mutable std::mutex chapter_mutex_;
+	std::vector<PlaybackChapter> chapters_;
+	// Independent of VLC's own callback gain; applied once to decoded PCM.
+	std::atomic<int> volume_percent_{playback_volume::default_percent};
+};
+
+// The built-in player: FFmpeg demuxing, PS5 VideoDec2 or software decoding
+// and SDL audio.
+class FfmpegPlayer : public PlayerBackendBase {
+public:
+	FfmpegPlayer();
+	~FfmpegPlayer();
 
 	void open(const Options& opts);
 	void close();
@@ -107,8 +137,6 @@ public:
 	std::vector<Track> audio_tracks() const;
 	int audio_stream() const { return audio_stream_.load(); }
 	void select_audio(int stream);
-	void set_volume(int percent) { volume_percent_.store(playback_volume::clamp_percent(percent), std::memory_order_relaxed); }
-	int volume() const { return volume_percent_.load(std::memory_order_relaxed); }
 	bool audio_passthrough_active() const;
 
 	// Text subtitles inside the file (SRT/ASS/WebVTT/mov_text).
@@ -130,17 +158,6 @@ public:
 	bool too_heavy() const { return too_heavy_; }
 
 private:
-	// Independent of VLC's own callback gain; applied once to decoded PCM.
-	std::atomic<int> volume_percent_{playback_volume::default_percent};
-#ifdef STREMIO_USE_LIBVLC
-	struct Vlc;
-	std::unique_ptr<Vlc> vlc_;
-	Options opts_;
-	std::atomic<State> state_{State::Idle};
-	std::atomic<bool> paused_{false}, too_heavy_{false};
-	std::atomic<int> audio_stream_{-1};
-	std::atomic<double> duration_{0};
-#else
 	class PacketQueue {
 	public:
 		void put(AVPacket* pkt, double pts_s, double dur_s);
@@ -250,6 +267,7 @@ private:
 	SwrContext* swr_ = nullptr;
 	std::mutex clock_m_;
 	double audio_end_pts_ = -1;  // pts at the end of what's queued in SDL
+	bool audio_clock_ended_ = false;
 	std::atomic<bool> audio_drained_{false};
 
 	// Wall clock (no audio)
@@ -276,5 +294,127 @@ private:
 	double heavy_window_start_ = 0;
 	int heavy_window_dropped_ = 0, heavy_window_decoded_ = 0;
 	std::atomic<double> fps_{0};
+};
+
+#ifdef STREMIO_USE_LIBVLC
+// libVLC with PS5 hardware decoding, callback video output and clocked audio.
+class VlcPlayer : public PlayerBackendBase {
+public:
+	VlcPlayer();
+	~VlcPlayer();
+
+	void open(const Options& opts);
+	void close();
+
+	State state() const { return state_.load(); }
+	std::string error() const;
+
+	bool paused() const { return paused_; }
+	void set_paused(bool p);
+	bool buffering(int* percent = nullptr) const;
+	bool video_expected() const;
+
+	double position();  // seconds; the seek target while a seek is pending
+	double duration() const { return duration_; }
+	// Conservative for an active download: only timestamps already demuxed
+	// from its written prefix. Never estimate a time from the byte percentage.
+	bool progressive_download() const;
+	double seekable_until() const;
+	void seek(double t);
+
+	std::vector<Track> audio_tracks() const;
+	int audio_stream() const { return audio_stream_.load(); }
+	void select_audio(int stream);
+	bool audio_passthrough_active() const;
+
+	// Text subtitles inside the file (SRT/ASS/WebVTT/mov_text).
+	std::vector<Track> subtitle_tracks() const;
+	void select_subtitle(int stream);
+	std::string embedded_subtitle(int stream, double t);
+
+	// UI thread: move the due frame out without holding the decoder queue
+	// across GL calls. The previous output buffer is recycled for decoding.
+	bool take_frame(VideoFrame& out);
+
+	std::string stats();
+	std::string codec_summary() const;
+	// Declared stream rate, independent of renderer pickup/presentation cadence.
+	double source_fps() const;
+	std::string audio_output_status() const;
+	// Every 30 s while playing: frame rate shown, drops, buffer, decoder (to the log).
+	void log_stats();
+	bool too_heavy() const { return too_heavy_; }
+
+private:
+	struct Vlc;
+	std::unique_ptr<Vlc> vlc_;
+	Options opts_;
+	std::atomic<State> state_{State::Idle};
+	std::atomic<bool> paused_{false}, too_heavy_{false};
+	std::atomic<int> audio_stream_{-1};
+	std::atomic<double> duration_{0};
+};
+#endif
+
+// What the app plays through. Each open() uses Options::engine; the engine
+// that is not selected holds no decoder, audio device or network input.
+class Player : public PlayerTypes {
+public:
+	Player();
+	~Player();
+	Player(const Player&) = delete;
+	Player& operator=(const Player&) = delete;
+	// Whether this build includes the engine. An unavailable choice plays
+	// through the other engine.
+	static bool engine_available(Engine engine);
+	static Engine resolve_engine(Engine requested);
+	Engine engine() const { return engine_; }
+
+	void open(const Options& opts);
+	void close();
+
+	State state() const;
+	std::string error() const;
+
+	bool paused() const;
+	void set_paused(bool p);
+	bool buffering(int* percent = nullptr) const;
+	bool video_expected() const;
+
+	double position();  // seconds; the seek target while a seek is pending
+	double duration() const;
+	bool progressive_download() const;
+	double seekable_until() const;
+	void seek(double t);
+	std::vector<PlaybackChapter> chapters() const;
+
+	std::vector<Track> audio_tracks() const;
+	int audio_stream() const;
+	void select_audio(int stream);
+	void set_volume(int percent);
+	int volume() const { return volume_percent_; }
+	bool audio_passthrough_active() const;
+
+	std::vector<Track> subtitle_tracks() const;
+	void select_subtitle(int stream);
+	std::string embedded_subtitle(int stream, double t);
+
+	bool take_frame(VideoFrame& out);
+
+	std::string stats();
+	std::string codec_summary() const;
+	double source_fps() const;
+	std::string audio_output_status() const;
+	void log_stats();
+	bool too_heavy() const;
+
+private:
+	template <typename F> auto with_engine(F&& f) const;
+	void create_engine();
+	Engine engine_;
+	int volume_percent_ = playback_volume::default_percent;
+	std::unique_ptr<FfmpegPlayer> builtin_;
+#ifdef STREMIO_USE_LIBVLC
+	std::unique_ptr<VlcPlayer> vlc_;
 #endif
 };

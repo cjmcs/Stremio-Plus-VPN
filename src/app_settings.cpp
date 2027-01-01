@@ -3,6 +3,7 @@
 #include <cmath>
 #include "app.h"
 #include "account_link_session.h"
+#include "vpn.h"
 
 // ---------------------------------------------------------------------------
 // Sign in with a code
@@ -26,6 +27,7 @@ void App::request_login_code() {
 }
 
 void App::login_start() {
+	if (!account_profiles_.valid()) return;
 	int gen = ++login_gen_;
 	login_visible = true;
 	login_state = LoginState::loading;
@@ -220,11 +222,7 @@ void App::sign_out() {
 	std::string key = settings_.auth_key;
 	if (!key.empty()) g_tasks.run([key]() { api_logout(key); });
 	settings_.auth_key.clear();
-	downloads_.set_enabled(false);
-	// Keep queued sources from resuming automatically under a later account.
-	for (const auto& entry : downloads_.snapshot())
-		if (entry.state == DownloadState::Queued || entry.state == DownloadState::Waiting)
-			downloads_.pause(entry.id);
+	pause_account_downloads();
 	settings_.user_email.clear();
 	user.clear();
 	library_.clear();
@@ -238,6 +236,172 @@ void App::sign_out() {
 	load_addons();
 	settings_refresh();
 	login_start();
+}
+
+void App::pause_account_downloads() {
+	downloads_.set_enabled(false);
+	// Device downloads remain accessible, but do not resume another profile's queue.
+	for (const auto& entry : downloads_.snapshot())
+		if (entry.state == DownloadState::Queued || entry.state == DownloadState::Waiting)
+			downloads_.pause(entry.id);
+}
+
+std::string App::account_profile_name(const AccountProfiles::Profile& profile) const {
+	return profile.id == AccountProfiles::legacy_id && ui_language == "it" ? "Predefinito" : profile.name;
+}
+
+std::string App::active_account_profile_name() const {
+	for (const auto& profile : account_profiles_.entries())
+		if (profile.id == account_profiles_.active()) return account_profile_name(profile);
+	return {};
+}
+
+void App::open_account_profiles() {
+	if (offline_ || !account_profiles_.valid()) return;
+	const bool italian = ui_language == "it";
+	const auto t = [italian](const char* it, const char* en) { return std::string(italian ? it : en); };
+	const auto profiles = account_profiles_.entries();
+	std::vector<std::string> options;
+	int selected = 0;
+	for (const auto& p : profiles) {
+		const bool active = p.id == account_profiles_.active();
+		if (active) selected = int(options.size());
+		options.push_back(account_profile_name(p) + (active ? t(" (attivo)", " (active)") : ""));
+	}
+	const bool can_create = profiles.size() < AccountProfiles::limit;
+	if (can_create) options.push_back(t("Crea profilo…", "Create profile…"));
+	open_dropdown(t("Profili locali", "Local profiles"), options, selected,
+	    [this, t, profiles, can_create](int index) {
+		    if (can_create && size_t(index) == profiles.size()) {
+			    open_input(t("Nome del profilo", "Profile name"), "", t("Nome", "Name"),
+			        [this, t](const std::string& value) {
+				        const std::string name = trim(value);
+				        if (!AccountProfiles::valid_name(name)) {
+					        show_toast(t("Inserisci un nome breve e valido.", "Enter a short, valid profile name."));
+					        return;
+				        }
+				        if (!account_profiles_.create(data_dir_, name))
+					        show_toast(t("Impossibile creare il profilo.", "Could not create the profile."));
+				        settings_refresh();
+				        open_account_profiles();
+			        });
+			    return;
+		    }
+		    if (index < 0 || size_t(index) >= profiles.size()) return;
+		    const auto& p = profiles[size_t(index)];
+		    const bool active = p.id == account_profiles_.active();
+		    if (active && profiles.size() == 1) return;
+		    std::vector<std::string> actions{t("Annulla", "Cancel")};
+		    if (!active) actions.push_back(t("Usa questo profilo", "Switch to this profile"));
+		    if (profiles.size() > 1) actions.push_back(t("Rimuovi profilo…", "Delete profile…"));
+		    open_dropdown(account_profile_name(p), actions, 0,
+		        [this, t, active, p](int action) {
+			        if (action == 0) return;
+			        if (!active && action == 1) {
+				        switch_account_profile(p.id);
+				        return;
+			        }
+			        open_dropdown(t("Rimuovere il profilo ", "Delete profile ") + account_profile_name(p) + "?",
+			            {t("Annulla", "Cancel"), t("Rimuovi dati locali", "Delete local data")}, 0,
+			            [this, id = p.id](int confirm) { if (confirm == 1) delete_account_profile(id); });
+		        });
+	    });
+}
+
+void App::switch_account_profile(const std::string& id) {
+	if (offline_ || watching_ || launch_visible || download_relocation_active() ||
+	    id == account_profiles_.active() || !account_profiles_.contains(id)) return;
+	save_settings(); // Invalidate the old asynchronous settings writer before committing the selection.
+	if (!flush_settings(true) || !persist_progress() || !account_profiles_.select(data_dir_, id)) {
+		show_toast(ui_language == "it" ? "Impossibile cambiare profilo." : "Could not switch profiles.");
+		return;
+	}
+	reload_account_profile();
+}
+
+void App::delete_account_profile(const std::string& id) {
+	if (offline_ || watching_ || launch_visible || download_relocation_active() || !account_profiles_.contains(id)) return;
+	if (account_profiles_.entries().size() < 2) return;
+	const bool was_active = id == account_profiles_.active();
+	save_settings();
+	if (!flush_settings(true) || !account_profiles_.erase(data_dir_, id)) {
+		show_toast(ui_language == "it" ? "Impossibile rimuovere il profilo." : "Could not delete the profile.");
+		return;
+	}
+	if (was_active) reload_account_profile();
+	const auto remove_file = [](const std::string& path) {
+		return ::unlink(path.c_str()) == 0 || errno == ENOENT;
+	};
+	const auto progress_path = AccountProfiles::progress_path(data_dir_, id);
+	bool cleaned = remove_file(progress_path);
+	if (!remove_file(progress_path + ".tmp")) cleaned = false;
+	if (id == AccountProfiles::legacy_id) {
+		save_settings();
+		if (!flush_settings(true)) cleaned = false;
+	} else {
+		const auto account_path = AccountProfiles::account_path(data_dir_, id);
+		if (!remove_file(account_path)) cleaned = false;
+		if (!remove_file(account_path + ".tmp")) cleaned = false;
+		if (::rmdir(AccountProfiles::directory(data_dir_, id).c_str()) != 0 && errno != ENOENT) cleaned = false;
+	}
+	if (!cleaned)
+		show_toast(ui_language == "it" ? "Profilo rimosso, ma non tutti i dati sono stati cancellati."
+		                               : "Profile removed, but some local data could not be deleted.");
+	settings_refresh();
+}
+
+void App::reload_account_profile() {
+	login_close();
+	++account_generation_;
+	++addons_gen_; ++home_gen_; ++search_gen_; ++disc_gen_; ++d_gen_; ++d_meta_gen_;
+	++preview_metadata_generation_;
+	for (auto* cancel : {&home_cancel_, &search_cancel_, &disc_cancel_, &d_stream_cancel_, &d_meta_cancel_,
+	                     &preview_metadata_cancel_, &download_art_cancel_})
+		if (*cancel) (*cancel)->store(true);
+	++*settings_io_epoch_;
+	settings_pending_ = false;
+	pause_account_downloads();
+	progress_.clear(); video_progress_.clear(); watched_.clear();
+	library_.clear(); library_loaded_ = false; library_initial_settled_ = false;
+	++library_revision_;
+	library_pending_changes_.clear(); library_original_changes_.clear();
+	library_write_inflight_ = false; library_refresh_pending_ = false;
+	lib_type_.clear(); lib_chip = lib_sel = 0;
+	addons_.clear(); addon_rows.clear(); addon_sel = 0; addons_loading_ = false;
+	home_startup_.cancel();
+	board_.clear(); home_map_.clear(); home_rows.clear(); home_row = home_col = 0;
+	strip_first_.clear();
+	banner.clear();
+	home_preview_name.clear(); home_preview_background.clear(); home_preview_logo.clear();
+	home_preview_description.clear(); home_preview_meta.clear();
+	search_.clear(); search_map_.clear(); search_rows.clear(); search_row = search_col = search_pending_ = 0;
+	search_query.clear(); search_status.clear();
+	disc_catalogs_.clear(); disc_types_.clear(); disc_type_.clear(); disc_filter_catalog_key_.clear();
+	disc_items_.clear(); disc_cards.clear(); disc_chips.clear(); disc_loading_ = false;
+	disc_sel = disc_chip = 0;
+	dp_name.clear(); dp_logo.clear(); dp_still.clear(); dp_runtime.clear(); dp_year.clear();
+	dp_imdb.clear(); dp_genres.clear(); dp_desc.clear(); dp_cast.clear(); dp_directors.clear();
+	d_meta_pending_ = false; d_pending_video_id_.clear(); d_source_preferred_.clear();
+	d_stream_list_.clear(); d_stream_buckets_.clear(); d_streams.clear();
+	d_stream_source_names_.clear(); d_stream_source_urls_.clear(); d_source_urls_.clear(); d_sources.clear();
+	preview_metadata_.clear(); preview_metadata_key_.clear(); preview_metadata_loading_ = false;
+	g_art.clear_queue();
+	json legacy;
+	if (account_profiles_.active() == AccountProfiles::legacy_id)
+		load_json(data_dir_ + "/settings.json", legacy);
+	load_profile_account(legacy);
+	load_progress();
+	user = settings_.user_email.empty() ? "" : std::string(1, char(toupper((unsigned char)settings_.user_email[0])));
+	show_toast({});
+	library_refresh();
+	settings_refresh();
+	downloads_.set_enabled(signed_in());
+	network_start_pending_ = vpn::enabled() && !vpn::healthy();
+	if (!network_start_pending_) {
+		load_addons();
+		if (signed_in()) load_library();
+	}
+	dirty_all();
 }
 
 // ---------------------------------------------------------------------------

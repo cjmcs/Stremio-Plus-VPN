@@ -106,12 +106,14 @@ struct Input {
     ~Input() {
         if (GrowingFileStream::of(io)) GrowingFileStream::close_avio(&io);
         else if (TorrentStream::is_ours(io)) TorrentStream::close_avio(&io);
+        else if (usenet::owns_media(io)) usenet::close_media(&io);
         else NetStream::close_avio(&io);
     }
     std::string failure() const {
         if (auto* source = GrowingFileStream::of(io)) return source->failure();
         if (auto* source = TorrentStream::of(io)) return source->failure();
         if (auto* source = NetStream::of(io)) return source->failure();
+        if (usenet::owns_media(io)) return usenet::media_error(io);
         return "The video input could not be read.";
     }
 };
@@ -136,6 +138,8 @@ int open_input(InputOwner* owner, const std::string& url, bool custom, void** ou
         }
     } else if (custom && TorrentStream::is_url(url)) {
         input->io = TorrentStream::open_avio(url, &owner->abort, &error);
+    } else if (custom && owner->options.usenet_input) {
+        input->io = usenet::open_media(owner->options.usenet_input, &owner->abort, error);
     } else {
         const auto& origin = owner->options.url;
         if (!http_valid_url(origin) || owner->local_only || !http_valid_url(url) ||
@@ -224,10 +228,10 @@ extern "C" int stremio_vlc_input_seek(void* opaque, uint64_t offset) {
 
 extern "C" void stremio_vlc_input_close(void* opaque) { delete static_cast<Input*>(opaque); }
 
-struct Player::Vlc {
-    explicit Vlc(Player& parent) : parent(parent) {
+struct VlcPlayer::Vlc {
+    explicit Vlc(VlcPlayer& parent) : parent(parent) {
         input.options = parent.opts_;
-        local = !input.options.growing_download && regular_local_file(input.options.url);
+        local = !input.options.growing_download && !input.options.usenet_input && regular_local_file(input.options.url);
         input.local_only = local || (input.options.growing_download &&
                                       input.options.growing_download->torrent_hash.empty());
         known_seek = std::max(0.0, input.options.progressive_resume_limit);
@@ -252,7 +256,7 @@ struct Player::Vlc {
         int shown = -1;
     };
 
-    Player& parent;
+    VlcPlayer& parent;
     InputOwner input;
     std::thread worker;
     libvlc_instance_t* instance = nullptr;
@@ -280,6 +284,8 @@ struct Player::Vlc {
     bool applied_pause = false;
     std::atomic<double> seek_target{0};
     double last_info = 0, last_log = 0, media_start = 0;
+    double next_chapter_check = 0;
+    bool chapters_loaded = false;
     double seek_progress = 0, seek_previous_position = -1;
     bool audio_started_logged = false;
     uint64_t last_shown = 0, last_dropped = 0;
@@ -840,6 +846,25 @@ struct Player::Vlc {
         for (const auto& track : audio_list) if (track.stream == active_audio) { codecs.push_back(track.label); break; }
         const libvlc_time_t length = libvlc_media_player_get_length(player);
         if (length > 0) parent.duration_ = double(length) / 1000;
+        const double now = now_seconds();
+        if (!chapters_loaded && next_chapter_check <= now && length > 0) {
+            next_chapter_check = now + 2;
+            libvlc_chapter_description_t** descriptions = nullptr;
+            const int chapters = libvlc_media_player_get_full_chapter_descriptions(player, -1, &descriptions);
+            if (chapters > 0 && descriptions) {
+                std::vector<PlaybackChapter> timing;
+                for (int i = 0; i < std::min(chapters, 256); ++i) {
+                    const auto* chapter = descriptions[i];
+                    if (!chapter || !chapter->psz_name || chapter->i_time_offset < 0 || chapter->i_duration < 0) continue;
+                    const double start = double(chapter->i_time_offset) / 1000;
+                    timing.push_back({std::string(chapter->psz_name, strnlen(chapter->psz_name, 256)),
+                        start, start + double(chapter->i_duration) / 1000});
+                }
+                libvlc_chapter_descriptions_release(descriptions, unsigned(chapters));
+                parent.set_chapters(std::move(timing));
+                chapters_loaded = true;
+            }
+        }
         libvlc_media_stats_t stats{};
         libvlc_media_get_stats(media, &stats);
         decoded_pictures = stats.i_decoded_video;
@@ -880,7 +905,7 @@ struct Player::Vlc {
         }
 #endif
         const auto& options = input.options;
-        if (options.growing_download || TorrentStream::is_url(options.url))
+        if (options.growing_download || options.usenet_input || TorrentStream::is_url(options.url))
             media = libvlc_media_new_callbacks(instance, media_open, stremio_vlc_input_read,
                 stremio_vlc_input_seek, stremio_vlc_input_close, this);
         else if (regular_local_file(options.url)) {
@@ -895,6 +920,11 @@ struct Player::Vlc {
             return false;
         }
         if (!media) { fail(libvlc_errmsg() ? libvlc_errmsg() : "VLC could not create this media input."); return false; }
+        if (options.usenet_input) {
+            const auto type = usenet::container(*options.usenet_input);
+            libvlc_media_add_option_flag(media, type == usenet::Container::Matroska ? ":demux=mkv" :
+                type == usenet::Container::Avi ? ":demux=avi" : ":demux=ts", libvlc_media_option_trusted);
+        }
         libvlc_media_add_option(media, ":network-caching=1500");
         libvlc_media_add_option(media, ":file-caching=750");
         libvlc_media_add_option(media, ":no-sub-autodetect-file");
@@ -1151,15 +1181,17 @@ struct Player::Vlc {
                                 presented.load(), target);
                             if (!reopen_for_seek(*seek, "ended_seek_reopen")) break;
                         }
-                    } else if (target >= 0 && (input.options.growing_download || TorrentStream::is_url(input.options.url))) {
+                    } else if (target >= 0 && (input.options.growing_download || input.options.usenet_input ||
+                                               TorrentStream::is_url(input.options.url))) {
                         const bool torrent = TorrentStream::is_url(input.options.url);
                         dlog("player/vlc: seek_apply branch=%s current_s=%.9g target_s=%.9g",
-                            torrent ? "torrent_reopen" : "growing_reopen",
+                            torrent ? "torrent_reopen" : input.options.usenet_input ? "usenet_reopen" : "growing_reopen",
                             presented.load(), target);
                         // A demuxer blocked in a growing-file read cannot
                         // service an asynchronous seek. Cancel that reader
                         // and reopen the same held file at the proven point.
-                        if (!reopen_for_seek(*seek, torrent ? "torrent_seek_reopen" : "growing_seek_reopen")) break;
+                        if (!reopen_for_seek(*seek, torrent ? "torrent_seek_reopen" :
+                            input.options.usenet_input ? "usenet_seek_reopen" : "growing_seek_reopen")) break;
                     } else if (target >= 0 && libvlc_media_player_is_seekable(player)) {
                         dlog("player/vlc: seek_apply branch=direct current_s=%.9g target_s=%.9g",
                             presented.load(), target);
@@ -1242,10 +1274,10 @@ struct Player::Vlc {
     }
 };
 
-Player::Player() = default;
-Player::~Player() { close(); }
+VlcPlayer::VlcPlayer() = default;
+VlcPlayer::~VlcPlayer() { close(); }
 
-void Player::open(const Options& options) {
+void VlcPlayer::open(const Options& options) {
     close();
     opts_ = options;
     set_volume(options.volume_percent);
@@ -1262,19 +1294,21 @@ void Player::open(const Options& options) {
     vlc_->worker = std::thread([this] { vlc_->run(); });
 }
 
-void Player::close() {
+void VlcPlayer::close() {
     if (vlc_) { vlc_->stop(); vlc_.reset(); }
     state_ = State::Idle;
     opts_.growing_download.reset();
+    opts_.usenet_input.reset();
+    set_chapters({});
 }
 
-std::string Player::error() const {
+std::string VlcPlayer::error() const {
     if (!vlc_) return {};
     std::lock_guard lock(vlc_->error_mutex);
     return vlc_->error;
 }
 
-void Player::set_paused(bool paused) {
+void VlcPlayer::set_paused(bool paused) {
     paused_ = paused;
     if (vlc_) {
         {
@@ -1286,7 +1320,7 @@ void Player::set_paused(bool paused) {
     }
 }
 
-bool Player::buffering(int* percent) const {
+bool VlcPlayer::buffering(int* percent) const {
     if (vlc_ && (vlc_->decoder_error || vlc_->recovering_decoder) &&
         (state_ == State::Opening || state_ == State::Playing)) {
         if (percent) *percent = 0;
@@ -1303,11 +1337,11 @@ bool Player::buffering(int* percent) const {
     return !complete && (state_ == State::Opening || (state_ == State::Playing && cache < 100));
 }
 
-bool Player::video_expected() const { return !vlc_ || vlc_->expects_video.load(); }
+bool VlcPlayer::video_expected() const { return !vlc_ || vlc_->expects_video.load(); }
 
-double Player::position() { return vlc_ ? vlc_->seek_requests.position(vlc_->presented.load()) : 0; }
+double VlcPlayer::position() { return vlc_ ? vlc_->seek_requests.position(vlc_->presented.load()) : 0; }
 
-bool Player::progressive_download() const {
+bool VlcPlayer::progressive_download() const {
     if (!opts_.growing_download) return false;
     const auto& source = *opts_.growing_download;
     if (!source.state || source.total <= 0) return true;
@@ -1316,7 +1350,7 @@ bool Player::progressive_download() const {
         status.phase != GrowingFilePhase::Complete || status.available < source.total;
 }
 
-double Player::seekable_until() const {
+double VlcPlayer::seekable_until() const {
     if (!progressive_download()) return std::max(0.0, duration_.load());
     if (!vlc_ || !opts_.growing_download->state) return 0;
     const auto& source = *opts_.growing_download;
@@ -1326,7 +1360,7 @@ double Player::seekable_until() const {
     return duration_ > 0 ? std::min(known, duration_.load()) : known;
 }
 
-void Player::seek(double time) {
+void VlcPlayer::seek(double time) {
     if (!vlc_ || !std::isfinite(time)) return;
     const double requested = time;
     time = std::max(0.0, time);
@@ -1340,18 +1374,18 @@ void Player::seek(double time) {
     vlc_->seek_requests.request(time, libvlc_clock());
 }
 
-std::vector<Player::Track> Player::audio_tracks() const {
+std::vector<VlcPlayer::Track> VlcPlayer::audio_tracks() const {
     if (!vlc_) return {};
     std::lock_guard lock(vlc_->info_mutex);
     return vlc_->audio_tracks;
 }
-std::vector<Player::Track> Player::subtitle_tracks() const {
+std::vector<VlcPlayer::Track> VlcPlayer::subtitle_tracks() const {
     if (!vlc_) return {};
     std::lock_guard lock(vlc_->info_mutex);
     return vlc_->subtitle_tracks;
 }
-void Player::select_audio(int stream) { if (vlc_) vlc_->wanted_audio = stream; }
-void Player::select_subtitle(int stream) {
+void VlcPlayer::select_audio(int stream) { if (vlc_) vlc_->wanted_audio = stream; }
+void VlcPlayer::select_subtitle(int stream) {
     if (!vlc_ || vlc_->wanted_subtitle == stream) return;
     std::lock_guard lock(vlc_->subtitle_mutex);
     if (vlc_->wanted_subtitle.exchange(stream) == stream) return;
@@ -1359,14 +1393,14 @@ void Player::select_subtitle(int stream) {
     vlc_->subtitles.clear();
     vlc_->ephemeral_subtitle.clear();
 }
-std::string Player::embedded_subtitle(int stream, double time) {
+std::string VlcPlayer::embedded_subtitle(int stream, double time) {
     if (!vlc_) return {};
     std::lock_guard lock(vlc_->subtitle_mutex);
     const auto found = vlc_->subtitles.find(stream);
     return found == vlc_->subtitles.end() ? std::string() : cues_at(found->second, time);
 }
 
-bool Player::take_frame(VideoFrame& output) {
+bool VlcPlayer::take_frame(VideoFrame& output) {
     if (!vlc_ || vlc_->decoder_error || state_ == State::Failed || state_ == State::Idle) return false;
     std::shared_ptr<Vlc::Session> session;
     { std::lock_guard lock(vlc_->frames_mutex); session = vlc_->current_session; }
@@ -1393,22 +1427,22 @@ bool Player::take_frame(VideoFrame& output) {
     return true;
 }
 
-std::string Player::stats() {
+std::string VlcPlayer::stats() {
     if (!vlc_) return {};
     std::lock_guard lock(vlc_->info_mutex);
     return vlc_->telemetry;
 }
-std::string Player::codec_summary() const {
+std::string VlcPlayer::codec_summary() const {
     if (!vlc_) return {};
     std::lock_guard lock(vlc_->info_mutex);
     return vlc_->description;
 }
-double Player::source_fps() const {
+double VlcPlayer::source_fps() const {
     if (!vlc_) return 0;
     std::lock_guard lock(vlc_->info_mutex);
     return vlc_->fps;
 }
-void Player::log_stats() {
+void VlcPlayer::log_stats() {
     if (!vlc_ || (state_ != State::Opening && state_ != State::Playing)) return;
     const double now = now_seconds();
     if (!vlc_->last_log) { vlc_->last_log = now; vlc_->last_shown = vlc_->shown; vlc_->last_dropped = vlc_->dropped; return; }
@@ -1456,10 +1490,10 @@ extern "C" void vlc_ps5_vdec_failed() { hardware_failed = true; }
 extern "C" void vlc_ps5_vdec_active(int active) { hardware_decoders.fetch_add(active ? 1 : -1); }
 extern "C" void vlc_ps5_vdec_dolby_vision(unsigned profile) { dolby_vision_profile = profile; }
 
-std::string Player::audio_output_status() const {
+std::string VlcPlayer::audio_output_status() const {
     return vlc_ ? vlc_->audio_mode_status.load() : "pcm";
 }
 
-bool Player::audio_passthrough_active() const {
+bool VlcPlayer::audio_passthrough_active() const {
     return vlc_ && vlc_->passthrough_active.load();
 }

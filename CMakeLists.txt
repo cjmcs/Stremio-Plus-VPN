@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(stremio-ps5 VERSION 0.6.00 LANGUAGES C CXX)
+project(stremio-ps5 VERSION 0.7.00 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)
@@ -11,7 +11,7 @@ set(PS5_OPENGL_PREFIX "" CACHE PATH "ps5-opengl SDK directory")
 find_package(SDL2 REQUIRED)
 find_package(PkgConfig REQUIRED)
 find_package(Threads REQUIRED)
-if(STREMIO_USE_LIBVLC)
+if(PS5_NATIVE OR STREMIO_USE_LIBVLC)
     include(cmake/vlc.cmake)
     # The application and VLC must use the same FFmpeg headers and archives.
     add_library(stremio_ffmpeg INTERFACE)
@@ -37,19 +37,20 @@ file(GLOB_RECURSE HUI_SOURCES CONFIGURE_DEPENDS "${HUI_DIR}/src/gfx/*.cpp" "${HU
 list(FILTER HUI_SOURCES EXCLUDE REGEX "/audio/music\\.cpp$")
 set(STREMIO_SOURCES
     src/main.cpp src/app.cpp src/app_board.cpp src/app_browse.cpp src/app_detail.cpp src/app_preview_meta.cpp
-    src/app_settings.cpp src/app_preferences.cpp src/app_watch.cpp src/home_ui.cpp src/download_directory.cpp
+    src/app_settings.cpp src/app_preferences.cpp src/app_update.cpp src/release_update.cpp src/self_update.cpp
+    src/app_watch.cpp src/home_ui.cpp src/download_directory.cpp
     src/calendar_date.cpp src/controller_ambient.cpp src/ui_language.cpp
     src/media_remote.cpp src/display_refresh.cpp
     src/app_downloads.cpp src/download_manager.cpp src/download_transfer.cpp src/download_text.cpp
     src/growing_file_stream.cpp
-    src/artcache.cpp src/bidi.cpp src/http.cpp src/hwdec_ps5.cpp src/player.cpp src/player_yuv.cpp
+    src/artcache.cpp src/bidi.cpp src/http.cpp src/hwdec_ps5.cpp src/player.cpp src/player_select.cpp src/player_yuv.cpp
     src/net_transport.cpp src/netstream.cpp src/stremio.cpp src/stream_presentation.cpp src/subtitles.cpp src/tasks.cpp src/util.cpp src/vpn.cpp src/vpn_config.cpp
     src/yuv_convert.cpp src/video_gl.cpp src/video_dovi.cpp src/hdr_out.cpp src/diag_server.cpp
     src/texture_cache.cpp src/diagnostics.cpp src/display_output.cpp
     src/torrent/bencode.cpp src/torrent/engine.cpp src/torrent/torrent_stream.cpp
+    src/usenet/media.cpp src/usenet/nntp.cpp src/usenet/nzb.cpp src/usenet/yenc.cpp
     ${HUI_SOURCES})
 if(STREMIO_USE_LIBVLC)
-    list(REMOVE_ITEM STREMIO_SOURCES src/player.cpp)
     list(APPEND STREMIO_SOURCES src/player_vlc.cpp src/player_vlc_http.cpp src/player_vlc_subtitles.cpp
         src/player_vlc_copy.cpp src/player_vlc_dovi.cpp
         "${STREMIO_VLC_STATIC}/static_modules.c")

@@ -56,7 +56,7 @@ static bool regular_local_file(const std::string& url) {
 // ---------------------------------------------------------------------------
 // Packet queue
 
-void Player::PacketQueue::put(AVPacket* pkt, double pts_s, double dur_s) {
+void FfmpegPlayer::PacketQueue::put(AVPacket* pkt, double pts_s, double dur_s) {
 	std::lock_guard<std::mutex> lock(m_);
 	q_.push_back(Item{pkt, pts_s, dur_s});
 	bytes_ += pkt->size;
@@ -65,7 +65,7 @@ void Player::PacketQueue::put(AVPacket* pkt, double pts_s, double dur_s) {
 	cv_.notify_one();
 }
 
-int Player::PacketQueue::get(AVPacket** pkt, int* serial, int timeout_ms) {
+int FfmpegPlayer::PacketQueue::get(AVPacket** pkt, int* serial, int timeout_ms) {
 	std::unique_lock<std::mutex> lock(m_);
 	if (q_.empty() && !eof_ && !abort_)
 		cv_.wait_for(lock, std::chrono::milliseconds(timeout_ms), [this] { return !q_.empty() || eof_ || abort_; });
@@ -84,7 +84,7 @@ int Player::PacketQueue::get(AVPacket** pkt, int* serial, int timeout_ms) {
 	return 1;
 }
 
-void Player::PacketQueue::flush() {
+void FfmpegPlayer::PacketQueue::flush() {
 	std::lock_guard<std::mutex> lock(m_);
 	for (auto& it : q_) av_packet_free(&it.pkt);
 	q_.clear();
@@ -96,19 +96,19 @@ void Player::PacketQueue::flush() {
 	cv_.notify_all();
 }
 
-void Player::PacketQueue::set_eof(bool eof) {
+void FfmpegPlayer::PacketQueue::set_eof(bool eof) {
 	std::lock_guard<std::mutex> lock(m_);
 	eof_ = eof;
 	cv_.notify_all();
 }
 
-void Player::PacketQueue::abort() {
+void FfmpegPlayer::PacketQueue::abort() {
 	std::lock_guard<std::mutex> lock(m_);
 	abort_ = true;
 	cv_.notify_all();
 }
 
-void Player::PacketQueue::reset() {
+void FfmpegPlayer::PacketQueue::reset() {
 	std::lock_guard<std::mutex> lock(m_);
 	for (auto& it : q_) av_packet_free(&it.pkt);
 	q_.clear();
@@ -120,17 +120,17 @@ void Player::PacketQueue::reset() {
 	serial_++;
 }
 
-size_t Player::PacketQueue::count() const {
+size_t FfmpegPlayer::PacketQueue::count() const {
 	std::lock_guard<std::mutex> lock(m_);
 	return q_.size();
 }
 
-size_t Player::PacketQueue::bytes() const {
+size_t FfmpegPlayer::PacketQueue::bytes() const {
 	std::lock_guard<std::mutex> lock(m_);
 	return bytes_;
 }
 
-double Player::PacketQueue::duration() const {
+double FfmpegPlayer::PacketQueue::duration() const {
 	std::lock_guard<std::mutex> lock(m_);
 	if (q_.empty()) return 0;
 	double first = q_.front().pts;
@@ -138,7 +138,7 @@ double Player::PacketQueue::duration() const {
 	return std::max(spread, dur_sum_);
 }
 
-int Player::PacketQueue::serial() const {
+int FfmpegPlayer::PacketQueue::serial() const {
 	std::lock_guard<std::mutex> lock(m_);
 	return serial_;
 }
@@ -146,14 +146,14 @@ int Player::PacketQueue::serial() const {
 // ---------------------------------------------------------------------------
 // Lifecycle
 
-Player::Player() = default;
-Player::~Player() { close(); }
+FfmpegPlayer::FfmpegPlayer() = default;
+FfmpegPlayer::~FfmpegPlayer() { close(); }
 
-void Player::open(const Options& opts) {
+void FfmpegPlayer::open(const Options& opts) {
 	close();
 	opts_ = opts;
 	set_volume(opts.volume_percent);
-	local_file_ = !opts.growing_download && regular_local_file(opts.url);
+	local_file_ = !opts.growing_download && !opts.usenet_input && regular_local_file(opts.url);
 	// Only the caller's validated download provenance may admit a saved time
 	// into an incomplete file; a byte percentage is never a time boundary.
 	if (opts_.start > 0 && progressive_download()) {
@@ -183,6 +183,7 @@ void Player::open(const Options& opts) {
 	seek_active_ = false;
 	vdrop_ = adrop_ = opts_.start > 0 ? opts_.start : -1;
 	audio_end_pts_ = -1;
+	audio_clock_ended_ = false;
 	wall_base_pts_ = opts_.start;
 	wall_base_time_ = now_seconds();
 	wall_running_ = false;
@@ -204,7 +205,7 @@ void Player::open(const Options& opts) {
 	demux_ = std::thread([this] { demux_thread(); });
 }
 
-void Player::close() {
+void FfmpegPlayer::close() {
 	abort_ = true;
 	vq_.abort();
 	aq_.abort();
@@ -218,9 +219,11 @@ void Player::close() {
 	pool_.clear();
 	state_ = State::Idle;
 	opts_.growing_download.reset();
+	opts_.usenet_input.reset();
+	set_chapters({});
 }
 
-void Player::fail(const std::string& msg) {
+void FfmpegPlayer::fail(const std::string& msg) {
 	dlog("player: %s", msg.c_str());
 	{
 		std::lock_guard<std::mutex> lock(err_m_);
@@ -229,25 +232,25 @@ void Player::fail(const std::string& msg) {
 	state_ = State::Failed;
 }
 
-std::string Player::error() const {
+std::string FfmpegPlayer::error() const {
 	std::lock_guard<std::mutex> lock(err_m_);
 	return error_;
 }
 
-int Player::interrupt_cb(void* opaque) {
-	auto* p = static_cast<Player*>(opaque);
+int FfmpegPlayer::interrupt_cb(void* opaque) {
+	auto* p = static_cast<FfmpegPlayer*>(opaque);
 	// Only when the player is closed: the network input (NetStream) gives up
 	// by itself after two minutes without data. A time limit here was what
 	// cut slow torrents off ("Immediate exit requested").
 	return p->abort_ || !p->io_hooks_.routing.valid(p->io_hooks_.loopback) ? 1 : 0;
 }
 
-double Player::to_sec(int64_t ts, double tb) const {
+double FfmpegPlayer::to_sec(int64_t ts, double tb) const {
 	if (ts == AV_NOPTS_VALUE) return -1;
 	return double(ts) * tb - start_offset_;
 }
 
-bool Player::open_stream_codec(int stream, AVCodecContext** out) {
+bool FfmpegPlayer::open_stream_codec(int stream, AVCodecContext** out) {
 	AVStream* st = fmt_->streams[stream];
 	const AVCodec* codec = avcodec_find_decoder(st->codecpar->codec_id);
 	if (!codec) {
@@ -281,21 +284,23 @@ static bool is_text_subtitle(const AVCodecParameters* par) {
 // ---------------------------------------------------------------------------
 // Demuxer
 
-void Player::demux_thread() {
+void FfmpegPlayer::demux_thread() {
 	demux_run();
 	// The input is closed by now; the network stream behind it goes last.
 	if (GrowingFileStream::of(main_pb_)) GrowingFileStream::close_avio(&main_pb_);
 	else if (TorrentStream::is_ours(main_pb_)) TorrentStream::close_avio(&main_pb_);
+	else if (usenet::owns_media(main_pb_)) usenet::close_media(&main_pb_);
 	else if (main_pb_) NetStream::close_avio(&main_pb_);
 }
 
-void Player::demux_run() {
+void FfmpegPlayer::demux_run() {
 	io_hooks_.routing = HttpRouting{};
 	io_hooks_.loopback = http_loopback_url(opts_.url);
+	io_hooks_.reject_nested = bool(opts_.usenet_input);
 	const bool vpn_mode = vpn::enabled();
-	const bool supported = opts_.growing_download || TorrentStream::is_url(opts_.url) ||
+	const bool supported = opts_.growing_download || opts_.usenet_input || TorrentStream::is_url(opts_.url) ||
 	                       http_valid_url(opts_.url) || regular_local_file(opts_.url);
-	const bool vpn_network_input = vpn_mode && (TorrentStream::is_url(opts_.url) || http_valid_url(opts_.url));
+	const bool vpn_network_input = vpn_mode && (opts_.usenet_input || TorrentStream::is_url(opts_.url) || http_valid_url(opts_.url));
 	if (vpn_mode && !supported) { fail("Stream type not supported under VPN."); return; }
 	if (vpn_network_input && !vpn::healthy()) { fail("VPN not connected."); return; }
 	AVDictionary* dict = nullptr;
@@ -311,7 +316,7 @@ void Player::demux_run() {
 	// A torrent's first bytes can take a while (the server is still finding
 	// peers); Circle still cancels at once through the interrupt callback.
 	av_dict_set(&dict, "rw_timeout", "120000000", 0);
-	av_dict_set(&dict, "tls_verify", "0", 0);
+	av_dict_set(&dict, "tls_verify", "1", 0);
 	av_dict_set(&dict, "seekable", "-1", 0);
 	// HLS must reopen through our libcurl-backed io_open for every segment.
 	// FFmpeg's HTTP keepalive path assumes an internal URLContext and aborts
@@ -332,14 +337,15 @@ void Player::demux_run() {
 	io_hooks_.credential_origin = opts_.url;
 	io_hooks_.abort = &abort_;
 	NetStream::install(fmt_, &io_hooks_);
-	dlog("player: opening %s", opts_.url.c_str());
+	dlog("player: opening %s", http_valid_url(opts_.url) ? http_log_target(opts_.url).c_str() : "local input");
 	bool torrent = TorrentStream::is_url(opts_.url);
 	const bool growing = bool(opts_.growing_download);
-	if (growing || torrent || http_valid_url(opts_.url)) {
+	if (growing || torrent || opts_.usenet_input || http_valid_url(opts_.url)) {
 		std::string err;
 		// A torrent from the built-in engine, or HTTP(S) through libcurl.
 		main_pb_ = growing ? GrowingFileStream::open_avio(opts_.growing_download, &abort_, &reposition_io_, &err)
 		                   : torrent ? TorrentStream::open_avio(opts_.url, &abort_, &err)
+		                   : opts_.usenet_input ? usenet::open_media(opts_.usenet_input, &abort_, err)
 		                   : NetStream::open_avio(opts_.url, opts_.headers, &abort_, &err, opts_.parallel);
 		if (!main_pb_) {
 			avformat_free_context(fmt_);
@@ -357,7 +363,8 @@ void Player::demux_run() {
 		// the first frame. Start from the beginning instead, without them;
 		// the first seek opens the file again with the index (see seek()).
 		std::string magic = growing ? GrowingFileStream::of(main_pb_)->peek(4) :
-			torrent ? TorrentStream::of(main_pb_)->peek(4) : NetStream::of(main_pb_)->peek(4);
+			torrent ? TorrentStream::of(main_pb_)->peek(4) :
+			opts_.usenet_input ? std::string() : NetStream::of(main_pb_)->peek(4);
 		if ((growing || opts_.start <= 0) && magic == "\x1A\x45\xDF\xA3") {
 			main_pb_->seekable = 0;
 			quick_ = !growing;
@@ -368,7 +375,18 @@ void Player::demux_run() {
 			dlog("player: Matroska, starting without reading the end of the file");
 		}
 	}
-	int r = avformat_open_input(&fmt_, opts_.url.c_str(), nullptr, &dict);
+	const AVInputFormat* input_format = nullptr;
+	if (opts_.usenet_input) {
+		const auto type = usenet::container(*opts_.usenet_input);
+		input_format = av_find_input_format(type == usenet::Container::Matroska ? "matroska" :
+		                                   type == usenet::Container::Avi ? "avi" : "mpegts");
+		if (!input_format) {
+			av_dict_free(&dict);
+			fail("This build does not have the Usenet video demuxer.");
+			return;
+		}
+	}
+	int r = avformat_open_input(&fmt_, opts_.url.c_str(), input_format, &dict);
 	av_dict_free(&dict);
 	if (r < 0) {
 		fmt_ = nullptr;  // freed by avformat_open_input on failure
@@ -390,6 +408,16 @@ void Player::demux_run() {
 	}
 	if (fmt_->start_time != AV_NOPTS_VALUE) start_offset_ = double(fmt_->start_time) / AV_TIME_BASE;
 	if (fmt_->duration != AV_NOPTS_VALUE && fmt_->duration > 0) duration_ = double(fmt_->duration) / AV_TIME_BASE;
+	std::vector<PlaybackChapter> chapters;
+	for (unsigned i = 0; i < std::min(fmt_->nb_chapters, 256u); ++i) {
+		const auto& chapter = *fmt_->chapters[i];
+		const auto* title = av_dict_get(chapter.metadata, "title", nullptr, 0);
+		if (title && title->value)
+			chapters.push_back({std::string(title->value, strnlen(title->value, 256)),
+			    double(chapter.start) * av_q2d(chapter.time_base),
+			    double(chapter.end) * av_q2d(chapter.time_base)});
+	}
+	set_chapters(std::move(chapters));
 
 	int vs = av_find_best_stream(fmt_, AVMEDIA_TYPE_VIDEO, -1, -1, nullptr, 0);
 	int as = -1;
@@ -549,6 +577,7 @@ void Player::demux_run() {
 			if (NetStream* ns = main_pb_ ? NetStream::of(main_pb_) : nullptr) why = ns->failure();
 			if (TorrentStream* ts = main_pb_ ? TorrentStream::of(main_pb_) : nullptr) why = ts->failure();
 			if (GrowingFileStream* file = GrowingFileStream::of(main_pb_)) why = file->failure();
+			if (usenet::owns_media(main_pb_)) why = usenet::media_error(main_pb_);
 			if (!why.empty()) {
 				fail("The stream stopped (" + why + ")");
 				break;
@@ -637,7 +666,7 @@ void Player::demux_run() {
 	video_stream_ = audio_stream_ = -1;
 }
 
-void Player::do_seek(double target) {
+void FfmpegPlayer::do_seek(double target) {
 	const int64_t ts = int64_t((target + start_offset_) * AV_TIME_BASE);
 	if (opts_.growing_download) {
 		const auto prefix = opts_.growing_download->state->snapshot();
@@ -698,6 +727,7 @@ void Player::do_seek(double target) {
 	{
 		std::lock_guard<std::mutex> lock(clock_m_);
 		audio_end_pts_ = -1;
+		audio_clock_ended_ = false;
 		wall_base_pts_ = target;
 		wall_base_time_ = now_seconds();
 		if (dev_) SDL_ClearQueuedAudio(dev_);
@@ -713,7 +743,7 @@ void Player::do_seek(double target) {
 	apply_run_state();
 }
 
-void Player::handle_subtitle_packet(AVPacket* pkt) {
+void FfmpegPlayer::handle_subtitle_packet(AVPacket* pkt) {
 	AVCodecContext* ctx = sctx_[pkt->stream_index];
 	AVSubtitle sub;
 	int got = 0;
@@ -762,7 +792,7 @@ void Player::handle_subtitle_packet(AVPacket* pkt) {
 // ---------------------------------------------------------------------------
 // Video
 
-void Player::video_thread() {
+void FfmpegPlayer::video_thread() {
 	if (hw_ && video_thread_hw()) return;
 	AVPacket* pkt = nullptr;
 	AVFrame* frame = av_frame_alloc();
@@ -854,7 +884,7 @@ void Player::video_thread() {
 // A decoded picture into the frame queue, scaled to the screen by `fill`.
 // Skips pictures before a seek target or hopelessly late ones. False when
 // playback was closed or seeked meanwhile.
-bool Player::emit_frame(double pts, int serial, const std::function<void(Frame&)>& fill, int src_w, int src_h,
+bool FfmpegPlayer::emit_frame(double pts, int serial, const std::function<void(Frame&)>& fill, int src_w, int src_h,
                         double sar) {
 	double drop = vdrop_;
 	if (drop >= 0) {
@@ -977,7 +1007,7 @@ private:
 // A picture to the BGRA frame with the right colours (yuv_convert.h), at the
 // same size or exactly half (4K to the 1080p screen), on four threads.
 // False for other sizes (the caller uses swscale).
-bool Player::fast_convert(const YuvPicture& pic, Frame& f) {
+bool FfmpegPlayer::fast_convert(const YuvPicture& pic, Frame& f) {
 	auto near = [](int a, int b) { return a >= b - 1 && a <= b + 1; };
 	int scale = (f.w == pic.width && f.h == pic.height) ? 1
 	            : (near(f.w * 2, pic.width) && near(f.h * 2, pic.height)) ? 2
@@ -990,7 +1020,7 @@ bool Player::fast_convert(const YuvPicture& pic, Frame& f) {
 }
 
 // A hardware picture: two planes (Y, then interleaved UV), 8 or 16-bit samples.
-void Player::hw_to_bgra(const HwDecoder::Picture& pic, Frame& f) {
+void FfmpegPlayer::hw_to_bgra(const HwDecoder::Picture& pic, Frame& f) {
     // VideoDec2 native surfaces contain low-aligned 10-bit samples. P010
     // from FFmpeg is handled separately with shift=6 (see supplied research).
     hw_shift_ = 0;
@@ -1021,7 +1051,7 @@ void Player::hw_to_bgra(const HwDecoder::Picture& pic, Frame& f) {
 // The video thread while the hardware decoder plays. Returns true when
 // playback ended or closed; false when the decoder failed and the software
 // decoder should take over from here.
-bool Player::video_thread_hw() {
+bool FfmpegPlayer::video_thread_hw() {
 	AVPacket* pkt = nullptr;
 	int serial = vq_.serial();
 	bool sent_eof = false;
@@ -1106,12 +1136,12 @@ bool Player::video_thread_hw() {
 // ---------------------------------------------------------------------------
 // Audio
 
-double Player::queued_audio_seconds() const {
+double FfmpegPlayer::queued_audio_seconds() const {
 	if (!dev_) return 0;
 	return double(SDL_GetQueuedAudioSize(dev_)) / kOutBytesPerSec;
 }
 
-void Player::audio_thread() {
+void FfmpegPlayer::audio_thread() {
 	AVPacket* pkt = nullptr;
 	AVFrame* frame = av_frame_alloc();
 	int serial = aq_.serial();
@@ -1216,6 +1246,7 @@ void Player::audio_thread() {
 			double end = (pts >= 0 ? pts : std::max(0.0, audio_end_pts_)) + double(n) / kOutRate;
 			if (pts < 0 && audio_end_pts_ >= 0) end = audio_end_pts_ + double(n) / kOutRate;
 			audio_end_pts_ = end;
+			audio_clock_ended_ = false;
 		}
 	}
 	av_channel_layout_uninit(&swr_layout);
@@ -1226,17 +1257,23 @@ void Player::audio_thread() {
 // ---------------------------------------------------------------------------
 // Clock, buffering, presentation
 
-double Player::clock_locked() {
-	if (audio_stream_ >= 0 && dev_) {
-		if (audio_end_pts_ < 0) return wall_base_pts_;
-		double latency = 1024.0 / kOutRate;
-		return std::max(0.0, audio_end_pts_ - queued_audio_seconds() - latency);
+double FfmpegPlayer::clock_locked() {
+	const double now = now_seconds();
+	if (audio_stream_ >= 0 && dev_ && !audio_clock_ended_) {
+		const double queued = queued_audio_seconds();
+		const double audio_time = audio_end_pts_ < 0 ? wall_base_pts_ :
+		    std::max(0.0, audio_end_pts_ - queued - 1024.0 / kOutRate);
+		if (!audio_drained_ || aq_.count() != 0 || queued >= 0.02) return audio_time;
+		// The last video frames still need a running clock after PCM drains.
+		audio_clock_ended_ = true;
+		wall_base_pts_ = audio_time;
+		wall_base_time_ = now;
 	}
 	if (!wall_running_) return wall_base_pts_;
-	return wall_base_pts_ + (now_seconds() - wall_base_time_);
+	return wall_base_pts_ + (now - wall_base_time_);
 }
 
-void Player::set_clock_running(bool running) {
+void FfmpegPlayer::set_clock_running(bool running) {
 	std::lock_guard<std::mutex> lock(clock_m_);
 	if (running == wall_running_) return;
 	if (running) {
@@ -1247,20 +1284,20 @@ void Player::set_clock_running(bool running) {
 	wall_running_ = running;
 }
 
-void Player::apply_run_state() {
+void FfmpegPlayer::apply_run_state() {
 	bool run = !paused_ && !buffering_ && state_ == State::Playing;
 	if (dev_) SDL_PauseAudioDevice(dev_, run ? 0 : 1);
 	set_clock_running(run);
 }
 
-void Player::set_paused(bool p) {
+void FfmpegPlayer::set_paused(bool p) {
 	paused_ = p;
 	apply_run_state();
 }
 
-bool Player::video_expected() const { return video_stream_.load() >= 0; }
+bool FfmpegPlayer::video_expected() const { return video_stream_.load() >= 0; }
 
-bool Player::buffering(int* percent) const {
+bool FfmpegPlayer::buffering(int* percent) const {
 	const bool local = complete_local_input();
 	if (percent) *percent = local ? 100 : buffer_percent_.load();
 	// Keep the internal readiness state for clock/audio synchronisation, but
@@ -1268,7 +1305,7 @@ bool Player::buffering(int* percent) const {
 	return !local && (state_ == State::Opening || (state_ == State::Playing && buffering_));
 }
 
-bool Player::progressive_download() const {
+bool FfmpegPlayer::progressive_download() const {
 	if (!opts_.growing_download) return false;
 	const auto& source = *opts_.growing_download;
 	if (!source.state || source.total <= 0) return true;
@@ -1277,11 +1314,11 @@ bool Player::progressive_download() const {
 		status.phase != GrowingFilePhase::Complete || status.available < source.total;
 }
 
-bool Player::complete_local_input() const {
+bool FfmpegPlayer::complete_local_input() const {
 	return local_file_ || (opts_.growing_download && !progressive_download());
 }
 
-double Player::seekable_until() const {
+double FfmpegPlayer::seekable_until() const {
 	if (!progressive_download()) return std::max(0.0, duration_);
 	if (!opts_.growing_download->state) return 0;
 	const auto status = opts_.growing_download->state->snapshot();
@@ -1291,7 +1328,7 @@ double Player::seekable_until() const {
 	return duration_ > 0 ? std::min(known, duration_) : known;
 }
 
-void Player::update_buffering() {
+void FfmpegPlayer::update_buffering() {
 	if (state_ != State::Playing || seek_active_) return;
 	const bool local = complete_local_input();
 	bool has_v = video_stream_ >= 0, has_a = audio_stream_ >= 0 && dev_;
@@ -1334,7 +1371,7 @@ void Player::update_buffering() {
 	}
 }
 
-double Player::position() {
+double FfmpegPlayer::position() {
 	{
 		std::lock_guard<std::mutex> lock(seek_m_);
 		// Partial-file admission is checked by the demuxer. Keep the old
@@ -1347,7 +1384,7 @@ double Player::position() {
 	return clock_locked();
 }
 
-void Player::seek(double t) {
+void FfmpegPlayer::seek(double t) {
 	if (!std::isfinite(t)) return;
 	if (duration_ > 0) t = std::min(t, std::max(0.0, duration_ - 2));
 	t = std::max(0.0, t);
@@ -1368,6 +1405,10 @@ void Player::seek(double t) {
 		open(o);
 		return;
 	}
+	// Stalls raise the buffer target for the download's live edge. Rewinding
+	// replays bytes already on disk, which must not wait for a target the
+	// partial file may not yet hold.
+	if (partial && t < position()) stalls_ = 0;
 	{
 		std::lock_guard<std::mutex> lock(seek_m_);
 		seek_req_ = true;
@@ -1384,7 +1425,7 @@ void Player::seek(double t) {
 	}
 }
 
-bool Player::take_frame(VideoFrame& out) {
+bool FfmpegPlayer::take_frame(VideoFrame& out) {
 	if (seek_active_) return false;
 	bool ready = false;
 	if (state_ == State::Playing) update_buffering();
@@ -1449,7 +1490,7 @@ bool Player::take_frame(VideoFrame& out) {
 // ---------------------------------------------------------------------------
 // Tracks and stats
 
-std::string Player::track_label(int stream) const {
+std::string FfmpegPlayer::track_label(int stream) const {
 	if (!fmt_ || stream < 0 || stream >= int(fmt_->nb_streams)) return "";
 	AVStream* st = fmt_->streams[stream];
 	AVDictionaryEntry* lang = av_dict_get(st->metadata, "language", nullptr, 0);
@@ -1470,7 +1511,7 @@ std::string Player::track_label(int stream) const {
 	return join(parts, " · ");
 }
 
-std::vector<Player::Track> Player::audio_tracks() const {
+std::vector<FfmpegPlayer::Track> FfmpegPlayer::audio_tracks() const {
 	std::vector<Track> out;
 	if (!fmt_ || state_ != State::Playing) return out;
 	for (unsigned i = 0; i < fmt_->nb_streams; i++) {
@@ -1482,7 +1523,7 @@ std::vector<Player::Track> Player::audio_tracks() const {
 	return out;
 }
 
-std::vector<Player::Track> Player::subtitle_tracks() const {
+std::vector<FfmpegPlayer::Track> FfmpegPlayer::subtitle_tracks() const {
 	std::vector<Track> out;
 	if (!fmt_ || state_ != State::Playing) return out;
 	for (auto& kv : sctx_) {
@@ -1493,20 +1534,20 @@ std::vector<Player::Track> Player::subtitle_tracks() const {
 	return out;
 }
 
-void Player::select_audio(int stream) { audio_switch_ = stream; }
+void FfmpegPlayer::select_audio(int stream) { audio_switch_ = stream; }
 
-void Player::select_subtitle(int) {
+void FfmpegPlayer::select_subtitle(int) {
 	// The reference demuxer already decodes every supported text track.
 }
 
-std::string Player::embedded_subtitle(int stream, double t) {
+std::string FfmpegPlayer::embedded_subtitle(int stream, double t) {
 	std::lock_guard<std::mutex> lock(sub_m_);
 	auto it = embedded_.find(stream);
 	if (it == embedded_.end()) return "";
 	return cues_at(it->second, t);
 }
 
-std::string Player::codec_summary() const {
+std::string FfmpegPlayer::codec_summary() const {
 	if (!fmt_ || state_ != State::Playing) return "";
 	std::vector<std::string> parts;
 	int vs = video_stream_, as = audio_stream_;
@@ -1521,7 +1562,7 @@ std::string Player::codec_summary() const {
 	return join(parts, " · ");
 }
 
-void Player::log_stats() {
+void FfmpegPlayer::log_stats() {
 	double now = now_seconds();
 	if (state_ != State::Playing) {
 		log_at_ = 0;
@@ -1544,7 +1585,7 @@ void Player::log_stats() {
 	log_dropped_ = dropped_;
 }
 
-std::string Player::stats() {
+std::string FfmpegPlayer::stats() {
 	if (state_ != State::Playing) return "";
 	char buf[256];
 	snprintf(buf, sizeof(buf), "%s · %.3g fps · buffered %.1fs · dropped %d of %d", codec_summary().c_str(), fps_.load(),
@@ -1552,6 +1593,6 @@ std::string Player::stats() {
 	return buf;
 }
 
-double Player::source_fps() const { return fps_.load(std::memory_order_relaxed); }
-std::string Player::audio_output_status() const { return "pcm"; }
-bool Player::audio_passthrough_active() const { return false; }
+double FfmpegPlayer::source_fps() const { return fps_.load(std::memory_order_relaxed); }
+std::string FfmpegPlayer::audio_output_status() const { return "pcm"; }
+bool FfmpegPlayer::audio_passthrough_active() const { return false; }

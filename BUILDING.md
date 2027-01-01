@@ -1,11 +1,11 @@
 # Building Stremio Plus
 
-## Release 0.6.00
+## Release 0.7.00
 
 Build this source tree using the native commands below. The application version is
-0.6.00, native contentVersion is 00.600.000, and the title remains PPSA74126.
+0.7.00, native contentVersion is 00.700.000, and the title remains PPSA74126.
 The release identity check preserves historical receipts while keeping this update
-above 0.5.20's 00.070.000. The OpenGL fallback uses an independently pinned repack
+above 0.6.00's 00.600.000. The OpenGL fallback uses an independently pinned repack
 and verifies the original SDK manifest and every listed file.
 
 Focused checks for this release:
@@ -178,11 +178,17 @@ compiles the app, links the native executable, validates imports and
 metadata, signs the executable, and packages the title. Subsequent builds
 reuse verified dependencies. Adjust `BUILD_JOBS` for your machine's
 available memory.
-The native target requires `STREMIO_USE_LIBVLC=ON`; there is no player-engine
-selector in the PS5 application. The decoder, application and VLC modules all
-use the same FFmpeg 8.1.2 headers and static archives to avoid mixing ABIs.
+The title contains two playback engines: VLC (the default) and the
+experimental built-in FFmpeg/SDL player. Users choose one in **Settings →
+Playback → Video player**; the choice applies to the next video. Only the
+selected engine is constructed, and switching releases the other engine's
+decoders and audio output first. The built-in player uses the same pinned
+FFmpeg archives, torrent and HTTP routing, and GPU renderer. It outputs PCM
+and does not include VLC-specific decoding, Dolby Vision or audio passthrough.
+On the console it borrows VLC's compute queue and decoder memory answers,
+made before the filesystem grant, for PS5 hardware decoding of H.264 and HEVC.
 
-The PS5 build uses the controlled VLC registry in both VPN modes.
+The default PS5 build uses the controlled VLC registry in both VPN modes.
 It omits VLC's direct HTTP(S), FTP, UDP/RTP and PS5 HTTP access modules.
 Progressive HTTP(S) and VLC's supported HLS/DASH inputs use the `stremiohttp`
 bridge. Native torrent and growing-file playback still use media callbacks;

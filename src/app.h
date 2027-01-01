@@ -17,6 +17,8 @@
 #include "player.h"
 #include "media_commands.h"
 #include "playback_progress.h"
+#include "release_update.h"
+#include "account_profiles.h"
 #include "stremio.h"
 #include "tasks.h"
 #include "subtitles.h"
@@ -131,6 +133,7 @@ struct Settings {
 	// Legacy desktop configuration. Native PS5 playback always uses its own
 	// torrent engine and never routes through this optional desktop server.
 	std::string server_url;
+	std::string torbox_key;
 	bool builtin_torrents = true;
 	int torrent_speed_profile = 2; // 0 Balanced, 1 Fast, 2 Ultra fast
 	std::string download_directory;
@@ -149,6 +152,7 @@ struct Settings {
 	int display_resolution = -1;  // Automatic (PS5); 0/1/2 are explicit 1080p/1440p/2160p.
 	int display_refresh = 0;  // Off, automatic, playback only.
 	bool audio_passthrough = false;
+	bool builtin_player = false;  // the FFmpeg/SDL engine instead of VLC
 	bool hdr_output = true;           // HDR10 scan-out while an HDR video plays (PS5)
 	bool diagnostics_server = false;  // HTTP log server on port 9029, for testing from a computer
 	bool vpn_enabled = false;        // fail-closed routing through the local WireGuard sidecar
@@ -195,6 +199,7 @@ public:
 	bool wants_exit() const { return exit_; }
 	bool watching() const { return watching_; }
 	bool text_entry_active() const { return input_visible_; }
+	bool login_dismissible() const { return signed_in() || !legacy_profile_only(); }
 	bool download_relocation_active() const;
 	std::pair<std::string, std::string> ambient_artwork() const;
 	// The platform yields its UI sound device before the player claims audio.
@@ -284,6 +289,7 @@ public:
 
 	bool launch_visible = false;
 	bool next_episode_visible = false;
+	bool skip_intro_visible = false;
 	int next_episode_seconds = 0, next_episode_sel = 0;
 	std::string next_episode_title, next_episode_label, next_episode_thumb;
 	std::string launch_image, launch_logo, launch_title, launch_status;
@@ -296,7 +302,7 @@ public:
 
 	bool dd_visible = false;
 	bool dd_multiselect = false;
-	std::string dd_title;
+	std::string dd_title, dd_message;
 	std::vector<UiMenuItem> dd_options;
 	int dd_sel = 0;
 
@@ -331,6 +337,7 @@ private:
 	void save_settings();
 	void load_progress();
 	void save_progress();
+	bool persist_progress();
 	void load_addons();
 	void on_addons_loaded();
 	void load_library();
@@ -402,7 +409,7 @@ private:
 	void enter_addons();
 	void addons_button(Btn b);
 	void open_dropdown(const std::string& title, const std::vector<std::string>& options, int active,
-	                   std::function<void(int)> chosen);
+	                   std::function<void(int)> chosen, const std::string& message = {});
 	void dropdown_button(Btn b);
 
 	// Persistent, device-local downloads; Square enqueues one selected stream.
@@ -466,6 +473,25 @@ private:
 	void enter_settings();
 	void settings_refresh();
 	void settings_button(Btn b);
+	void open_torbox_settings();
+	void start_torbox_pairing();
+	struct TorBoxPairingDialog;
+	void show_torbox_pairing(std::shared_ptr<TorBoxPairingDialog> dialog);
+	bool torbox_checking_ = false;
+	void activate_update_check();
+	void check_for_updates();
+	void show_update_instructions();
+	void show_update_offer();
+	void install_update();
+	void cancel_update_install();
+	void update_install_tick();
+	std::string update_check_status() const;
+	release_update::Result update_check_;
+	std::shared_ptr<std::atomic<bool>> update_check_cancel_;
+	struct UpdateInstall;
+	std::shared_ptr<UpdateInstall> update_install_;
+	int update_install_shown_ = -1;
+	double update_exit_at_ = 0;  // the installed files replaced this copy's: close soon
 	void open_download_directory_picker();
 	void close_download_directory_picker(bool shutting_down = false);
 	void browse_download_directory(const std::string& path, bool nearest = false,
@@ -483,6 +509,17 @@ private:
 	void login_close();
 	void login_done(const std::string& auth_key);
 	void sign_out();
+	void open_account_profiles();
+	void switch_account_profile(const std::string& id);
+	void delete_account_profile(const std::string& id);
+	void reload_account_profile();
+	void load_profile_account(const json& legacy_settings);
+	void pause_account_downloads();
+	std::string account_profile_name(const AccountProfiles::Profile& profile) const;
+	std::string active_account_profile_name() const;
+	bool legacy_profile_only() const {
+		return account_profiles_.entries().size() == 1 && account_profiles_.active() == AccountProfiles::legacy_id;
+	}
 	void open_input(const std::string& title, const std::string& value, const std::string& hint,
 	                std::function<void(const std::string&)> done);
 	void input_poll();
@@ -491,7 +528,8 @@ private:
 	// app_watch.cpp
 	// direct: the addon's own link (not through the streaming server)
 	void watch_start(const std::string& url, const std::vector<std::string>& headers, double start,
-	                 const std::string& title, const std::string& subtitle, bool direct = false);
+	                 const std::string& title, const std::string& subtitle, bool direct = false,
+	                 std::shared_ptr<const usenet::Media> usenet_input = {});
 	void watch_update();
 	void watch_button(Btn b);
 	void watch_seek(double target);
@@ -509,11 +547,15 @@ private:
 	void watch_next_episode_tick();
 	void watch_next_episode_button(Btn b);
 	void watch_cancel_next_episode();
+	void watch_update_skip_times(double position, double duration, double now);
 	void watch_finish_episode();
 	bool w_ended_handled_ = false;
 	std::string next_episode_id_, next_episode_series_, next_episode_from_, next_episode_download_id_;
 	int next_episode_account_generation_ = 0;
 	double next_episode_deadline_ = 0;
+	SkipTimes w_introdb_, w_skip_times_;
+	double w_next_skip_refresh_ = 0;
+	bool w_introdb_requested_ = false, w_credits_offered_ = false, w_next_dismissed_ = false;
 	void watch_show_info();
 
 	// -------------------------------------------------------------------
@@ -522,7 +564,7 @@ private:
 	int account_generation_ = 0;
 	bool settings_pending_ = false, settings_writing_ = false;
 	double settings_save_at_ = 0;
-	void flush_settings(bool synchronous = false);
+	bool flush_settings(bool synchronous = false);
 	std::shared_ptr<std::mutex> settings_io_mutex_ = std::make_shared<std::mutex>();
 	std::shared_ptr<std::atomic<uint64_t>> settings_io_epoch_ = std::make_shared<std::atomic<uint64_t>>(0);
 	bool all_dirty_ = true;
@@ -543,6 +585,8 @@ private:
 	int generation_ = 0;  // bumped to invalidate in-flight work for a page
 
 	Settings settings_;
+	AccountProfiles account_profiles_;
+	std::vector<std::string> configured_addons_;
 	std::map<std::string, Progress> progress_;  // by meta id
 	std::map<std::string, Progress> video_progress_;  // by type, meta id and video id
 	std::set<std::string> watched_;              // video ids

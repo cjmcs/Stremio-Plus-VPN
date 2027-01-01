@@ -121,9 +121,13 @@ void App::choose_playback_start(const std::string& title, double resume,
 }
 
 void App::watch_start(const std::string& url, const std::vector<std::string>& headers, double start,
-                      const std::string& title, const std::string& subtitle, bool direct) {
+                      const std::string& title, const std::string& subtitle, bool direct,
+                      std::shared_ptr<const usenet::Media> usenet_input) {
 	watch_cancel_next_episode();
 	w_ended_handled_ = false;
+	w_introdb_ = w_skip_times_ = {};
+	w_next_skip_refresh_ = 0;
+	w_introdb_requested_ = skip_intro_visible = w_credits_offered_ = w_next_dismissed_ = false;
 	if (w_sub_cancel_) w_sub_cancel_->store(true);
 	w_sub_cancel_ = std::make_shared<std::atomic<bool>>(false);
 	w_media_url_ = url;
@@ -139,7 +143,9 @@ void App::watch_start(const std::string& url, const std::vector<std::string>& he
 	o.audio_langs = pref_audio_langs();
 	o.audio_passthrough = settings_.audio_passthrough;
 	o.volume_percent = settings_.media_volume;
+	o.engine = settings_.builtin_player ? Player::Engine::Builtin : Player::Engine::Vlc;
 	o.growing_download = w_growing_download_;
+	o.usenet_input = std::move(usenet_input);
 	o.progressive_resume_limit = w_growing_download_ ? start : 0;
 	if (before_playback) before_playback();
 	player_.open(o);
@@ -358,6 +364,8 @@ void App::watch_update() {
 
 	double pos = player_.position();
 	double dur = player_.duration();
+	if (st == Player::State::Playing && w_started_ && !player_.progressive_download())
+		watch_update_skip_times(pos, dur, now);
 	if (st == Player::State::Playing && w_started_ && std::isfinite(pos) && pos >= 0 &&
 	    std::isfinite(dur) && (dur > 0 || (w_offline_ && dur == 0))) {
 		w_observed_position_ = pos; w_observed_duration_ = dur;
@@ -459,6 +467,7 @@ void App::watch_stop(bool ended) {
 	w_download_id_.clear(); w_download_poster_.clear();
 	w_download_background_.clear(); w_download_logo_.clear();
 	watching_ = false;
+	skip_intro_visible = false;
 	w_volume_stick_.reset();
 	w_volume_visible = false;
 	w_volume_until_ = 0;
@@ -654,6 +663,12 @@ void App::on_media_command(MediaCommand command) {
 void App::watch_button(Btn b) {
 	if (launch_visible) {
 		if (b == Btn::Circle) watch_stop(false);
+		return;
+	}
+	if (b == Btn::Up && skip_intro_visible && w_skip_times_.offers_intro(player_.position())) {
+		watch_seek(w_skip_times_.intro_end);
+		skip_intro_visible = false;
+		dirty_all();
 		return;
 	}
 	// Back dismisses the visible transport before it can stop playback. Handle
@@ -1016,12 +1031,54 @@ void App::watch_auto_subtitles() {
 // ---------------------------------------------------------------------------
 // Next episode
 
+void App::watch_update_skip_times(double position, double duration, double now) {
+	if (now >= w_next_skip_refresh_) {
+		w_next_skip_refresh_ = now + 0.5;
+		w_skip_times_ = skip_times(player_.chapters(), w_introdb_, duration);
+		if (!w_introdb_requested_ && !w_offline_ && duration > 0 &&
+		    (w_skip_times_.intro_start < 0 || (settings_.autoplay_next && w_skip_times_.credits_start < 0))) {
+			w_introdb_requested_ = true;
+			const std::string url = introdb_url(w_video_id_);
+			if (!url.empty()) {
+				const auto cancel = w_sub_cancel_;
+				const int gen = w_gen_;
+				bg<SkipTimes>([url, cancel] {
+					const auto result = http_get(url, 5, cancel.get(), {}, 64u * 1024);
+					if (result.status == 404 || (cancel && cancel->load())) return SkipTimes{};
+					if (!result.ok()) {
+						dlog("IntroDB: %s", result.describe().c_str());
+						return SkipTimes{};
+					}
+					const auto response = json::parse(result.body, nullptr, false);
+					if (!response.is_object()) dlog("IntroDB: invalid segment response");
+					return introdb_times(response);
+				}, [this, gen](const SkipTimes& times) {
+					if (gen != w_gen_ || !watching_) return;
+					w_introdb_ = times;
+					w_next_skip_refresh_ = 0;
+				});
+			}
+		}
+	}
+	const bool controls_free = !launch_visible && !menu_visible && !next_episode_visible &&
+	                           !input_visible_ && !dd_visible && !login_visible;
+	const bool offer_intro = controls_free && w_skip_times_.offers_intro(position);
+	if (skip_intro_visible != offer_intro) { skip_intro_visible = offer_intro; dirty_all(); }
+	if (controls_free && !player_.paused() && !w_credits_offered_ && settings_.autoplay_next &&
+	    w_skip_times_.credits_start >= 0 && position >= w_skip_times_.credits_start &&
+	    (w_item_.type == "series" || w_item_.type == "anime" || (!w_offline_ && d_series))) {
+		w_credits_offered_ = true;
+		watch_offer_next_episode();
+	}
+}
+
 void App::watch_finish_episode() {
 	if (!watching_ || w_ended_handled_) return;
 	w_ended_handled_ = true;
 	watch_save_progress(true);
 	if (!w_video_id_.empty() && watched_.insert(w_video_id_).second) save_progress();
-	if (settings_.autoplay_next && (w_item_.type == "series" || w_item_.type == "anime" || (!w_offline_ && d_series)))
+	if (!next_episode_visible && !w_next_dismissed_ && settings_.autoplay_next &&
+	    (w_item_.type == "series" || w_item_.type == "anime" || (!w_offline_ && d_series)))
 		watch_offer_next_episode();
 	if (!next_episode_visible) watch_stop(true);
 }
@@ -1131,7 +1188,12 @@ void App::watch_next_episode_tick() {
 void App::watch_next_episode_button(Btn button) {
 	if (!next_episode_visible) return;
 	if (button == Btn::Circle || (button == Btn::Cross && next_episode_sel == 1)) {
-		watch_stop(true);
+		if (w_ended_handled_) watch_stop(true);
+		else {
+			w_next_dismissed_ = true;
+			watch_cancel_next_episode();
+			dirty_all();
+		}
 		return;
 	}
 	if (button == Btn::Left || button == Btn::Right) {

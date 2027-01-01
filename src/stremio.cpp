@@ -613,9 +613,22 @@ std::vector<Stream> parse_streams(const json& j, const std::string& addon_name, 
 		} else if (!st.player_frame_url.empty()) {
 			st.kind = StreamKind::PlayerFrame;
 			st.unsupported_reason = "This source requires an embedded web player";
+		} else if (!jobj(s, "nzbUrl").is_null()) {
+			st.kind = StreamKind::Nzb;
+			st.nzb_url = string_value(s, "nzbUrl");
+			if (const auto& servers = jobj(s, "servers"); servers.is_array())
+				for (const auto& entry : servers) {
+					if (entry.is_string()) {
+						const auto& server = entry.get_ref<const std::string&>();
+						if (starts_with(server, "nntps://") && server.size() <= 4096) st.nzb_servers.push_back(server);
+					}
+					if (st.nzb_servers.size() >= 4) break;
+				}
+			if (!starts_with(st.nzb_url, "https://") || !http_valid_url(st.nzb_url) || st.nzb_servers.empty())
+				st.unsupported_reason = "Usenet playback requires an HTTPS NZB and a TLS provider.";
 		} else {
 			struct Extended { const char* key; StreamKind kind; };
-			static const Extended extended[] = {{"nzbUrl", StreamKind::Nzb}, {"rarUrls", StreamKind::Rar},
+			static const Extended extended[] = {{"rarUrls", StreamKind::Rar},
 			    {"zipUrls", StreamKind::Zip}, {"7zipUrls", StreamKind::SevenZip}, {"tarUrls", StreamKind::Tar},
 			    {"tgzUrls", StreamKind::Tgz}};
 			for (const auto& source : extended)

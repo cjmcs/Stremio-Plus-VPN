@@ -11,6 +11,7 @@
 #include "vpn.h"
 #include "vpn_config.h"
 #include "torrent/engine.h"
+#include "torbox.h"
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <algorithm>
@@ -21,11 +22,12 @@
 
 namespace {
 enum Row {
-    Account, Language, DateComponents, DateFormat, TorrentSpeed, DownloadDirectory, SubLangs, AutoSubs, SubSize,
+    Account, AccountProfilesRow, Language, DateComponents, DateFormat, TorrentSpeed, DownloadDirectory, SubLangs, AutoSubs, SubSize,
     SubBackground, SubColor, SubEffect, SubFont, SubDelay,
     AudioLangs, Autoplay, NextEpisodeDelay, SeekStep, ShoulderSeekStep, Resolution, ReducedMotion, Contrast,
     ControllerLight, Sounds, Volume, Statistics, Addons, Reload, DiagServer, Exit,
-    AudioPassthrough, DisplayRefresh, HdrOutput, Vpn, VpnConfig, VpnConnection, VpnForwardedPort, VpnTunnelTcpPort, VpnTunnelUdpPort, Count
+    AudioPassthrough, DisplayRefresh, HdrOutput, Vpn, VpnConfig, VpnConnection, VpnForwardedPort, VpnTunnelTcpPort, VpnTunnelUdpPort,
+    CheckUpdates, TorBox, PlayerEngine, Count
 };
 
 struct LanguageChoice { const char* code; const char* italian; const char* english; };
@@ -182,7 +184,12 @@ void App::settings_refresh() {
         signed_in() ? t("Disconnetti questa PS5 dal tuo account Stremio.", "Sign this PS5 out of your Stremio account.")
                     : t("Accedi dal telefono con QR o codice. Le password non si inseriscono sulla TV.", "Sign in from your phone with a QR or link code."),
         signed_in() ? settings_.user_email
-                    : t("Accedi", "Sign in"));
+                    : t("Accedi", "Sign in")).enabled = account_profiles_.valid();
+    row(AccountProfilesRow, "account_profiles", t("Profili locali", "Local profiles"),
+        t("Crea, cambia o rimuovi profili. Ogni profilo ha il proprio account e i propri progressi.",
+          "Create, switch or remove profiles. Each profile has its own account and watch history."),
+        account_profiles_.valid() ? active_account_profile_name()
+                                  : t("Errore di archiviazione", "Storage error")).enabled = !offline_ && account_profiles_.valid();
     row(Language, "ui_language", t("Lingua dell'interfaccia", "Interface language"), "");
     choice(Language, {t("Automatico (sistema)", "Automatic (system)"), "English", "Italiano"},
         settings_.ui_language_mode == "en" ? 1 : settings_.ui_language_mode == "it" ? 2 : 0);
@@ -268,6 +275,14 @@ void App::settings_refresh() {
         t("Invia Dolby Digital, Dolby Digital Plus, DTS e Dolby TrueHD (Atmos compreso) al ricevitore HDMI come bitstream originale. PCM se il ricevitore non elenca il formato. Si applica al prossimo video.",
           "Send Dolby Digital, Dolby Digital Plus, DTS and Dolby TrueHD (Atmos included) to the HDMI receiver as the original bitstream. PCM when the receiver does not list the format. Applies to the next video."));
     toggle(AudioPassthrough, settings_.audio_passthrough);
+    row(PlayerEngine, "player_engine", t("Lettore video", "Video player"),
+        t("VLC è il lettore predefinito. Il lettore integrato (FFmpeg) è sperimentale: prova a usarlo se un video non parte o va a scatti. Audio passthrough e Dolby Vision richiedono VLC. Si applica al prossimo video.",
+          "VLC is the default player. The built-in player (FFmpeg) is experimental: try it if a video does not start or stutters. Audio passthrough and Dolby Vision need VLC. Applies to the next video."));
+    choice(PlayerEngine, {"VLC", t("Integrato (sperimentale)", "Built-in (experimental)")},
+           Player::resolve_engine(settings_.builtin_player ? Player::Engine::Builtin : Player::Engine::Vlc) ==
+               Player::Engine::Builtin ? 1 : 0);
+    s_rows[PlayerEngine].enabled = Player::engine_available(Player::Engine::Vlc) &&
+                                   Player::engine_available(Player::Engine::Builtin);
     row(DisplayRefresh, "display_refresh", t("Uscita 120 Hz", "120 Hz output"),
         t("Automatico abilita l'uscita ad alta frequenza quando supportata. Solo riproduzione ripristina la frequenza di sistema nei menu.",
           "Auto enables supported high refresh output. Playback only restores the system refresh rate in menus."));
@@ -337,6 +352,15 @@ void App::settings_refresh() {
         t("Porta UDP di destinazione nel tunnel. -1 usa la porta TCP pubblica; zero disattiva l'inoltro UDP. Richiede il riavvio.",
           "UDP destination port inside the tunnel. -1 uses the public TCP port; zero disables UDP forwarding. Requires restart."),
         settings_.vpn_tunnel_udp_port < 0 ? t("Automatica", "Auto") : std::to_string(settings_.vpn_tunnel_udp_port));
+    row(CheckUpdates, "check_updates", t("Controlla aggiornamenti", "Check for updates"),
+        t("Controlla le versioni stabili di Stremio Plus e le installa nella cartella o nell'immagine in uso, dopo la verifica SHA-256. Account, impostazioni e download restano invariati.",
+          "Checks for stable Stremio Plus releases and installs them over the folder or image in use after SHA-256 verification. Your account, settings and downloads are kept."),
+        update_check_status()).enabled = !offline_ && update_exit_at_ == 0;
+    row(TorBox, "torbox", "TorBox",
+        t("Le fonti torrent vengono inviate a TorBox per cercare copie in cache. Configura la chiave API del profilo.",
+          "Torrent sources are sent to TorBox to look for cached copies. Configure this profile's API key."),
+        torbox_checking_ ? t("Verifica…", "Checking…") :
+        settings_.torbox_key.empty() ? t("Non collegato", "Not connected") : t("Collegato", "Connected")).enabled = !offline_ && !torbox_checking_;
     s_sel = std::clamp(s_sel, 0, Count - 1);
     dirty_all();
 }
@@ -372,6 +396,7 @@ void App::set_setting_value(int row, float value) {
     case Volume: settings_.sound_volume = std::clamp(n, 0, 100); break;
     case Statistics: settings_.show_stats = n != 0; break;
     case AudioPassthrough: settings_.audio_passthrough = n != 0; break;
+    case PlayerEngine: settings_.builtin_player = n == 1; break;
     case DisplayRefresh: settings_.display_refresh = std::clamp(n, 0, 2); break;
     case HdrOutput: settings_.hdr_output = n != 0; break;
     case DiagServer: settings_.diagnostics_server = n != 0; break;
@@ -406,6 +431,7 @@ void App::settings_button(Btn button) {
                     0, [this](int selected) { if (selected == 1) sign_out(); });
             }
             break;
+        case AccountProfilesRow: open_account_profiles(); break;
         case SubLangs:
         case AudioLangs: open_language_checklist(s_sel == AudioLangs); break;
         case DateComponents: open_date_checklist(); break;
@@ -438,13 +464,114 @@ void App::settings_button(Btn button) {
                 });
             break;
         }
+        case TorBox: if (setting.enabled) open_torbox_settings(); break;
         case Addons: set_view("addons"); break;
         case Reload: load_addons(); if (signed_in()) load_library(); break;
+        case CheckUpdates: activate_update_check(); break;
         case Exit: exit_ = true; break;
         default: break;
         }
     }
     settings_refresh();
+}
+
+void App::open_torbox_settings() {
+    const bool italian = settings_.ui_language == "it";
+    const int account = account_generation_;
+    const auto edit = [this, italian, account]() {
+        open_input("TorBox", "", italian ? "Chiave API da torbox.app" : "API key from torbox.app",
+            [this, italian, account](const std::string& input) {
+                if (account != account_generation_) return;
+                const auto key = trim(input);
+                if (!torbox::valid_key(key)) {
+                    show_toast(italian ? "Chiave API TorBox non valida." : "Invalid TorBox API key.");
+                    return;
+                }
+                torbox_checking_ = true;
+                settings_refresh();
+                bg<std::string>([key] { return torbox::verify(key); }, [this, key, account, italian](const std::string& error) {
+                    torbox_checking_ = false;
+                    if (account == account_generation_) {
+                        if (!error.empty()) show_toast(error, 8);
+                        else {
+                            settings_.torbox_key = key;
+                            save_settings();
+                            show_toast(italian ? "TorBox collegato." : "TorBox connected.");
+                        }
+                    }
+                    settings_refresh();
+                });
+            });
+    };
+    const bool connected = !settings_.torbox_key.empty();
+    std::vector<std::string> choices{italian ? "Collega con codice" : "Pair with a code",
+                                    italian ? "Inserisci chiave API" : "Enter API key"};
+    if (connected) choices.emplace_back(italian ? "Disconnetti" : "Disconnect");
+    choices.emplace_back(italian ? "Annulla" : "Cancel");
+    open_dropdown("TorBox", choices, 0, [this, account, connected, edit](int selection) {
+            if (account != account_generation_) return;
+            if (selection == 0) start_torbox_pairing();
+            if (selection == 1) edit();
+            if (selection == 2 && connected) { settings_.torbox_key.clear(); save_settings(); settings_refresh(); }
+        });
+}
+
+struct App::TorBoxPairingDialog {
+    torbox::Pairing pairing;
+    int account;
+};
+
+void App::start_torbox_pairing() {
+    const auto account = account_generation_;
+    const auto generation = dd_generation_;
+    torbox_checking_ = true;
+    settings_refresh();
+    bg<torbox::Pairing>(torbox::start_pairing, [this, account, generation](const torbox::Pairing& result) {
+        torbox_checking_ = false;
+        if (account != account_generation_ || view != "settings" || generation != dd_generation_) return;
+        settings_refresh();
+        if (!result.error.empty()) show_toast(result.error);
+        else show_torbox_pairing(std::make_shared<TorBoxPairingDialog>(TorBoxPairingDialog{result, account}));
+    });
+}
+
+void App::show_torbox_pairing(std::shared_ptr<TorBoxPairingDialog> dialog) {
+    const bool italian = settings_.ui_language != "en";
+    auto& pairing = dialog->pairing;
+    open_dropdown("TorBox", {italian ? "Verifica autorizzazione" : "Check authorization", italian ? "Annulla" : "Cancel"}, 0,
+        [this, dialog, italian](int choice) {
+            if (choice != 0 || dialog->account != account_generation_) return;
+            auto& pairing = dialog->pairing;
+            const auto now = torbox::Pairing::Clock::now();
+            if (now >= pairing.expires) {
+                show_toast(italian ? "Codice TorBox scaduto." : "TorBox pairing expired.");
+                return;
+            }
+            if (now < pairing.next) {
+                show_torbox_pairing(dialog);
+                show_toast(italian ? "Attendi prima di riprovare." : "Wait a moment before retrying.");
+                return;
+            }
+            torbox_checking_ = true;
+            settings_refresh();
+            const auto generation = dd_generation_;
+            bg<torbox::PairingToken>([device = pairing.device] { return torbox::redeem_pairing(device); },
+                [this, dialog, generation, italian](const torbox::PairingToken& result) {
+                    torbox_checking_ = false;
+                    if (dialog->account != account_generation_ || view != "settings" || generation != dd_generation_) return;
+                    if (result.pending) {
+                        dialog->pairing.next = torbox::Pairing::Clock::now() + dialog->pairing.interval;
+                        show_torbox_pairing(dialog);
+                        show_toast(italian ? "Autorizzazione in attesa." : "Still waiting for authorization.");
+                    } else if (!result.error.empty()) show_toast(result.error);
+                    else {
+                        settings_.torbox_key = result.key;
+                        save_settings();
+                        show_toast(italian ? "TorBox collegato." : "TorBox connected.");
+                    }
+                    settings_refresh();
+                });
+        }, pairing.verification + "\n" + (italian ? "Codice: " : "Code: ") + pairing.code);
 }
 
 void App::open_vpn_config_menu() {

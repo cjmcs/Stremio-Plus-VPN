@@ -48,6 +48,7 @@ int64_t seek_cb(void* opaque, int64_t offset, int whence) {
 
 int io_open_cb(AVFormatContext* s, AVIOContext** pb, const char* url, int flags, AVDictionary** options) {
 	auto* hooks = static_cast<NetStream::IoHooks*>(s->opaque);
+	if (hooks->reject_nested) return AVERROR(EACCES);
 	if (!hooks->routing.valid(url && http_loopback_url(url))) return AVERROR(EACCES);
 	if (!url || (flags & AVIO_FLAG_WRITE) || !http_valid_url(url)) {
 		if (hooks->routing.vpn) return AVERROR(EACCES);

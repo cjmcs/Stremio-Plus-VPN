@@ -7,6 +7,8 @@
 #include "gfx/draw_list.hpp"
 #include "gfx/font.hpp"
 
+#include <vector>
+
 #include <GL/glcorearb.h>
 
 #include <cstddef>
@@ -58,6 +60,7 @@ class GlBatch
     std::size_t draw_calls_ = 0;
     GLuint font_textures_[kFontSlots] = {};
     std::uint32_t font_count_ = 0;
+    std::vector<GLuint> unslotted_fonts_;
 };
 
 } // namespace hui::gfx

@@ -415,6 +415,22 @@ static bool cached_decoder_memory(VdecConfig *c, VdecMemory *memory)
     return best != QUERY_CACHE_CAPACITY;
 }
 
+/* The built-in FFmpeg player's decoder (src/hwdec_ps5.cpp) runs after the
+ * filesystem grant, when neither a new compute queue nor a fresh query is
+ * permitted. It borrows this queue and these cached answers; it never
+ * releases the queue. The structures share the VideoDec2 ABI checked above. */
+void *vlc_ps5_vdec_shared_compute_queue(void);
+void *vlc_ps5_vdec_shared_compute_queue(void)
+{
+    return get_compute_queue();
+}
+
+bool vlc_ps5_vdec_cached_query(void *config, void *memory);
+bool vlc_ps5_vdec_cached_query(void *config, void *memory)
+{
+    return config && memory && cached_decoder_memory((VdecConfig *)config, (VdecMemory *)memory);
+}
+
 /* At start, before full access (platform_ps5.c): the compute queue made
  * after it failed with FATAL_STATE (0x811D0111, console run 12); decoders
  * made after it, on this queue, are fine. Cache failure as well as success:

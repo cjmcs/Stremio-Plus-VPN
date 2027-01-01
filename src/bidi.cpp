@@ -100,7 +100,7 @@ std::string escape(const std::string& s) {
 
 }  // namespace
 
-bool has_rtl(const std::string& utf8) {
+bool has_rtl(std::string_view utf8) {
 	for (size_t i = 0; i + 1 < utf8.size(); i++) {
 		unsigned char c = static_cast<unsigned char>(utf8[i]);
 		// U+0590..U+08FF start with 0xD6..0xE0; presentation forms with 0xEF 0xAC..0xBB.

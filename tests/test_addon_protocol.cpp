@@ -202,7 +202,13 @@ void streams_and_subtitles() {
 	    json{{"nzbUrl", "https://example.test/source.nzb"}, {"servers", {"nntps://example.test:563"}}},
 	    json{{"rarUrls", json::array({json{{"url", "https://example.test/video.rar"}, {"bytes", 1000}}})}},
 	    json{{"playerFrameUrl", "https://example.test/player"}}, json{{"url", "file:///unused"}}});
-	expect(parse_streams(extended, "Extended").empty(), "old playable-only API does not feed external/archive sources to native player");
+	const auto playable = parse_streams(extended, "Extended");
+	expect(playable.size() == 1 && playable[0].kind == StreamKind::Nzb &&
+	       playable[0].nzb_url == "https://example.test/source.nzb" && playable[0].nzb_servers.size() == 1,
+	       "playable-only API includes protected Usenet but still excludes external and archive sources");
+	expect(parse_streams(json::array({json{{"nzbUrl", "https://example.test/source.nzb"},
+	       {"servers", {"nntp://example.test:119"}}}}), "Extended").empty(),
+	       "plaintext Usenet is excluded from playback");
 	streams = parse_streams(extended, "Extended", true);
 	expect(streams.size() == 6 && streams[0].kind == StreamKind::YouTube && streams[1].kind == StreamKind::External &&
 	       streams[2].kind == StreamKind::Nzb && streams[3].kind == StreamKind::Rar && streams[4].kind == StreamKind::PlayerFrame,

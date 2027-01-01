@@ -15,6 +15,10 @@ GL=$PS5_OPENGL_PREFIX
 VLC_ROOT=${STREMIO_VLC_ROOT:-"$ROOT/.deps/vlc"}
 VLC_PREFIX="$VLC_ROOT/prefix-ps5"
 VLC_STATIC="$VLC_ROOT/static-ps5-vpn"
+# One title contains both playback engines; Settings chooses per video.
+[[ -z ${STREMIO_PS5_PLAYER:-} ]] || {
+    echo "STREMIO_PS5_PLAYER was removed: the title includes VLC and the built-in player" >&2; exit 2;
+}
 TOOL="$BP/build/host/ps5-native-tool"
 B="$BUILD_DIR/native"
 OUT=$OUT_DIR
@@ -119,7 +123,7 @@ python3 "$HERE/check_imports.py" "$B/pie.elf" "$GL/lib" "$SDK/target/lib" "$B/st
 python3 "$ROOT/tools/audit-network-imports.py" "$B/pie.elf" --wraps "$HERE/vpn_socket_guard.wraps" \
     | tee "$B/network-imports.json"
 if [[ ${STREMIO_NATIVE_LINK_ONLY:-0} == 1 ]]; then
-    echo "Native VLC link and startup imports verified: $B/pie.elf"
+    echo "Native link and startup imports verified: $B/pie.elf"
     exit 0
 fi
 python3 "$ROOT/tools/vlc-build-receipt.py" --verify "$VLC_ROOT" ps5 "$ROOT/vendor/vlc-ps5"

@@ -453,7 +453,8 @@ bool load_preview_fixture(App& app, const std::string& scenario, const std::stri
         app.input_visible_ = true; app.input_title = "Cerca su Stremio";
         app.input_hint = "Film, serie, persone o il titolo che hai in mente.";
         app.input_value = "Interstellar";
-    } else if (scenario == "player" || scenario == "tracks" || scenario == "subtitles" || scenario == "buffering" || scenario == "next_episode") {
+    } else if (scenario == "player" || scenario == "tracks" || scenario == "subtitles" ||
+               scenario == "subtitles_international" || scenario == "buffering" || scenario == "next_episode") {
         app.watching_ = true;
         app.w_title = hero.title;
         app.w_subtitle = "Anteprima dei controlli · 1920 × 1080";
@@ -491,6 +492,10 @@ bool load_preview_fixture(App& app, const std::string& scenario, const std::stri
         } else if (scenario == "subtitles") {
             app.info_visible = false;
             app.w_sub_rml = bidi_visual_rml("هذه ترجمة عربية على شاشة التلفاز.<br/>כתוביות בעברית על המסך.");
+        } else if (scenario == "subtitles_international") {
+            app.info_visible = false;
+            app.w_sub_rml = bidi_visual_rml("כתוביות בעברית<br/>ตัวอย่างคำบรรยายไทย: น้ำ ปี่ กุ้ง"
+                                             "<br/>日本語の字幕・简体中文・繁體中文<br/>한국어 자막");
         } else if (scenario == "buffering") {
             app.info_visible = false;
             app.w_buffering = true;

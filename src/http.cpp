@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <limits>
+#include <memory>
 
 #include "util.h"
 #include "net_transport.h"
@@ -120,8 +121,9 @@ size_t redirect_header(char* data, size_t size, size_t count, void* opaque) {
 		if (starts_with(line, "HTTP/")) {
 			const auto pos = line.find(' ');
 			ctx.status = pos == std::string::npos ? 0 : std::atol(line.c_str() + pos + 1);
-			ctx.redirect = ctx.status == 301 || ctx.status == 302 || ctx.status == 303 ||
-			               ctx.status == 307 || ctx.status == 308;
+			ctx.redirect = ctx.callbacks.follow_redirects &&
+			               (ctx.status == 301 || ctx.status == 302 || ctx.status == 303 ||
+			                ctx.status == 307 || ctx.status == 308);
 			ctx.location = false;
 			ctx.pending_headers.clear();
 			ctx.final_headers = false;
@@ -460,7 +462,8 @@ static int progress_cb(void* clientp, curl_off_t, curl_off_t, curl_off_t, curl_o
 
 static HttpResponse perform(const std::string& url, const std::string* post_body, long timeout_s,
                             const std::atomic<bool>* cancel, const std::vector<std::string>& headers,
-                            size_t max_body_bytes) {
+                            size_t max_body_bytes, bool follow_redirects = true,
+                            const std::vector<std::pair<std::string, std::string>>* fields = nullptr) {
 	HttpResponse r;
 	if (!http_valid_url(url)) {
 		r.error = "invalid or unsupported HTTP(S) URL";
@@ -532,6 +535,24 @@ static HttpResponse perform(const std::string& url, const std::string* post_body
 		return r;
 	}
 	if (hdrs) curl_easy_setopt(c, CURLOPT_HTTPHEADER, hdrs);
+	curl_mime* mime = nullptr;
+	if (fields) {
+		mime = curl_mime_init(c);
+		bool ready = mime != nullptr;
+		for (const auto& [name, value] : *fields) {
+			if (!ready) break;
+			auto* part = curl_mime_addpart(mime);
+			ready = part && curl_mime_name(part, name.c_str()) == CURLE_OK &&
+			        curl_mime_data(part, value.data(), value.size()) == CURLE_OK;
+		}
+		if (!ready || curl_easy_setopt(c, CURLOPT_MIMEPOST, mime) != CURLE_OK) {
+			r.error = "could not configure HTTP form";
+			curl_mime_free(mime);
+			curl_slist_free_all(hdrs);
+			curl_easy_cleanup(c);
+			return r;
+		}
+	}
 	if (post_body) {
 		curl_easy_setopt(c, CURLOPT_POST, 1L);
 		curl_easy_setopt(c, CURLOPT_POSTFIELDS, post_body->c_str());
@@ -547,9 +568,10 @@ static HttpResponse perform(const std::string& url, const std::string* post_body
 		return progress_cb(&progress, dt, dn, ut, un);
 	};
 	callbacks.on_hop = [&](bool local) { buffer.loopback = progress.loopback = local; };
+	callbacks.follow_redirects = follow_redirects;
 	CURLcode rc = static_cast<CURLcode>(http_curl_perform(c, routing, url, hdrs, callbacks,
 	                                                     std::max(timeout_s, 1L), std::max(timeout_s, 1L),
-	                                                     post_body != nullptr));
+	                                                     post_body != nullptr || fields != nullptr));
 	if (!routing.valid(buffer.loopback)) { r.body.clear(); r.error = "VPN routing unavailable"; }
 	if (rc != CURLE_OK) {
 		// Curl's verbose error can echo a URL containing private configuration.
@@ -560,7 +582,7 @@ static HttpResponse perform(const std::string& url, const std::string* post_body
 		if (cancel && cancel->load()) r.error = "cancelled";
 		char* ip = nullptr;
 		curl_easy_getinfo(c, CURLINFO_PRIMARY_IP, &ip);
-		dlog("http: %s %s -> %s (ip %s)", post_body ? "POST" : "GET", http_log_target(url).c_str(), r.error.c_str(),
+		dlog("http: %s %s -> %s (ip %s)", post_body || fields ? "POST" : "GET", http_log_target(url).c_str(), r.error.c_str(),
 		     ip && *ip ? ip : "none");
 	}
 	curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &r.status);
@@ -568,6 +590,7 @@ static HttpResponse perform(const std::string& url, const std::string* post_body
 	if (curl_easy_getinfo(c, CURLINFO_CONTENT_TYPE, &ct) == CURLE_OK && ct) r.content_type = ct;
 	if (hdrs) curl_slist_free_all(hdrs);
 	curl_easy_cleanup(c);
+	curl_mime_free(mime);
 	return r;
 }
 
@@ -576,9 +599,92 @@ HttpResponse http_get(const std::string& url, long timeout_s, const std::atomic<
 	return perform(url, nullptr, timeout_s, cancel, headers, max_body_bytes);
 }
 
+HttpResponse http_get_no_redirect(const std::string& url, long timeout_s,
+                                 const std::vector<std::string>& headers, size_t max_body_bytes,
+                                 const std::atomic<bool>* cancel) {
+	return perform(url, nullptr, timeout_s, cancel, headers, max_body_bytes, false);
+}
+
 HttpResponse http_post_json(const std::string& url, const std::string& body, long timeout_s,
                             const std::atomic<bool>* cancel, size_t max_body_bytes) {
 	return perform(url, &body, timeout_s, cancel, {}, max_body_bytes);
+}
+
+HttpResponse http_post_json_no_redirect(const std::string& url, const std::string& body,
+                                       long timeout_s, size_t max_body_bytes) {
+	return perform(url, &body, timeout_s, nullptr, {}, max_body_bytes, false);
+}
+
+HttpResponse http_post_form(const std::string& url, const std::vector<std::string>& headers,
+                            const std::vector<std::pair<std::string, std::string>>& fields,
+                            long timeout_s, const std::atomic<bool>* cancel, size_t max_body_bytes) {
+	return perform(url, nullptr, timeout_s, cancel, headers, max_body_bytes, false, &fields);
+}
+
+namespace {
+struct DownloadSink {
+	const std::function<bool(const char*, size_t)>* sink;
+	uint64_t received = 0, limit = 0;
+	CURL* handle = nullptr;
+	bool over = false, refused = false;
+};
+
+size_t download_write(char* data, size_t size, size_t count, void* opaque) {
+	auto& state = *static_cast<DownloadSink*>(opaque);
+	if (size && count > SIZE_MAX / size) return 0;
+	const size_t bytes = size * count;
+	long status = 0;
+	// Only the final answer's body is passed on; an error page is not the file.
+	if (curl_easy_getinfo(state.handle, CURLINFO_RESPONSE_CODE, &status) != CURLE_OK || status != 200) {
+		state.refused = true;
+		return 0;
+	}
+	if (state.received + bytes > state.limit) { state.over = true; return 0; }
+	state.received += bytes;
+	try { return (*state.sink)(data, bytes) ? bytes : 0; } catch (...) { return 0; }
+}
+}  // namespace
+
+HttpResponse http_download(const std::string& url, const std::function<bool(const char*, size_t)>& sink,
+                           uint64_t max_bytes, const std::atomic<bool>* cancel) {
+	HttpResponse r;
+	HttpRouting routing;
+	if (url.compare(0, 8, "https://") != 0 || !routing.valid()) {
+		r.error = url.compare(0, 8, "https://") ? "HTTPS required" : "VPN routing unavailable";
+		return r;
+	}
+	const std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> handle(curl_easy_init(), curl_easy_cleanup);
+	auto* c = handle.get();
+	if (!c || curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L) != CURLE_OK ||
+	    curl_easy_setopt(c, CURLOPT_NOSIGNAL, 1L) != CURLE_OK ||
+	    curl_easy_setopt(c, CURLOPT_USERAGENT, kUserAgent) != CURLE_OK ||
+	    curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L) != CURLE_OK ||
+	    curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 60L) != CURLE_OK ||
+	    curl_easy_setopt(c, CURLOPT_SSL_VERIFYPEER, 1L) != CURLE_OK ||
+	    curl_easy_setopt(c, CURLOPT_SSL_VERIFYHOST, 2L) != CURLE_OK ||
+	    (!g_ca_bundle.empty() && file_exists(g_ca_bundle) &&
+	     curl_easy_setopt(c, CURLOPT_CAINFO, g_ca_bundle.c_str()) != CURLE_OK)) {
+		r.error = "could not configure the download";
+		return r;
+	}
+	http_setup_handle(c);
+	DownloadSink state{&sink, 0, max_bytes, c};
+	HttpCurlCallbacks callbacks;
+	callbacks.write = download_write;
+	callbacks.write_data = &state;
+	callbacks.progress = [&](int64_t, int64_t, int64_t, int64_t) { return cancel && cancel->load() ? 1 : 0; };
+	callbacks.reject_loopback_redirect = true;
+	const auto rc = static_cast<CURLcode>(http_curl_perform(c, routing, url, nullptr, callbacks, 30, 0));
+	curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &r.status);
+	if (rc != CURLE_OK) {
+		r.error = cancel && cancel->load() ? "cancelled"
+		        : state.over ? "HTTP response exceeds size limit"
+		        : state.refused ? "HTTP " + std::to_string(r.status)
+		        : http_error_text(c, rc);
+		dlog("http: download %s -> %s", http_log_target(url).c_str(), r.error.c_str());
+	}
+	if (!routing.valid()) r.error = "VPN routing unavailable";
+	return r;
 }
 
 std::string opensubtitles_hash(const std::string& first, const std::string& last, uint64_t file_size) {

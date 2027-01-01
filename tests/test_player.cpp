@@ -426,7 +426,19 @@ void network_av(const std::string& base, bool hls, bool byteranges = false) {
               << " with custom headers and seek\n";
 }
 
-#ifdef STREMIO_USE_LIBVLC
+#ifndef STREMIO_USE_LIBVLC
+void short_audio(const std::string& folder) {
+    Player player;
+    Player::Options options;
+    options.url = folder + "/short-audio.mkv";
+    player.open(options);
+    Pump pump{player};
+    pump.until([&] { return player.state() == Player::State::Ended; }, 8,
+               "Player stalled after the audio track ended");
+    require(pump.frame.pts >= 2.8, "Player did not present the final video frames after audio drained");
+    std::cout << "PASS video continues after shorter audio drains\n";
+}
+#else
 void fallback_resume(const std::string& folder) {
     Player player;
     Player::Options options;
@@ -488,6 +500,8 @@ int main(int argc, char** argv) {
         {"hls-byteranges", [&] { network_av(base, true, true); }},
 #ifdef STREMIO_USE_LIBVLC
         {"fallback-resume", [&] { fallback_resume(folder); }},
+#else
+        {"short-audio", [&] { short_audio(folder); }},
 #endif
     };
     for (const auto& test : cases) {

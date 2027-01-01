@@ -85,6 +85,12 @@ with tempfile.TemporaryDirectory(prefix='stremio-player-') as temporary:
         '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '18', '-g', '96', '-pix_fmt', 'yuv420p',
         '-c:a', 'aac', '-b:a', '64k', '-movflags', '+faststart', str(fixtures / 'vbr.mp4'),
     ])
+    if not uses_vlc:
+        ffmpeg([
+            '-f', 'lavfi', '-i', 'testsrc2=size=320x180:rate=20:duration=3',
+            '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=48000:duration=1',
+            '-c:v', 'mpeg4', '-c:a', 'aac', str(fixtures / 'short-audio.mkv'),
+        ])
     ffmpeg([
         '-f', 'lavfi', '-i', 'color=c=0x5c80a0:size=3840x2160:rate=8:duration=3',
         '-vf', 'format=yuv420p10le', '-c:v', 'libx265', '-preset', 'ultrafast', '-profile:v', 'main10',

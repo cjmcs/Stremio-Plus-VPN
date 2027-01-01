@@ -127,6 +127,11 @@ struct AppProtocolTest {
 
         prompt(app, stream, false);
         choose(app, 0, 0, stream.url); stopped(app);
+        expect(opened.engine == Player::Engine::Vlc, "VLC is the default playback engine");
+        app.settings_.builtin_player = true;
+        prompt(app, stream, false); choose(app, 0, 0, stream.url); stopped(app);
+        expect(opened.engine == Player::Engine::Builtin, "the Settings choice selects the built-in engine");
+        app.settings_.builtin_player = false;
 
         bookmark(app); prompt(app, stream, true);
         expect(app.dd_options[0].label == "Riproduci dall'inizio", "the beginning option is explicit and localized");

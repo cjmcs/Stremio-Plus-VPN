@@ -85,6 +85,7 @@ public:
 		const std::atomic<bool>* abort = nullptr;
 		HttpRouting routing;
 		bool loopback = false;
+		bool reject_nested = false;
 		int (*default_open)(AVFormatContext*, AVIOContext**, const char*, int, AVDictionary**) = nullptr;
 		int (*default_close)(AVFormatContext*, AVIOContext*) = nullptr;
 	};
