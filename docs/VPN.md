@@ -122,10 +122,15 @@ destinations are refused in VPN mode (they are never sent directly).
    `sceNetSendto`, `sceNetSend`, `sceNetListen`, `sceNetAccept` and
    `sceNetResolverStartNtoa`. It allows only 127.0.0.1 ports 9021–9023,
    UDP relay ports issued by the sidecar, and `AF_UNIX`; everything else
-   (other loopback ports, LAN, IPv6, the console resolver) fails with
-   `EPERM`. Sends on already-connected sockets check the peer address.
+   (other loopback ports, LAN, IPv6, the console resolver) is refused.
+   Sends and `write`/`writev`/`pwrite`/`pwritev` (including available
+   underscore aliases) check connected socket peers even for inherited,
+   duplicated or preconnected descriptors. Non-socket writes keep their
+   normal behavior.
 3. **Link-time import audit.** The build rejects any unwrapped socket import,
-   any Sony HTTP/SSL/WebAPI import and any unreviewed `sceNet*` import.
+   any Sony HTTP/SSL/WebAPI import and any unreviewed `sceNet*` import in
+   the title. The storage helpers and WireGuard C launcher must not import
+   socket creation or network I/O functions, or use unreviewed libraries.
 4. **Fail-closed lifecycle.** Network work starts only after the tunnel is
    healthy. A tunnel or sidecar change invalidates every connection generation;
    nothing falls back to direct networking, and only an explicit user choice
@@ -137,12 +142,16 @@ destinations are refused in VPN mode (they are never sent directly).
   process-scoped outbound restriction was found for firmware 13.60, and the
   project makes no kernel or global routing changes. Enforcement is at the
   application level: the wrappers affect code linked into the app, and the
-  import audit ensures the app does not import other networking functions.
-  A Sony system module that opens sockets internally on the app's behalf would
-  not be intercepted; the app does not import such modules.
-- `write`/`writev` on sockets are not wrapped. This is safe because no external
-  socket can be connected through the guarded calls, and the app does not
-  inherit network descriptors.
+  import audit rejects known network entry points that are not guarded.
+  It does not intercept calls made inside Sony modules (including libc's
+  internal I/O), the loader, or system calls in the sidecar's embedded
+  Go image. The title audit records its linked firmware libraries in
+  `needed_libraries`. The app explicitly loads the input-method and hardware
+  video-decoder modules; their firmware internals cannot be verified on the
+  build host. The storage helpers use the loader-provided stream and do not
+  create external connections. The guard inspects each descriptor and peer
+  at the call site; it cannot make that check atomic with the write if another
+  thread concurrently closes and reuses the same descriptor number.
 - Trusted local IPC uses loopback ports 9021–9023 and `AF_UNIX`.
 - The public-IP check proves only that HTTP goes through the tunnel; it does
   not prove application-wide isolation.

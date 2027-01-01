@@ -10,6 +10,9 @@
  * This does not constrain code in separately loaded system modules, which
  * is why tools/audit-network-imports.py also rejects any network-originating
  * import that is not routed through this file. */
+#if defined(__linux__) && !defined(_POSIX_C_SOURCE)
+#define _POSIX_C_SOURCE 200809L
+#endif
 #include "vpn_socket_guard.h"
 
 #include <arpa/inet.h>
@@ -19,7 +22,10 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/uio.h>
 #include <sys/un.h>
+#include <unistd.h>
 
 static atomic_int vpn_guard_enabled = ATOMIC_VAR_INIT(0);
 static atomic_uint_fast64_t vpn_guard_denied = ATOMIC_VAR_INIT(0);
@@ -76,6 +82,12 @@ extern int __real_sceNetResolverStartNtoa(int, const char *, struct in_addr *, i
 #define GUARD_GETSOCKNAME(s, a, l) getsockname(s, a, l)
 #define GUARD_GETPEERNAME(s, a, l) getpeername(s, a, l)
 #endif
+extern ssize_t __real_write(int, const void *, size_t);
+extern ssize_t __real__write(int, const void *, size_t);
+extern ssize_t __real_writev(int, const struct iovec *, int);
+extern ssize_t __real__writev(int, const struct iovec *, int);
+extern ssize_t __real_pwrite(int, const void *, size_t, off_t);
+extern ssize_t __real_pwritev(int, const struct iovec *, int, off_t);
 
 void vpn_native_socket_guard_set_enabled(int enabled)
 {
@@ -205,16 +217,31 @@ static int socket_local_allowed(int socket)
     return local_address_allowed((const struct sockaddr *)&local, (uint32_t)length);
 }
 
-/* Sends without an explicit destination use the connected peer. Check it, so
- * a descriptor connected by any other route cannot carry traffic. Returns 1
- * to forward, 0 to refuse. */
-static int connected_peer_allowed(int socket)
+/* Destination-less writes use the peer, and streams may ignore an explicit
+ * address. Unconnected sockets are allowed only for an addressed send. */
+static int connected_peer_allowed(int socket, int allow_unconnected)
 {
     struct sockaddr_storage peer;
     socklen_t length = sizeof(peer);
     if (GUARD_GETPEERNAME(socket, (struct sockaddr *)&peer, &length) != 0)
-        return errno == ENOTCONN; /* the kernel rejects the send itself */
+        return allow_unconnected && errno == ENOTCONN;
     return destination_allowed((const struct sockaddr *)&peer, (uint32_t)length);
+}
+
+static int check_descriptor_write(int descriptor)
+{
+    if (!guard_active())
+        return 0;
+    const int saved_errno = errno;
+    struct stat status;
+    /* Query the live descriptor rather than tracking fd numbers: a descriptor
+     * may have been inherited, duplicated or reused for a different file. */
+    if (fstat(descriptor, &status) != 0)
+        return -1;
+    if (S_ISSOCK(status.st_mode) && !connected_peer_allowed(descriptor, 0))
+        return deny();
+    errno = saved_errno;
+    return 0;
 }
 
 static int guard_connect(int socket, const struct sockaddr *address, uint32_t length)
@@ -233,9 +260,11 @@ static int guard_sendto(int socket, const struct sockaddr *destination, uint32_t
 {
     if (!guard_active())
         return 1;
-    if (destination == NULL && length == 0)
-        return connected_peer_allowed(socket);
-    return destination_allowed(destination, length);
+    if (destination == NULL && length != 0)
+        return 0;
+    /* A connected stream can ignore the supplied address and use its peer. */
+    return connected_peer_allowed(socket, destination != NULL) &&
+           (destination == NULL || destination_allowed(destination, length));
 }
 
 static int guard_sendmsg(int socket, const struct msghdr *message)
@@ -244,9 +273,8 @@ static int guard_sendmsg(int socket, const struct msghdr *message)
         return 1;
     if (message == NULL)
         return 0;
-    if (message->msg_name == NULL)
-        return connected_peer_allowed(socket);
-    return destination_allowed((const struct sockaddr *)message->msg_name, message->msg_namelen);
+    const uint32_t length = message->msg_name != NULL ? message->msg_namelen : 0;
+    return guard_sendto(socket, (const struct sockaddr *)message->msg_name, length);
 }
 
 static int guard_local_socket(int socket)
@@ -348,13 +376,55 @@ ssize_t __wrap__sendmsg(int socket, const struct msghdr *message, int flags)
 
 ssize_t __wrap_send(int socket, const void *data, size_t size, int flags)
 {
-    if (guard_active() && !connected_peer_allowed(socket))
+    if (guard_active() && !connected_peer_allowed(socket, 0))
         return deny();
 #ifdef VPN_SOCKET_GUARD_TEST
     return REAL_SEND(socket, data, size, flags);
 #else
     return __real_send(socket, data, size, flags);
 #endif
+}
+
+ssize_t __wrap_write(int descriptor, const void *data, size_t size)
+{
+    if (check_descriptor_write(descriptor) != 0)
+        return -1;
+    return __real_write(descriptor, data, size);
+}
+
+ssize_t __wrap__write(int descriptor, const void *data, size_t size)
+{
+    if (check_descriptor_write(descriptor) != 0)
+        return -1;
+    return __real__write(descriptor, data, size);
+}
+
+ssize_t __wrap_writev(int descriptor, const struct iovec *iov, int count)
+{
+    if (check_descriptor_write(descriptor) != 0)
+        return -1;
+    return __real_writev(descriptor, iov, count);
+}
+
+ssize_t __wrap__writev(int descriptor, const struct iovec *iov, int count)
+{
+    if (check_descriptor_write(descriptor) != 0)
+        return -1;
+    return __real__writev(descriptor, iov, count);
+}
+
+ssize_t __wrap_pwrite(int descriptor, const void *data, size_t size, off_t offset)
+{
+    if (check_descriptor_write(descriptor) != 0)
+        return -1;
+    return __real_pwrite(descriptor, data, size, offset);
+}
+
+ssize_t __wrap_pwritev(int descriptor, const struct iovec *iov, int count, off_t offset)
+{
+    if (check_descriptor_write(descriptor) != 0)
+        return -1;
+    return __real_pwritev(descriptor, iov, count, offset);
 }
 
 int __wrap_listen(int socket, int backlog)
@@ -439,7 +509,7 @@ int __wrap_sceNetSendto(int socket, const void *data, size_t size, int flags,
 
 int __wrap_sceNetSend(int socket, const void *data, size_t size, int flags)
 {
-    if (guard_active() && !connected_peer_allowed(socket))
+    if (guard_active() && !connected_peer_allowed(socket, 0))
         return deny();
 #ifdef VPN_SOCKET_GUARD_TEST
     return (int)REAL_SEND(socket, data, size, flags);

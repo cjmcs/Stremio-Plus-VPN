@@ -252,12 +252,17 @@ theirs from **Settings > VPN** (see [docs/VPN.md](docs/VPN.md)).
 
 The native link wraps the socket entry points listed in
 `native/vpn_socket_guard.wraps` (libc/libkernel `connect`, `bind`, `sendto`,
-`sendmsg`, `send`, `listen`, `accept` and their underscore aliases, plus the
-matching `sceNet*` calls and `sceNetResolverStartNtoa`). After linking,
+`sendmsg`, `send`, `listen`, `accept`, `write`, `writev`, `pwrite`, `pwritev`
+and available underscore aliases, plus the matching `sceNet*` calls and
+`sceNetResolverStartNtoa`). After linking,
 `tools/audit-network-imports.py` checks every dynamic import of `pie.elf` and
 fails the build if a network-originating import is not wrapped or if the
 title imports `sceHttp*`, `sceSsl*`, `sceNpWebApi*` or an unreviewed `sceNet*`
-function. The report is written to `build/native/network-imports.json`. Release
+function. The title report is `build/native/network-imports.json`. The two
+storage helpers and the sidecar's C launcher also get
+`build/native/<payload>-network-imports.json` reports and must not import
+network I/O or new shared libraries. This does not inspect the embedded Go
+runtime's syscalls or Sony module internals. Release
 builds always use the controlled VLC registry; `STREMIO_VLC_VPN_RESTRICTED=0`
 is rejected. See the [sidecar guide](native/wireguard_sidecar/README.md) and
 [docs/VPN-HARDWARE-VALIDATION.md](docs/VPN-HARDWARE-VALIDATION.md) for the

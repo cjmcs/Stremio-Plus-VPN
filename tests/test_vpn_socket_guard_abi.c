@@ -1,6 +1,8 @@
 #include <stddef.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <netinet/in.h>
+#include <unistd.h>
 
 #if !defined(__FreeBSD__)
 #error "The PS5 payload SDK must provide the FreeBSD socket ABI"
@@ -27,6 +29,8 @@ extern ssize_t _sendto(int, const void *, size_t, int, const struct sockaddr *, 
 extern ssize_t _sendmsg(int, const struct msghdr *, int);
 extern int _listen(int, int);
 extern int _accept(int, struct sockaddr *, socklen_t *);
+extern ssize_t _write(int, const void *, size_t);
+extern ssize_t _writev(int, const struct iovec *, int);
 extern void vpn_native_socket_guard_set_enabled(int enabled);
 extern int vpn_native_outbound_blocked(void);
 
@@ -46,6 +50,8 @@ static const void *const wrapped_refs[] = {
     (const void *)sceNetSend, (const void *)sceNetListen, (const void *)sceNetAccept,
     (const void *)_connect, (const void *)_bind, (const void *)_sendto, (const void *)_sendmsg,
     (const void *)_listen, (const void *)_accept,
+    (const void *)write, (const void *)_write, (const void *)writev, (const void *)_writev,
+    (const void *)pwrite, (const void *)pwritev,
 };
 
 int main(void)

@@ -125,7 +125,7 @@ fi
 python3 "$ROOT/tools/native-startup.py" audit "$B/pie.elf" | tee "$B/native-startup-audit.json"
 python3 "$HERE/check_imports.py" "$B/pie.elf" "$GL/lib" "$SDK/target/lib" "$B/stubs" \
     | tee "$B/imports.log"
-python3 "$ROOT/tools/audit-network-imports.py" "$B/pie.elf" "$HERE/vpn_socket_guard.wraps" \
+python3 "$ROOT/tools/audit-network-imports.py" "$B/pie.elf" --wraps "$HERE/vpn_socket_guard.wraps" \
     | tee "$B/network-imports.json"
 if [[ ${STREMIO_NATIVE_LINK_ONLY:-0} == 1 ]]; then
     echo "Native VLC link and startup imports verified: $B/pie.elf"
@@ -155,6 +155,10 @@ python3 "$HERE/filesystem/validate-helper.py" "$B/download-writer.elf"
 }
 OUTPUT="$B/wireguard-sidecar.elf" bash "$HERE/wireguard_sidecar/build-ps5.sh"
 MODE=diagnostic OUTPUT="$B/wireguard-diagnostic.elf" bash "$HERE/wireguard_sidecar/build-ps5.sh"
+for payload in sandbox-elevator download-writer wireguard-sidecar; do
+    python3 "$ROOT/tools/audit-network-imports.py" "$B/$payload.elf" --loader-payload \
+        | tee "$B/$payload-network-imports.json"
+done
 
 # Assemble separately; the previous output survives any compile/sign/asset error.
 APP=$(mktemp -d "$OUT/.$TITLE.assemble.XXXXXX")

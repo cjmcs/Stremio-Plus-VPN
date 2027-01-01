@@ -4,7 +4,13 @@
 #include <stdint.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <sys/uio.h>
 struct in_addr;
+
+extern ssize_t __real_write(int, const void *, size_t);
+extern ssize_t __real_writev(int, const struct iovec *, int);
+ssize_t _write(int fd, const void *data, size_t size) { return __real_write(fd, data, size); }
+ssize_t _writev(int fd, const struct iovec *iov, int count) { return __real_writev(fd, iov, count); }
 
 int _connect(int s, const struct sockaddr *a, socklen_t l) { (void)s; (void)a; (void)l; return -2; }
 int _bind(int s, const struct sockaddr *a, socklen_t l) { (void)s; (void)a; (void)l; return -2; }

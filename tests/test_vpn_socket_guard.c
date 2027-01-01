@@ -157,6 +157,7 @@ int main(void)
     ALLOWED(connect(4, SA(local_ipc), sizeof(local_ipc)), 17);
 
     /* UDP relay ports exist only while the sidecar has issued them. */
+    peer_errno = ENOTCONN;
     DENIED(sendto(4, &byte, 1, 0, SA(relay), sizeof(relay)));
     assert(vpn_native_socket_guard_allow_relay_port(40001) == 0);
     assert(vpn_native_socket_guard_allow_relay_port(40001) == 0);
@@ -193,13 +194,19 @@ int main(void)
     DENIED(sceNetSend(4, &byte, 1, 0));
     DENIED(sendto(4, &byte, 1, 0, NULL, 0));
     DENIED(sendmsg(4, &message, 0));
+    DENIED(sendto(4, &byte, 1, 0, SA(socks), sizeof(socks)));
+    message.msg_name = (void *)&socks;
+    message.msg_namelen = sizeof(socks);
+    DENIED(sendmsg(4, &message, 0));
+    message.msg_name = NULL;
     set_peer(&socks);
     ALLOWED(send(4, &byte, 1, 0), 41);
     ALLOWED(sceNetSend(4, &byte, 1, 0), 41);
     ALLOWED(sendto(4, &byte, 1, 0, NULL, 0), 31);
     ALLOWED(sendmsg(4, &message, 0), 37);
-    peer_errno = ENOTCONN; /* the kernel itself fails these sends */
-    ALLOWED(send(4, &byte, 1, 0), 41);
+    peer_errno = ENOTCONN;
+    DENIED(send(4, &byte, 1, 0));
+    ALLOWED(sendto(4, &byte, 1, 0, SA(socks), sizeof(socks)), 31);
     peer_errno = EBADF;
     DENIED(send(4, &byte, 1, 0));
 

@@ -25,6 +25,9 @@ see [docs/VPN.md](docs/VPN.md)).
   underscore aliases and `sceNet*` equivalents; only the sidecar's loopback
   ports, its UDP relay ports and `AF_UNIX` are allowed. IPv6 and other
   loopback ports are refused in VPN mode.
+- Descriptor writes now check socket peers, including descriptors inherited
+  or duplicated after connecting. The build also audits network imports of
+  the storage helpers and the sidecar's C launcher.
 - The build audits the title's network imports and fails on unwrapped socket
   calls or Sony HTTP/SSL imports. The WireGuard sidecar is now required in
   every package.
