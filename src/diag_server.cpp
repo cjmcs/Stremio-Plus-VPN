@@ -2,6 +2,7 @@
 // and at most four owned client threads; configure only publishes desired state.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "diag_server.h"
+#include "vpn.h"
 #include "diagnostics.h"
 #include "util.h"
 
@@ -286,6 +287,7 @@ void manage() {
 }
 } // namespace
 void configure(bool enabled, const std::string& directory, int requested_port) {
+    enabled = enabled && !vpn::enabled();
     if (requested_port < 0 || requested_port > 65535) return;
     std::lock_guard<std::mutex> lifecycle(g.lifecycle);
     {

@@ -182,6 +182,14 @@ The native target requires `STREMIO_USE_LIBVLC=ON`; there is no player-engine
 selector in the PS5 application. The decoder, application and VLC modules all
 use the same FFmpeg 8.1.2 headers and static archives to avoid mixing ABIs.
 
+An experimental restricted VLC registry can be built with
+`STREMIO_VLC_VPN_RESTRICTED=1 ./build.sh ps5`. It omits VLC's direct HTTP(S),
+FTP, UDP/RTP and PS5 HTTP access modules while retaining the application's
+`stremiohttp` bridge and adaptive/playlist modules. This is a module-selection
+experiment, **not proof that playback is leak-free**; VPN-mode VLC playback
+remains blocked by the application until nested requests, failures, redirects
+and tunnel loss are verified on the target.
+
 The video renderer and encoded-audio output include adaptations from
 [EVO Player PS5](https://github.com/sainsaji/EVO-PLAYER-PS5), with attribution
 and retained license notices in `THIRD_PARTY.md`. These changes use the same

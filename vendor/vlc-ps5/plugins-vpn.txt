@@ -1,0 +1,118 @@
+# Experimental VPN-restricted registry. HTTP(S) is provided only by the
+# application's stremiohttp bridge; direct VLC access/network fallbacks are
+# intentionally absent. This profile does not by itself prove containment.
+
+# access and stream filters
+filesystem
+imem
+access_concat
+cache_read
+cache_block
+prefetch
+inflate
+skiptags
+
+# the adaptive and playlist modules must open nested HTTP resources via VLC
+# access, where only the app's stremiohttp bridge is registered
+xml
+adaptive
+playlist
+
+# demux
+mkv
+mp4
+avi
+asf
+es
+ps
+ts
+h26x
+mpgv
+vc1
+wav
+flacsys
+subtitle
+vobsub
+avformat
+idummy
+
+# decoders
+avcodec
+dav1d
+araw
+lpcm
+adpcm
+rawvideo
+subsdec
+substx3g
+subsusf
+webvtt
+ttml
+cc
+spudec
+dvbsub
+cvdsub
+svcdsub
+
+# packetizers
+packetizer_a52
+packetizer_av1
+packetizer_avparser
+packetizer_copy
+packetizer_dirac
+packetizer_dts
+packetizer_flac
+packetizer_h264
+packetizer_hevc
+packetizer_mlp
+packetizer_mpeg4audio
+packetizer_mpeg4video
+packetizer_mpegaudio
+packetizer_mpegvideo
+packetizer_vc1
+
+# video
+swscale
+chain
+yuvp
+blend
+scale
+canvas
+croppadd
+transform
+deinterlace
+i420_rgb
+i420_rgb_sse2
+i420_yuy2
+i420_yuy2_sse2
+i422_i420
+i422_yuy2
+i422_yuy2_sse2
+yuy2_i420
+yuy2_i422
+grey_yuv
+i420_10_p010
+i420_nv12
+freetype
+libass
+adjust
+logo
+marq
+
+# audio
+audio_format
+ugly_resampler
+scaletempo
+trivial_channel_mixer
+simple_channel_mixer
+dolby_surround_decoder
+remap
+float_mixer
+integer_mixer
+equalizer
+
+# outputs
+vmem
+amem
+vdummy
+adummy

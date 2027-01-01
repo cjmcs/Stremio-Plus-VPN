@@ -1,5 +1,6 @@
 #include "vpn.h"
 
+#include <arpa/inet.h>
 #include <curl/curl.h>
 
 #include <algorithm>
@@ -71,7 +72,7 @@ size_t receive_body(char* data, size_t size, size_t count, void* userdata) {
 }
 
 bool control_request(const char* method, const char* path, std::string* response = nullptr,
-                     long* http_status = nullptr) {
+                     long* http_status = nullptr, long timeout_ms = 1500L) {
 	CURL* curl = curl_easy_init();
 	if (!curl) return false;
 	Reply reply;
@@ -95,7 +96,7 @@ bool control_request(const char* method, const char* path, std::string* response
 	set(CURLOPT_PROXY, "");
 	set(CURLOPT_NOPROXY, "*");
 	set(CURLOPT_CONNECTTIMEOUT_MS, 500L);
-	set(CURLOPT_TIMEOUT_MS, 1500L);
+	set(CURLOPT_TIMEOUT_MS, timeout_ms);
 	set(CURLOPT_NOSIGNAL, 1L);
 	set(CURLOPT_WRITEFUNCTION, receive_body);
 	set(CURLOPT_WRITEDATA, &reply);
@@ -323,6 +324,29 @@ std::string status_text() {
 	return g_status;
 }
 uint64_t routing_generation() { return g_generation.load(); }
+
+bool resolve_ipv4(const std::string& hostname, std::vector<std::string>& addresses) {
+	addresses.clear();
+	if (!enabled() || !healthy() || hostname.empty() || hostname.size() > 253) return false;
+	for (unsigned char c : hostname)
+		if (!(c >= 'a' && c <= 'z') && !(c >= 'A' && c <= 'Z') &&
+		    !(c >= '0' && c <= '9') && c != '.' && c != '-') return false;
+	const uint64_t generation = routing_generation();
+	std::string response;
+	if (!control_request("GET", (std::string("/resolve?host=") + hostname).c_str(), &response, nullptr, 6000L) ||
+	    !enabled() || !healthy() || generation != routing_generation()) return false;
+	const json result = json::parse(response, nullptr, false);
+	if (!result.is_object()) return false;
+	const auto found = result.find("addresses");
+	if (found == result.end() || !found->is_array()) return false;
+	for (const auto& address : *found) {
+		if (!address.is_string()) continue;
+		const std::string value = address.get<std::string>();
+		in_addr parsed{};
+		if (inet_pton(AF_INET, value.c_str(), &parsed) == 1) addresses.push_back(value);
+	}
+	return !addresses.empty() && enabled() && healthy() && generation == routing_generation();
+}
 
 void configure(bool should_enable, const std::string&, const std::string& app_dir, bool start_sidecar) {
 	{

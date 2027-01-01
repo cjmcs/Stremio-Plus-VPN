@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace vpn {
 
@@ -20,5 +21,6 @@ void configure(bool enabled, const std::string& data_dir, const std::string& app
 // sockets, DNS and UPnP activity from crossing the routing boundary.
 void set_enabled(bool enabled);
 uint64_t routing_generation();
+bool resolve_ipv4(const std::string& hostname, std::vector<std::string>& addresses);
 
 }  // namespace vpn

@@ -88,6 +88,8 @@ private:
 					std::lock_guard lock(events_mutex);
 					body = health_body;
 				}
+				if (request.find("GET /resolve?host=router.example ") == 0)
+					body = R"({"addresses":["8.8.8.8","1.1.1.1"]})";
 				if (request.find("POST /stop ") == 0) body = "{}";
 				const std::string response = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " +
 				    std::to_string(body.size()) + "\r\n\r\n" + body;
@@ -174,6 +176,10 @@ int main() {
 	assert(vpn::ensure_sidecar_running());
 	assert(vpn::healthy() && vpn::proxy_url() == "socks5h://127.0.0.1:9022");
 	assert(socket_setup_calls > 0);
+	std::vector<std::string> resolved;
+	assert(vpn::resolve_ipv4("router.example", resolved));
+	assert(resolved.size() == 2 && resolved[0] == "8.8.8.8" && resolved[1] == "1.1.1.1");
+	assert(!vpn::resolve_ipv4("router.example/invalid", resolved) && resolved.empty());
 
 	// Reconfiguring invalidates in-flight work even when the preference is unchanged.
 	const auto connected_generation = vpn::routing_generation();
@@ -235,7 +241,8 @@ int main() {
 				if (stop_seen) loader_closed_after_stop = true;
 				continue;
 			}
-			assert(event.find("GET /health ") == 0 || event.find("POST /stop ") == 0);
+			assert(event.find("GET /health ") == 0 || event.find("GET /resolve?host=router.example ") == 0 ||
+			       event.find("POST /stop ") == 0);
 			assert(event.find("PRIVATE-CONFIG-SECRET") == std::string::npos);
 			assert(event.find("config-path-secret") == std::string::npos);
 			assert(event.find("app-path-secret") == std::string::npos);

@@ -71,11 +71,23 @@ bash "$VENDOR/configure-vlc.sh" > "$WORK/logs/$TARGET-vlc.log" 2>&1 || {
     exit 1
 }
 APP_MODULES="vlc_entry__stremiohttp vlc_entry__stremiosub"
+STATIC_SUFFIX=$TARGET
+PLUGIN_LIST="$VENDOR/plugins.txt"
+RECEIPT_PROFILE=()
+if [[ ${STREMIO_VLC_VPN_RESTRICTED:-0} == 1 ]]; then
+    STATIC_SUFFIX="$TARGET-vpn"
+    PLUGIN_LIST="$VENDOR/plugins-vpn.txt"
+    RECEIPT_PROFILE=(--vpn-restricted)
+fi
 if [[ $TARGET == ps5 ]]; then
-    APP_MODULES+=" vlc_entry__ps5http vlc_entry__ps5vdec vlc_entry__stremiovp9 vlc_entry__stremiops5audio"
+    if [[ ${STREMIO_VLC_VPN_RESTRICTED:-0} != 1 ]]; then
+        APP_MODULES+=" vlc_entry__ps5http"
+    fi
+    APP_MODULES+=" vlc_entry__ps5vdec vlc_entry__stremiovp9 vlc_entry__stremiops5audio"
     export NM="$PS5_PAYLOAD_SDK/bin/prospero-nm"
 fi
 export APP_MODULES
-bash "$VENDOR/gen-static-modules.sh" "$WORK/static-$TARGET"
-python3 "$STREMIO_ROOT/tools/vlc-build-receipt.py" "$WORK" "$TARGET" "$VENDOR"
+VLC_PLUGIN_LIST="$PLUGIN_LIST" bash "$VENDOR/gen-static-modules.sh" "$WORK/static-$STATIC_SUFFIX"
+python3 "$STREMIO_ROOT/tools/vlc-build-receipt.py" "${RECEIPT_PROFILE[@]}" \
+    "$WORK" "$TARGET" "$VENDOR"
 echo "Static VLC 3.0.24 is ready for $TARGET."

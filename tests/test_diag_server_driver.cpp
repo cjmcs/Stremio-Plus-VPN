@@ -1,5 +1,6 @@
 // Socket-test control process. Production server handles real loopback TCP.
 #include "diag_server.h"
+#include "vpn.h"
 #include <chrono>
 #include <iostream>
 #include <string>
@@ -7,6 +8,10 @@
 
 void dlog(const char*, ...) {}
 bool diagnostics_flush(unsigned) { return true; }
+namespace vpn {
+bool active = false;
+bool enabled() { return active; }
+}
 using Clock = std::chrono::steady_clock;
 int main(int argc, char** argv) {
     if (argc != 2) return 2;
@@ -17,6 +22,8 @@ int main(int argc, char** argv) {
         const auto start = Clock::now();
         if (command == "enable") diag_server::configure(true, directory, 0);
         else if (command == "disable") diag_server::configure(false, directory, 0);
+        else if (command == "vpn-on") { vpn::active = true; diag_server::configure(true, directory, 0); }
+        else if (command == "vpn-off") { vpn::active = false; diag_server::configure(true, directory, 0); }
         else if (command == "stop") diag_server::stop();
         else if (command == "quit") { diag_server::stop(); return 0; }
         else if (command != "state") return 3;

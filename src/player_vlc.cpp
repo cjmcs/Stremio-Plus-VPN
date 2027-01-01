@@ -821,7 +821,12 @@ struct Player::Vlc {
 
     bool start_media(double start) {
         if (stop_requested) return false;
-        // VLC plugins and playlists may independently open network inputs.
+        // Keep this unconditional, including for local files and callback-backed
+        // torrents: playlists, adaptive streams and demuxers can open nested
+        // resources. stremiohttp's higher priority is not an enforcement boundary:
+        // on open failure VLC can try ps5http or its own network access modules.
+        // HLS/DASH segments, playlist entries and other nested protocols are not
+        // safe until every VLC network open is forced through the VPN bridge.
         if (vpn::enabled()) { fail("Playback is unavailable while VPN routing is enabled."); return false; }
 #ifdef PLATFORM_PS5
         if (native_audio_shutdown_failed) {
