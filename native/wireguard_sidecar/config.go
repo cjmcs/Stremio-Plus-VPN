@@ -12,9 +12,8 @@ import (
 	"strings"
 )
 
-// The existing probe is a main package, so its parser cannot be imported.
-// These parser types and helpers mirror wireguard_probe/config.go without
-// requiring a modification to that standalone executable.
+// The app's import check (src/vpn_config.cpp) applies the same rules;
+// TestSharedConfigCorpus keeps both in agreement.
 type peerConfig struct {
 	publicKey    [32]byte
 	presharedKey [32]byte

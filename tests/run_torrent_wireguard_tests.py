@@ -39,7 +39,7 @@ def main():
         "-Wno-unused-function", "-pthread", "-DHAVE_DHT=1", "-I" + str(dht.parent),
         "-I" + str(root / "src"), "-I" + str(root / "third_party"),
         str(root / "tests/test_torrent_wireguard.cpp"), str(root / "src/net_transport.cpp"),
-        str(root / "src/vpn.cpp"), str(root / "src/http.cpp"), str(root / "src/util.cpp"),
+        str(root / "src/vpn.cpp"), str(root / "src/vpn_config.cpp"), str(root / "src/http.cpp"), str(root / "src/util.cpp"),
         str(root / "src/torrent/bencode.cpp"), str(dht_object), *curl, "-lcrypto", "-o", str(native),
     ], check=True)
     audit = output / "egress-audit.so"

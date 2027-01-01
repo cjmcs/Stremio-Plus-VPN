@@ -2,7 +2,10 @@ package main
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -164,5 +167,35 @@ func TestHandshakeFreshnessThreshold(t *testing.T) {
 	}
 	if got := handshakeAgeSeconds(now.Add(-180*time.Second-time.Millisecond), now); got != 181 {
 		t.Fatalf("handshake age = %d, want ceiling of elapsed seconds", got)
+	}
+}
+
+// TestSharedConfigCorpus keeps the sidecar and the app's import check
+// (src/vpn_config.cpp, tests/run_vpn_config_tests.py) in agreement.
+func TestSharedConfigCorpus(t *testing.T) {
+	directory := filepath.Join("..", "..", "tests", "fixtures", "wireguard")
+	manifest, err := os.ReadFile(filepath.Join(directory, "manifest.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cases []struct {
+		File  string `json:"file"`
+		Valid bool   `json:"valid"`
+	}
+	if err := json.Unmarshal(manifest, &cases); err != nil || len(cases) == 0 {
+		t.Fatalf("manifest: %v", err)
+	}
+	for _, entry := range cases {
+		input, err := os.ReadFile(filepath.Join(directory, entry.File))
+		if err != nil {
+			t.Fatal(err)
+		}
+		config, err := parseConfig(input)
+		if err == nil {
+			err = validateRouting(config)
+		}
+		if (err == nil) != entry.Valid {
+			t.Errorf("%s: sidecar accepted=%v, corpus expects %v (%v)", entry.File, err == nil, entry.Valid, err)
+		}
 	}
 }

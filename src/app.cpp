@@ -79,6 +79,7 @@ bool App::init(const std::string& base_dir, const std::string& data_dir, bool of
 	const std::string& downloads_parent = data_dir_;
 #endif
 	std::string download_error;
+	downloads_.set_network_gate([] { return !vpn::enabled() || vpn::healthy(); });
 	if (!downloads_.init(downloads_parent, data_dir_, settings_.download_directory, &download_error))
 		dlog("Download storage initialization: readable=%d writable=0 error=%s",
 			int(downloads_.storage_readable()), download_error.c_str());
@@ -95,16 +96,53 @@ bool App::init(const std::string& base_dir, const std::string& data_dir, bool of
 	view = "home";
 	zone = "content";
 	settings_refresh();
-	if (!offline_) {
-		if (signed_in()) {
-			load_addons();
-			load_library();
-		} else {
-			login_start();
-		}
-	}
+	// With the VPN enabled, nothing remote starts until the tunnel is verified.
+	network_start_pending_ = !offline_;
+	vpn_tick();
 	dirty_all();
 	return true;
+}
+
+void App::start_network() {
+	if (signed_in()) {
+		load_addons();
+		load_library();
+	} else {
+		login_start();
+	}
+}
+
+void App::vpn_tick() {
+	const auto state = vpn::state();
+	if (network_start_pending_ && (!vpn::enabled() || vpn::healthy())) {
+		network_start_pending_ = false;
+		start_network();
+	}
+	if (int(state) == vpn_last_state_) return;
+	const bool first = vpn_last_state_ < 0;
+	vpn_last_state_ = int(state);
+	if (!vpn::enabled()) return;
+	const bool italian = ui_language == "it";
+	switch (state) {
+	case vpn::State::Connected:
+		if (!first) show_toast(italian ? "VPN connessa" : "VPN connected", 3);
+		break;
+	case vpn::State::Connecting:
+		show_toast(italian ? "Connessione alla VPN… Stremio resta bloccato fino alla connessione."
+		                   : "Connecting to the VPN… Stremio stays blocked until it connects.", 6);
+		break;
+	case vpn::State::Reconnecting:
+		show_toast(italian ? "VPN interrotta. Rete bloccata durante la riconnessione; i contenuti scaricati restano disponibili."
+		                   : "VPN interrupted. Networking is blocked while it reconnects; downloaded content stays available.", 8);
+		break;
+	case vpn::State::Blocked:
+	case vpn::State::InvalidConfig:
+		show_toast((italian ? "VPN bloccata: " : "VPN blocked: ") + vpn::status_text() +
+		           (italian ? " Apri Impostazioni > WireGuard." : " Open Settings > WireGuard."), 12);
+		break;
+	case vpn::State::Disabled:
+		break;
+	}
 }
 
 void App::shutdown() {
@@ -827,11 +865,12 @@ std::pair<std::string, std::string> App::ambient_artwork() const {
 void App::update() {
 	g_tasks.drain();
 	input_poll();
+	vpn_tick();
 	if (view == "settings" && vpn_status_display_ != vpn::status_text())
 		settings_refresh();
 	if (directory_picker_committing) directory_picker_tick();
 	double now = now_seconds();
-	if (!offline_ && signed_in() && now >= download_art_refresh_at_) {
+	if (!offline_ && !network_start_pending_ && signed_in() && now >= download_art_refresh_at_) {
 		download_art_refresh_at_ = now + 2;
 		refresh_download_artwork();
 	}

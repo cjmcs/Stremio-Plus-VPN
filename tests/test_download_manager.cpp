@@ -1275,6 +1275,38 @@ DownloadTransferResult download_transfer(const DownloadTransferRequest& request,
 	return {DownloadTransferStatus::Complete, {}, ".mp4", 8192, fake->malformed ? 16384 : 8192};
 }
 
+// VPN mode: nothing starts without a verified tunnel; a transfer that fails
+// after the tunnel drops is suspended with its partial data, then resumes.
+void vpn_network_gate(const fs::path& data) {
+	fs::create_directories(data);
+	auto fake = plan("gated");
+	std::atomic<bool> tunnel{false};
+	DownloadManager manager;
+	manager.set_network_gate([&] { return tunnel.load(); });
+	std::string error;
+	check(manager.init(data.string(), &error), "gated manager initializes");
+	const auto id = manager.enqueue(request("gated"), error);
+	manager.set_enabled(true);
+	std::this_thread::sleep_for(400ms);
+	check(inspect(fake, [](const Fake& f) { return f.starts == 0; }) && state(manager, id, DownloadState::Queued),
+		"no remote transfer starts before the protected transport is ready");
+	tunnel = true;
+	check(until([&] { return inspect(fake, [](const Fake& f) { return f.starts == 1 && f.progress_calls > 0; }); }),
+		"the transfer starts once the tunnel is verified");
+	tunnel = false;
+	change(fake, [](Fake& f) { f.failure = true; f.release = true; });
+	check(until([&] { return state(manager, id, DownloadState::Queued); }), "a transfer failing during tunnel loss is suspended, not failed");
+	check(manager.find(id)->error == "Waiting for the VPN connection." && manager.find(id)->done == 4096,
+		"the suspended download keeps its partial bytes and explains why it waits");
+	std::this_thread::sleep_for(400ms);
+	check(inspect(fake, [](const Fake& f) { return f.starts == 1; }), "nothing restarts while the tunnel is down");
+	change(fake, [](Fake& f) { f.failure = false; });
+	tunnel = true;
+	check(until([&] { return state(manager, id, DownloadState::Complete); }), "the suspended download resumes and completes after recovery");
+	check(inspect(fake, [](const Fake& f) { return f.starts == 2 && f.offset == 4096; }), "recovery resumes from the retained partial file");
+	manager.shutdown();
+}
+
 int main(int argc, char** argv) {
 	if (argc != 2) return 2;
 	const fs::path root = fs::absolute(argv[1]);
@@ -1295,6 +1327,7 @@ int main(int argc, char** argv) {
 	cancelled_unacknowledged_tail(root / "cancelled-tail");
 	snapshot_during_slow_storage(root / "slow-storage");
 	asynchronous_queue_lifecycle(root / "async-lifecycle");
+	vpn_network_gate(root / "vpn-gate");
 	std::cout << "Download manager: " << checks - failures << '/' << checks << " checks passed\n";
 	return failures ? 1 : 0;
 }

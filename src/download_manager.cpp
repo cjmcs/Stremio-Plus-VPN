@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstring>
 #include <deque>
+#include <functional>
 #include <dirent.h>
 #include <fcntl.h>
 #include <mutex>
@@ -691,6 +692,8 @@ struct DownloadManager::Impl {
 		int torrent_file_idx = -1;
 	};
 	mutable std::mutex mutex;
+	std::function<bool()> network_gate;
+	bool network_ready() const { return !network_gate || network_gate(); }
 	// New-job storage has its own lifecycle gate. Committing a waiting job must
 	// not hold the live progress mutex or stall the active transfer's callback.
 	std::mutex lifecycle_mutex;
@@ -1280,12 +1283,13 @@ struct DownloadManager::Impl {
 					if (relocating || relocation_pending) return false;
 					for (const auto& j : jobs) if ((j->removing && !j->artwork_busy) ||
 						(enabled && can_write(j->storage_root) && !artwork_running() && !j->removing &&
-						!j->entry.recovery_only && j->entry.state == DownloadState::Queued)) return true;
+						!j->entry.recovery_only && j->entry.state == DownloadState::Queued && network_ready())) return true;
 					return false;
 				});
 				if (stopping) break;
 				if (relocating || relocation_pending) continue;
 				for (const auto& j : jobs) if (j->removing && !j->artwork_busy) { selected = j; deleting = true; worker_deleting = true; break; }
+				const bool network = network_ready();
 				if (!selected && enabled && !artwork_running()) for (const auto& j : jobs) {
 					if (!can_write(j->storage_root)) continue;
 					if (j->removing || j->entry.recovery_only) continue;
@@ -1297,6 +1301,7 @@ struct DownloadManager::Impl {
 					if (artwork_due(*j)) {
 						selected = j; j->artwork_busy = true; preparing_artwork = true; break;
 					}
+					if (!network) continue;
 					selected = j; active_id = j->entry.id; active_torrent = torrent_stream(j->request.stream);
 					torrent_preempted = false;
 					cancel.store(false); j->entry.state = DownloadState::Downloading; j->entry.error.clear();
@@ -1412,6 +1417,12 @@ struct DownloadManager::Impl {
 					else if (e.state == DownloadState::Downloading) e.state = DownloadState::Paused;
 					if (can_write(selected->storage_root)) e.error.clear();
 					else if (e.error.empty()) e.error = "This download directory is unavailable. Reconnect its storage and retry.";
+				} else if (!network_ready()) {
+					// Lost protected networking: suspend and keep the partial data.
+					const int64_t size = regular_size(transfer.partial_path);
+					if (!torrent_stream(transfer.stream) && size >= 0) e.done = size;
+					e.state = DownloadState::Queued;
+					e.error = "Waiting for the VPN connection.";
 				} else { e.state = DownloadState::Failed; e.error = safe_error(result.error); }
 				update_fraction(e);
 				e.disk_bytes = directory_bytes(selected->directory);
@@ -2169,6 +2180,11 @@ bool DownloadManager::storage_readable() const {
 
 std::string DownloadManager::storage_error() const {
 	auto& p = *impl_; std::lock_guard lock(p.published_mutex); return p.published_storage_error;
+}
+
+void DownloadManager::set_network_gate(std::function<bool()> ready) {
+	auto& p = *impl_; std::lock_guard lock(p.mutex);
+	p.network_gate = std::move(ready);
 }
 
 void DownloadManager::set_enabled(bool enabled) {

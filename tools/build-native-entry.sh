@@ -14,12 +14,14 @@ BP=$BOILERPLATE_DIR
 GL=$PS5_OPENGL_PREFIX
 VLC_ROOT=${STREMIO_VLC_ROOT:-"$ROOT/.deps/vlc"}
 VLC_PREFIX="$VLC_ROOT/prefix-ps5"
-VLC_PROFILE=ps5
-VLC_RECEIPT_PROFILE=()
-if [[ ${STREMIO_VLC_VPN_RESTRICTED:-1} == 1 ]]; then
-    VLC_PROFILE=ps5-vpn
-    VLC_RECEIPT_PROFILE=(--vpn-restricted)
+# Release builds always use the restricted VLC registry: it has no VLC network
+# access modules, so all media I/O goes through the app's routed transport.
+if [[ ${STREMIO_VLC_VPN_RESTRICTED:-1} != 1 ]]; then
+    echo "STREMIO_VLC_VPN_RESTRICTED=0 is not supported: the unrestricted VLC registry links direct network modules" >&2
+    exit 2
 fi
+VLC_PROFILE=ps5-vpn
+VLC_RECEIPT_PROFILE=(--vpn-restricted)
 TOOL="$BP/build/host/ps5-native-tool"
 B="$BUILD_DIR/native"
 OUT=$OUT_DIR
@@ -40,7 +42,7 @@ python3 "$ROOT/tools/build-receipt.py" --fingerprint "$ROOT" > "$B/source-tree.s
 
 "$SDK/bin/prospero-cmake" -S "$ROOT" -B "$B/cmake" -DCMAKE_BUILD_TYPE=Release \
     -DPS5_NATIVE=ON -DPS5_OPENGL_PREFIX="$GL" -DSTREMIO_USE_LIBVLC=ON \
-    -DSTREMIO_VLC_VPN_RESTRICTED="$([[ $VLC_PROFILE == ps5-vpn ]] && echo ON || echo OFF)" \
+    -DSTREMIO_VLC_VPN_RESTRICTED=ON \
     -DSTREMIO_VLC_ROOT="$VLC_ROOT" -DPKG_CONFIG_EXECUTABLE="$PKG_CONFIG_WRAPPER"
 # pipefail is deliberate: a compiler error can never package an older archive.
 cmake --build "$B/cmake" --parallel "$BUILD_JOBS" 2>&1 | tee "$B/compile.log"
@@ -86,7 +88,10 @@ BUILTINS="$(clang-18 --print-resource-dir)/lib/linux/libclang_rt.builtins-x86_64
 python3 "$ROOT/tools/native-startup.py" prepare-libc "$SDK/target/lib/libc.a" \
     "$B/libc-native-compat.a" --ar "$SDK/bin/prospero-ar" | tee "$B/native-libc.json"
 WRAPS=()
-for symbol in connect bind sendto sceNetBind sceNetConnect sceNetSendto sceNetResolverStartNtoa \
+# Network entry points are listed once, in native/vpn_socket_guard.wraps.
+read -r -d '' -a GUARD_WRAPS < "$HERE/vpn_socket_guard.wraps" || true
+[[ ${#GUARD_WRAPS[@]} -gt 0 ]] || { echo "Empty VPN socket guard wrap list" >&2; exit 2; }
+for symbol in "${GUARD_WRAPS[@]}" \
     fcntl pthread_create pipe abort _Exit malloc free calloc realloc reallocf posix_memalign \
     memalign aligned_alloc valloc malloc_usable_size sceSystemServiceHideSplashScreen \
     sceVideoOutOpen sceVideoOutClose; do
@@ -106,22 +111,22 @@ done
     "$SDK/target/lib/libc++abi.a" "$SDK/target/lib/libunwind.a" "$B/libc-native-compat.a" \
     "$BUILTINS" --end-group \
     --as-needed "$GL/lib/libSceAgc.so" "$GL/lib/libSceAgcDriver.so" "$SDK"/target/lib/*.so "$B"/stubs/*.so
-if [[ $VLC_PROFILE == ps5-vpn ]]; then
-    "$SDK/bin/prospero-nm" --defined-only "$B/pie.elf" |
-        sed -nE 's/.* (vlc_entry__[A-Za-z0-9_]+)$/\1/p' | LC_ALL=C sort -u > "$B/vlc-linked-entries.txt"
-    {
-        echo vlc_entry__core
-        sed -nE 's/^    (vlc_entry__[A-Za-z0-9_]+),$/\1/p' "$VLC_ROOT/static-$VLC_PROFILE/static_modules.c"
-    } | LC_ALL=C sort -u > "$B/vlc-expected-entries.txt"
-    diff -u "$B/vlc-expected-entries.txt" "$B/vlc-linked-entries.txt"
-    if grep -Ex 'vlc_entry__(http|https|ps5http|ftp|udp|rtp|gnutls|smb|smb2|sftp|upnp)' "$B/vlc-linked-entries.txt"; then
-        echo "Uncontrolled VLC networking module linked" >&2
-        exit 1
-    fi
+"$SDK/bin/prospero-nm" --defined-only "$B/pie.elf" |
+    sed -nE 's/.* (vlc_entry__[A-Za-z0-9_]+)$/\1/p' | LC_ALL=C sort -u > "$B/vlc-linked-entries.txt"
+{
+    echo vlc_entry__core
+    sed -nE 's/^    (vlc_entry__[A-Za-z0-9_]+),$/\1/p' "$VLC_ROOT/static-$VLC_PROFILE/static_modules.c"
+} | LC_ALL=C sort -u > "$B/vlc-expected-entries.txt"
+diff -u "$B/vlc-expected-entries.txt" "$B/vlc-linked-entries.txt"
+if grep -Ex 'vlc_entry__(http|https|ps5http|ftp|udp|rtp|gnutls|smb|smb2|sftp|upnp)' "$B/vlc-linked-entries.txt"; then
+    echo "Uncontrolled VLC networking module linked" >&2
+    exit 1
 fi
 python3 "$ROOT/tools/native-startup.py" audit "$B/pie.elf" | tee "$B/native-startup-audit.json"
 python3 "$HERE/check_imports.py" "$B/pie.elf" "$GL/lib" "$SDK/target/lib" "$B/stubs" \
     | tee "$B/imports.log"
+python3 "$ROOT/tools/audit-network-imports.py" "$B/pie.elf" "$HERE/vpn_socket_guard.wraps" \
+    | tee "$B/network-imports.json"
 if [[ ${STREMIO_NATIVE_LINK_ONLY:-0} == 1 ]]; then
     echo "Native VLC link and startup imports verified: $B/pie.elf"
     exit 0
@@ -143,12 +148,13 @@ make -C "$HERE/filesystem/helper" PS5_PAYLOAD_SDK="$SDK" OUTPUT="$B/sandbox-elev
 python3 "$HERE/filesystem/validate-helper.py" "$B/sandbox-elevator.elf"
 make -C "$HERE/download_writer/helper" PS5_PAYLOAD_SDK="$SDK" OUTPUT="$B/download-writer.elf"
 python3 "$HERE/filesystem/validate-helper.py" "$B/download-writer.elf"
-if [[ -n ${PS5_GO_ROOT:-} ]]; then
-    OUTPUT="$B/wireguard-sidecar.elf" bash "$HERE/wireguard_sidecar/build-ps5.sh"
-    MODE=diagnostic OUTPUT="$B/wireguard-diagnostic.elf" bash "$HERE/wireguard_sidecar/build-ps5.sh"
-else
-    echo "Skipping WireGuard sidecar: PS5_GO_ROOT is not set"
-fi
+# The WireGuard sidecar is part of the product; a package without it is not built.
+[[ -n ${PS5_GO_ROOT:-} ]] || {
+    echo "PS5_GO_ROOT is not set: run tools/restore-deps.sh to build the patched Go for the WireGuard sidecar" >&2
+    exit 2
+}
+OUTPUT="$B/wireguard-sidecar.elf" bash "$HERE/wireguard_sidecar/build-ps5.sh"
+MODE=diagnostic OUTPUT="$B/wireguard-diagnostic.elf" bash "$HERE/wireguard_sidecar/build-ps5.sh"
 
 # Assemble separately; the previous output survives any compile/sign/asset error.
 APP=$(mktemp -d "$OUT/.$TITLE.assemble.XXXXXX")
@@ -162,9 +168,7 @@ sha256sum --check --strict "$B/vlc-dependencies.sha256"
 cp "$BP/runtime/libc.prx" "$APP/sce_module/libc.prx"
 cp "$B/sandbox-elevator.elf" "$APP/sandbox-elevator.elf"
 cp "$B/download-writer.elf" "$APP/download-writer.elf"
-if [[ -n ${PS5_GO_ROOT:-} ]]; then
-    cp "$B/wireguard-sidecar.elf" "$APP/wireguard-sidecar.elf"
-fi
+cp "$B/wireguard-sidecar.elf" "$APP/wireguard-sidecar.elf"
 python3 - "$APP_FILES/sce_sys/param.json" "$APP/sce_sys/param.json" "$TITLE" "$NAME" <<'PY'
 import json, pathlib, sys
 data = json.loads(pathlib.Path(sys.argv[1]).read_text())

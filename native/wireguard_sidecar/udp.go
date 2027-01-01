@@ -18,6 +18,10 @@ const (
 	udpResolveTimeout       = 5 * time.Second
 	udpResolveCacheTTL      = 60 * time.Second
 	udpResolveCacheSize     = 64
+	// Sources contacted through a forwarded-port association are remembered
+	// so replies are not mistaken for unsolicited (inbound) datagrams.
+	udpContactedLimit = 4096
+	udpContactedTTL   = 5 * time.Minute
 )
 
 // udpTransport opens unconnected UDP sockets inside the tunnel. One socket
@@ -58,6 +62,9 @@ func (t *tunnel) udpAssociation() (udpTransport, context.Context) {
 
 type udpCounters struct {
 	in, out *atomic.Uint64
+	// unsolicited counts datagrams on the forwarded port from sources this
+	// association never sent to: evidence that the public mapping works.
+	unsolicited *atomic.Uint64
 }
 
 // serveSOCKS5UDP relays one SOCKS5 UDP association. requested is the
@@ -118,6 +125,9 @@ func serveSOCKS5UDP(ctx context.Context, control net.Conn, transport udpTranspor
 		controlIP: *controlIP, clientPort: clientPort, counters: counters,
 		resolved: make(map[string]resolvedHost),
 	}
+	if bindPort != 0 {
+		association.contacted = make(map[netip.AddrPort]int64)
+	}
 	if clientPort != 0 {
 		association.client.Store(net.UDPAddrFromAddrPort(netip.AddrPortFrom(*controlIP, clientPort)))
 	}
@@ -140,6 +150,48 @@ type udpAssociation struct {
 	client     atomic.Pointer[net.UDPAddr]
 	activity   atomic.Int64
 	resolved   map[string]resolvedHost
+	contactMu  sync.Mutex
+	contacted  map[netip.AddrPort]int64 // nil unless bound to the forwarded port
+	// contactedFull stops unsolicited counting once a destination could not
+	// be recorded, so a reply is never counted as inbound.
+	contactedFull bool
+}
+
+// noteContacted records a destination. When the table is full of recent
+// entries, it reports false and unsolicited counting pauses (never guesses).
+func (association *udpAssociation) noteContacted(target netip.AddrPort, now int64) {
+	if association.contacted == nil {
+		return
+	}
+	association.contactMu.Lock()
+	defer association.contactMu.Unlock()
+	if _, ok := association.contacted[target]; !ok && len(association.contacted) >= udpContactedLimit {
+		for key, at := range association.contacted {
+			if now-at > int64(udpContactedTTL) {
+				delete(association.contacted, key)
+			}
+		}
+	}
+	if len(association.contacted) < udpContactedLimit {
+		association.contacted[target] = now
+	} else if _, ok := association.contacted[target]; ok {
+		association.contacted[target] = now
+	} else {
+		association.contactedFull = true
+	}
+}
+
+func (association *udpAssociation) unsolicited(source netip.AddrPort, now int64) bool {
+	if association.contacted == nil {
+		return false
+	}
+	association.contactMu.Lock()
+	defer association.contactMu.Unlock()
+	if association.contactedFull {
+		return false
+	}
+	at, ok := association.contacted[source]
+	return !ok || now-at > int64(udpContactedTTL)
 }
 
 func (association *udpAssociation) run(control net.Conn) {
@@ -201,6 +253,7 @@ func (association *udpAssociation) fromClient(ctx context.Context) {
 		}
 		association.activity.Store(time.Now().UnixNano())
 		target := &net.UDPAddr{IP: destination.AsSlice(), Port: int(datagram.port)}
+		association.noteContacted(netip.AddrPortFrom(destination.Unmap(), datagram.port), time.Now().UnixNano())
 		if _, err := association.remote.WriteTo(datagram.payload, target); err == nil && association.counters.out != nil {
 			association.counters.out.Add(1)
 		}
@@ -273,9 +326,14 @@ func (association *udpAssociation) fromTunnel(ctx context.Context) {
 		copy(frame[4:8], address.Unmap().AsSlice())
 		binary.BigEndian.PutUint16(frame[8:10], uint16(source.Port))
 		if _, err := association.relay.WriteToUDP(frame, client); err == nil {
-			association.activity.Store(time.Now().UnixNano())
+			now := time.Now().UnixNano()
+			association.activity.Store(now)
 			if association.counters.in != nil {
 				association.counters.in.Add(1)
+			}
+			if association.counters.unsolicited != nil &&
+				association.unsolicited(netip.AddrPortFrom(address.Unmap(), uint16(source.Port)), now) {
+				association.counters.unsolicited.Add(1)
 			}
 		}
 	}

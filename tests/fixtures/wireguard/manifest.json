@@ -1,0 +1,122 @@
+[
+  {
+    "file": "invalid-bad-key.conf",
+    "valid": false
+  },
+  {
+    "file": "invalid-bare-address.conf",
+    "valid": false
+  },
+  {
+    "file": "invalid-empty-value.conf",
+    "valid": false
+  },
+  {
+    "file": "invalid-endpoint-port-zero.conf",
+    "valid": false
+  },
+  {
+    "file": "invalid-five-dns.conf",
+    "valid": false
+  },
+  {
+    "file": "invalid-half-route.conf",
+    "valid": false
+  },
+  {
+    "file": "invalid-hostname-endpoint.conf",
+    "valid": false
+  },
+  {
+    "file": "invalid-ipv6-address-without-route.conf",
+    "valid": false
+  },
+  {
+    "file": "invalid-ipv6-dns-without-route.conf",
+    "valid": false
+  },
+  {
+    "file": "invalid-ipv6-only.conf",
+    "valid": false
+  },
+  {
+    "file": "invalid-keepalive.conf",
+    "valid": false
+  },
+  {
+    "file": "invalid-leading-zero-prefix.conf",
+    "valid": false
+  },
+  {
+    "file": "invalid-link-local-endpoint.conf",
+    "valid": false
+  },
+  {
+    "file": "invalid-missing-dns.conf",
+    "valid": false
+  },
+  {
+    "file": "invalid-missing-peer.conf",
+    "valid": false
+  },
+  {
+    "file": "invalid-mtu.conf",
+    "valid": false
+  },
+  {
+    "file": "invalid-multicast-endpoint.conf",
+    "valid": false
+  },
+  {
+    "file": "invalid-postup-script.conf",
+    "valid": false
+  },
+  {
+    "file": "invalid-setting-before-section.conf",
+    "valid": false
+  },
+  {
+    "file": "invalid-short-key.conf",
+    "valid": false
+  },
+  {
+    "file": "invalid-split-tunnel.conf",
+    "valid": false
+  },
+  {
+    "file": "invalid-two-peers.conf",
+    "valid": false
+  },
+  {
+    "file": "invalid-unknown-section.conf",
+    "valid": false
+  },
+  {
+    "file": "valid-case-and-comments.conf",
+    "valid": true
+  },
+  {
+    "file": "valid-default.conf",
+    "valid": true
+  },
+  {
+    "file": "valid-dual-stack.conf",
+    "valid": true
+  },
+  {
+    "file": "valid-host-settings-ignored.conf",
+    "valid": true
+  },
+  {
+    "file": "valid-ipv6-endpoint.conf",
+    "valid": true
+  },
+  {
+    "file": "valid-quarters.conf",
+    "valid": true
+  },
+  {
+    "file": "valid-split-halves.conf",
+    "valid": true
+  }
+]

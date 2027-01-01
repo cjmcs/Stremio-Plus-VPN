@@ -47,9 +47,11 @@ void http_setup_handle(void* curl) {
 
 HttpRouting::HttpRouting() : generation(vpn::routing_generation()), vpn(vpn::enabled()) {}
 
+// In VPN mode no HTTP request may leave the tunnel, including to loopback:
+// a local service could relay it onto the physical network.
 bool HttpRouting::valid(bool loopback) const {
-	return vpn == vpn::enabled() && ((vpn && loopback) ||
-	       (generation == vpn::routing_generation() && (!vpn || vpn::healthy())));
+	return vpn == vpn::enabled() && !(vpn && loopback) &&
+	       generation == vpn::routing_generation() && (!vpn || vpn::healthy());
 }
 
 bool HttpRouting::setup(void* handle, const std::string& url) const {
@@ -64,13 +66,7 @@ bool HttpRouting::setup(void* handle, const std::string& url) const {
 	    curl_easy_setopt(c, CURLOPT_REDIR_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS) != CURLE_OK) return false;
 #endif
 	if (curl_easy_setopt(c, CURLOPT_FOLLOWLOCATION, 0L) != CURLE_OK) return false;
-	if (vpn) {
-		if (loopback) {
-			return curl_easy_setopt(c, CURLOPT_PROXY, "") == CURLE_OK &&
-			       curl_easy_setopt(c, CURLOPT_NOPROXY, "") == CURLE_OK && valid(true);
-		}
-		return net::configure_curl(c) && valid(false);
-	}
+	if (vpn) return net::configure_curl(c) && valid(false);
 	return valid(loopback);
 }
 

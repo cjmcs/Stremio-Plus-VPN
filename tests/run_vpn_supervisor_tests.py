@@ -25,6 +25,7 @@ for native in (False, True):
             *curl_cflags,
             str(root / "tests" / "test_vpn_supervisor.cpp"),
             str(root / "src" / "vpn.cpp"),
+            str(root / "src" / "vpn_config.cpp"),
             *curl_libs,
             "-o",
             str(executable),

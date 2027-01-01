@@ -6,8 +6,13 @@
 #include "calendar_date.h"
 #include "download_directory.h"
 #include "ui_language.h"
+#include "http.h"
+#include "tasks.h"
 #include "vpn.h"
+#include "vpn_config.h"
 #include "torrent/engine.h"
+#include <arpa/inet.h>
+#include <sys/socket.h>
 #include <algorithm>
 #include <cmath>
 #include <cerrno>
@@ -20,7 +25,7 @@ enum Row {
     SubBackground, SubColor, SubEffect, SubFont, SubDelay,
     AudioLangs, Autoplay, NextEpisodeDelay, SeekStep, ShoulderSeekStep, Resolution, ReducedMotion, Contrast,
     ControllerLight, Sounds, Volume, Statistics, Addons, Reload, DiagServer, Exit,
-    AudioPassthrough, DisplayRefresh, HdrOutput, Vpn, VpnForwardedPort, VpnTunnelTcpPort, VpnTunnelUdpPort, Count
+    AudioPassthrough, DisplayRefresh, HdrOutput, Vpn, VpnConfig, VpnConnection, VpnForwardedPort, VpnTunnelTcpPort, VpnTunnelUdpPort, Count
 };
 
 struct LanguageChoice { const char* code; const char* italian; const char* english; };
@@ -49,6 +54,44 @@ constexpr LanguageChoice languages[] = {
     {"hun", "Ungherese", "Hungarian"}, {"vie", "Vietnamita", "Vietnamese"}
 };
 constexpr int next_episode_delays[] = {5, 10, 15, 30, 60, 120};
+
+std::string byte_count(uint64_t bytes) {
+    const char* units[] = {"B", "KB", "MB", "GB", "TB"};
+    double value = double(bytes);
+    int unit = 0;
+    while (value >= 1024 && unit < 4) { value /= 1024; ++unit; }
+    char text[32];
+    std::snprintf(text, sizeof(text), unit ? "%.1f %s" : "%.0f %s", value, units[unit]);
+    return text;
+}
+
+std::string vpn_state_label(vpn::State state, bool italian) {
+    switch (state) {
+    case vpn::State::Disabled: return italian ? "VPN disattivata" : "VPN disabled";
+    case vpn::State::Connecting: return italian ? "Connessione…" : "Connecting";
+    case vpn::State::Connected: return italian ? "Connessa" : "Connected";
+    case vpn::State::Reconnecting: return italian ? "Riconnessione…" : "Reconnecting";
+    case vpn::State::Blocked: return italian ? "Bloccata — nessuna connessione protetta" : "Blocked — no protected connection";
+    case vpn::State::InvalidConfig: return italian ? "Configurazione non valida" : "Invalid configuration";
+    }
+    return "";
+}
+
+std::string reachability_label(vpn::Reachability value, bool italian) {
+    switch (value) {
+    case vpn::Reachability::NotForwarded: return italian ? "nessuna porta inoltrata (solo in uscita)" : "no forwarded port (outgoing only)";
+    case vpn::Reachability::Unverified: return italian ? "non ancora verificata (nessun traffico in ingresso ricevuto)"
+                                                      : "not yet verified (no incoming traffic received)";
+    case vpn::Reachability::Verified: return italian ? "raggiungibile (traffico in ingresso ricevuto)" : "reachable (incoming traffic received)";
+    }
+    return "";
+}
+
+std::string config_directory() {
+    const std::string path = vpn::config_path();
+    const size_t slash = path.rfind('/');
+    return slash == std::string::npos ? std::string() : path.substr(0, slash);
+}
 
 std::string relocation_error(const std::string& error, bool italian) {
     int code = 0;
@@ -241,10 +284,47 @@ void App::settings_refresh() {
     const std::string vpn_status = vpn::status_text();
     vpn_status_display_ = vpn_status;
     row(Vpn, "vpn_enabled", t("WireGuard VPN", "WireGuard VPN"),
-        t("Instrada il traffico di Stremio attraverso il tunnel WireGuard al prossimo avvio. Richiede un file WireGuard privato in /data/Stremio/wg.conf. La modalità attuale resta attiva fino al riavvio.",
-          "Routes Stremio network traffic through WireGuard on next launch. Requires a private WireGuard file at /data/Stremio/wg.conf. The current mode remains active until restart."));
+        t("Instrada tutta la rete di Stremio (account, cataloghi, add-on, streaming, sottotitoli e torrent) attraverso WireGuard. Se il tunnel non è disponibile la rete resta bloccata: Stremio non si connette mai direttamente. Le altre app della PS5 non sono interessate. Si applica al prossimo avvio.",
+          "Routes all Stremio networking (account, catalogs, add-ons, streaming, subtitles and torrents) through WireGuard. If the tunnel is unavailable, networking stays blocked: Stremio never falls back to a direct connection. Other PS5 apps are unaffected. Applies on next launch."));
     toggle(Vpn, settings_.vpn_enabled);
     s_rows[Vpn].hint = t("Stato: ", "Status: ") + vpn_status + "\n" + s_rows[Vpn].hint;
+    {
+        const auto config = vpn_config::inspect(vpn::config_path());
+        std::string details;
+        if (config.valid) {
+            details = t("Endpoint ", "Endpoint ") + config.endpoint + t(", indirizzo ", ", address ") + config.address +
+                (config.ipv6 ? t(", IPv6 instradato", ", IPv6 routed") : std::string()) +
+                (config.preshared_key ? t(", chiave precondivisa", ", preshared key") : std::string()) + ".";
+        } else {
+            details = config.error;
+        }
+        row(VpnConfig, "vpn_config", t("Configurazione WireGuard", "WireGuard configuration"),
+            details + "\n" + t("Importa un file .conf standard dalla cartella principale di un'unità USB o da ",
+                               "Import a standard .conf file from the root folder of a USB drive or from ") +
+                config_directory() + "/import. " +
+                t("Le chiavi private non vengono mai mostrate o registrate.", "Private keys are never shown or logged."),
+            config.valid ? config.endpoint : t("Nessuna / non valida", "None / invalid"));
+    }
+    {
+        const auto state = vpn::state();
+        std::string value = vpn_state_label(state, italian);
+        if (settings_.vpn_enabled != vpn::enabled())
+            value = t("Riavvio necessario", "Restart required");
+        std::string details = vpn::status_text();
+        if (vpn::enabled()) {
+            const auto traffic = vpn::stats();
+            if (traffic.available)
+                details += "\n" + t("Traffico: ", "Traffic: ") + "↓ " + byte_count(traffic.bytes_down) + "  ↑ " +
+                    byte_count(traffic.bytes_up) + "  · " + std::to_string(traffic.connections) + t(" connessioni", " connections");
+            details += "\n" + t("TCP in ingresso: ", "Incoming TCP: ") + reachability_label(vpn::incoming_tcp(), italian);
+            details += "\n" + t("UDP in ingresso: ", "Incoming UDP: ") + reachability_label(vpn::incoming_udp(), italian);
+            if (!vpn_public_ip_.empty())
+                details += "\n" + t("IP pubblico VPN (verificato nel tunnel): ", "VPN public IP (checked through the tunnel): ") + vpn_public_ip_;
+        }
+        details += "\n" + t("Premi per riprovare la connessione o verificare l'IP pubblico attraverso la VPN.",
+                            "Press to retry the connection or verify the public IP through the VPN.");
+        row(VpnConnection, "vpn_connection", t("Connessione VPN", "VPN connection"), details, value);
+    }
     row(VpnForwardedPort, "vpn_forwarded_port", t("Porta TCP pubblica VPN", "VPN public TCP port"),
         t("Porta TCP pubblica inoltrata dal provider. Zero disattiva i peer in ingresso via TCP. Richiede il riavvio.",
           "Public TCP port forwarded by your provider. Zero disables incoming TCP peers. Requires restart."),
@@ -330,6 +410,8 @@ void App::settings_button(Btn button) {
         case AudioLangs: open_language_checklist(s_sel == AudioLangs); break;
         case DateComponents: open_date_checklist(); break;
         case DownloadDirectory: open_download_directory_picker(); break;
+        case VpnConfig: open_vpn_config_menu(); break;
+        case VpnConnection: open_vpn_connection_menu(); break;
         case VpnForwardedPort:
         case VpnTunnelTcpPort:
         case VpnTunnelUdpPort: {
@@ -363,6 +445,126 @@ void App::settings_button(Btn button) {
         }
     }
     settings_refresh();
+}
+
+void App::open_vpn_config_menu() {
+    const bool italian = settings_.ui_language != "en";
+    const auto t = [italian](const char* it, const char* en) { return std::string(italian ? it : en); };
+    open_dropdown(t("Configurazione WireGuard", "WireGuard configuration"),
+        {t("Importa o sostituisci…", "Import or replace…"), t("Verifica configurazione", "Check configuration"),
+         t("Rimuovi configurazione", "Remove configuration"), t("Annulla", "Cancel")},
+        0, [this, t](int choice) {
+            const std::string destination = vpn::config_path();
+            if (destination.empty()) return;
+            if (choice == 0) {
+                const auto candidates = vpn_config::find_candidates(vpn_config::import_directories(config_directory()));
+                if (candidates.empty()) {
+                    show_toast(t("Nessun file .conf trovato. Copialo nella cartella principale di un'unità USB o in ",
+                                 "No .conf file found. Copy one to the root folder of a USB drive or to ") +
+                               config_directory() + "/import.", 8);
+                    return;
+                }
+                auto names = candidates;
+                names.push_back(t("Annulla", "Cancel"));
+                open_dropdown(t("Scegli il file WireGuard", "Choose the WireGuard file"), names, 0,
+                    [this, candidates, destination, t](int selected) {
+                        if (selected < 0 || size_t(selected) >= candidates.size()) return;
+                        vpn_config::Summary summary;
+                        if (!vpn_config::import_file(candidates[size_t(selected)], destination, &summary)) {
+                            show_toast(t("Importazione non riuscita: ", "Import failed: ") + summary.error, 10);
+                        } else {
+                            vpn_public_ip_.clear();
+                            show_toast(t("Configurazione importata (", "Configuration imported (") + summary.endpoint +
+                                       t("). Puoi eliminare la copia sull'unità USB.", "). You can delete the copy on the USB drive."), 8);
+                            vpn::reload_config();
+                        }
+                        settings_refresh();
+                    });
+            } else if (choice == 1) {
+                const auto summary = vpn_config::inspect(destination);
+                show_toast(summary.valid ? t("Configurazione valida: ", "Configuration is valid: ") + summary.endpoint
+                                         : summary.error, 8);
+                if (summary.valid) vpn::retry();
+            } else if (choice == 2) {
+                open_dropdown(t("Rimuovere la configurazione WireGuard?", "Remove the WireGuard configuration?"),
+                    {t("Annulla", "Cancel"), t("Rimuovi", "Remove")}, 0, [this, destination, t](int confirm) {
+                        if (confirm != 1) return;
+                        std::string error;
+                        if (!vpn_config::remove(destination, &error)) { show_toast(error, 8); return; }
+                        vpn_public_ip_.clear();
+                        vpn::reload_config();
+                        show_toast(vpn::enabled()
+                            ? t("Configurazione rimossa. La rete di Stremio resta bloccata finché non ne importi un'altra o disattivi la VPN.",
+                                "Configuration removed. Stremio networking stays blocked until you import another or turn the VPN off.")
+                            : t("Configurazione rimossa.", "Configuration removed."), 10);
+                        settings_refresh();
+                    });
+            }
+            settings_refresh();
+        });
+}
+
+void App::open_vpn_connection_menu() {
+    const bool italian = settings_.ui_language != "en";
+    const auto t = [italian](const char* it, const char* en) { return std::string(italian ? it : en); };
+    if (!vpn::enabled()) {
+        show_toast(settings_.vpn_enabled ? t("Riavvia l'app per attivare la VPN.", "Restart the app to turn the VPN on.")
+                                         : t("Attiva WireGuard VPN e riavvia l'app.", "Turn on WireGuard VPN and restart the app."), 6);
+        return;
+    }
+    open_dropdown(t("Connessione VPN", "VPN connection"),
+        {t("Riprova connessione", "Retry connection"), t("Verifica IP pubblico", "Verify public IP"), t("Annulla", "Cancel")},
+        0, [this, t](int choice) {
+            if (choice == 0) {
+                vpn::retry();
+                show_toast(t("Nuovo tentativo di connessione…", "Retrying the VPN connection…"), 4);
+            } else if (choice == 1) {
+                check_vpn_public_ip();
+            }
+        });
+}
+
+// Asks public echo services which address they see. The request uses the
+// normal HTTP routing, so in VPN mode it travels only through the tunnel and
+// is refused when the tunnel is not verified. It runs only on user request.
+void App::check_vpn_public_ip() {
+    const bool italian = settings_.ui_language != "en";
+    if (!vpn::healthy()) {
+        show_toast(italian ? "La VPN non è connessa." : "The VPN is not connected.", 5);
+        return;
+    }
+    if (vpn_ip_checking_) return;
+    vpn_ip_checking_ = true;
+    show_toast(italian ? "Verifica dell'IP pubblico attraverso la VPN…" : "Checking the public IP through the VPN…", 4);
+    g_tasks.run<std::string>([] {
+        const auto valid = [](std::string text) {
+            while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.pop_back();
+            unsigned char bytes[16];
+            return text.size() < 64 && (inet_pton(AF_INET, text.c_str(), bytes) == 1 ||
+                                        inet_pton(AF_INET6, text.c_str(), bytes) == 1) ? text : std::string();
+        };
+        auto response = http_get("https://api.ipify.org/", 10);
+        if (response.ok()) {
+            const auto address = valid(response.body);
+            if (!address.empty()) return address;
+        }
+        response = http_get("https://one.one.one.one/cdn-cgi/trace", 10);
+        if (response.ok()) {
+            const auto at = response.body.find("\nip=");
+            if (at != std::string::npos) {
+                const auto end = response.body.find('\n', at + 4);
+                return valid(response.body.substr(at + 4, end == std::string::npos ? std::string::npos : end - at - 4));
+            }
+        }
+        return std::string();
+    }, [this, italian](std::string& address) {
+        vpn_ip_checking_ = false;
+        vpn_public_ip_ = address;
+        show_toast(address.empty()
+            ? (italian ? "Impossibile verificare l'IP pubblico attraverso la VPN." : "Could not verify the public IP through the VPN.")
+            : (italian ? "IP pubblico VPN: " : "VPN public IP: ") + address, 8);
+        settings_refresh();
+    });
 }
 
 void App::open_download_directory_picker() {

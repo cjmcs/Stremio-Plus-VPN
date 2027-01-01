@@ -131,6 +131,10 @@ public:
 	std::shared_ptr<GrowingFilePlayback> open_progressive(const std::string& id, std::string& error);
 	uint64_t revision() const;
 	void set_enabled(bool enabled);
+	// Remote transfers start only while this returns true (VPN mode: a verified
+	// tunnel). A transfer that fails while it is false is suspended (queued),
+	// not failed, and resumes when it returns true. Set before init().
+	void set_network_gate(std::function<bool()> ready);
 
 	// Call true before preparing a foreground torrent, then wait on that
 	// foreground worker before Engine::start(). false releases the reservation.

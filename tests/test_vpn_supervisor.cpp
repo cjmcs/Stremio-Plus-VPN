@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "vpn.h"
 #include "http.h"
 
@@ -167,6 +168,13 @@ int main() {
 	const std::string elf(128, 'E');
 	{ std::ofstream file(app + "/wireguard-sidecar.elf", std::ios::binary); file << elf; }
 	{ std::ofstream file(data + "/wireguard.conf"); file << "PRIVATE-CONFIG-SECRET"; }
+	const auto install_config = [&](const char* fixture) {
+		std::filesystem::copy_file(std::string("tests/fixtures/wireguard/") + fixture, data + "/wg.conf",
+		                           std::filesystem::copy_options::overwrite_existing);
+		std::filesystem::permissions(data + "/wg.conf",
+		                             std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+	};
+	install_config("valid-default.conf");
 	{
 		std::ofstream file(data + "/wg-sidecar.conf");
 		file << "token=" << sidecar_token << "\nforwarded_port=0\nmax_connections=512\n";
@@ -293,7 +301,8 @@ int main() {
 		stats_body = R"({"bytes_in":1234,"bytes_out":5678})";
 	}
 	vpn::configure(true, data, app, true);
-	assert(vpn::healthy());
+	// Startup never blocks on the tunnel; the monitor connects asynchronously.
+	assert(wait_until([] { return vpn::healthy(); }, 3s));
 	assert(wait_until([] {
 		const auto status = vpn::status_text();
 		return status.find("1234 B ingress (upload) / 5678 B egress (download)") !=
@@ -311,6 +320,89 @@ int main() {
 #endif
 	assert(wait_until([] { return vpn::healthy(); }, 8s));
 	assert(vpn::routing_generation() > before_loss);
+
+	// Statistics come from the sidecar; without a forwarded port there is no
+	// incoming reachability to report.
+	assert(wait_until([] { return vpn::stats().available && vpn::stats().bytes_up == 1234; }, 3s));
+	assert(vpn::stats().bytes_down == 5678);
+	assert(vpn::incoming_tcp() == vpn::Reachability::NotForwarded);
+	assert(vpn::incoming_udp() == vpn::Reachability::NotForwarded);
+
+	// Missing or invalid configuration: fail closed, never launch, stop any
+	// stale sidecar, and recover only by user action.
+	std::filesystem::remove(data + "/wg.conf");
+	const auto before_invalid = vpn::routing_generation();
+	{
+		std::lock_guard lock(events_mutex);
+		events.clear();
+	}
+	vpn::retry();
+	assert(wait_until([] { return vpn::state() == vpn::State::InvalidConfig; }, 3s));
+	assert(!vpn::healthy() && vpn::proxy_url().empty() && vpn::routing_generation() > before_invalid);
+	assert(vpn::status_text().find("No WireGuard configuration is installed") != std::string::npos);
+	assert(std::string(vpn::state_name(vpn::state())) == "INVALID_CONFIG");
+	assert(wait_until([] {
+		std::lock_guard lock(events_mutex);
+		return std::find(events.begin(), events.end(), "POST /stop ") != events.end() ||
+		       std::any_of(events.begin(), events.end(), [](const std::string& e) { return e.find("POST /stop ") == 0; });
+	}, 2s));
+	std::this_thread::sleep_for(1500ms);
+	assert(vpn::state() == vpn::State::InvalidConfig);  // no retry loop on its own
+	install_config("invalid-split-tunnel.conf");
+	vpn::retry();
+	assert(wait_until([] { return vpn::status_text().find("Split tunnels") != std::string::npos; }, 3s));
+	assert(vpn::state() == vpn::State::InvalidConfig && !vpn::healthy());
+	std::filesystem::permissions(data + "/wg.conf", std::filesystem::perms::owner_read |
+	                             std::filesystem::perms::owner_write | std::filesystem::perms::group_read);
+	install_config("valid-default.conf");
+	std::filesystem::permissions(data + "/wg.conf", std::filesystem::perms::owner_read |
+	                             std::filesystem::perms::owner_write | std::filesystem::perms::others_read);
+	vpn::retry();
+	assert(wait_until([] { return vpn::status_text().find("private file") != std::string::npos; }, 3s));
+	install_config("valid-default.conf");
+	vpn::retry();
+	assert(wait_until([] { return vpn::healthy(); }, 5s));
+
+	// Replacing the configuration retires the running sidecar instance; it is
+	// not accepted again while it shuts down, only its successor is.
+	install_config("valid-dual-stack.conf");
+	const auto before_reload = vpn::routing_generation();
+	vpn::reload_config();
+	assert(!vpn::healthy() && vpn::routing_generation() > before_reload);
+	std::this_thread::sleep_for(1500ms);
+	assert(!vpn::healthy());
+	assert(vpn::status_text().find("Restarting the WireGuard sidecar") != std::string::npos);
+	const std::string successor = R"({"service":"stremio-wireguard-sidecar","version":"2.0.0","protocol":2,"instance":"test-instance-2","generation":1,"tunnel":"up","handshake_age_s":0,"dataplane_age_s":0,"inbound_port":0,"proxy_listen":"127.0.0.1:9022"})";
+	set_health(successor);
+	assert(wait_until([] { return vpn::healthy(); }, 5s));
+
+	// Incoming reachability needs evidence of arrived traffic, not a listener.
+	const std::string forwarded = R"({"service":"stremio-wireguard-sidecar","version":"2.0.0","protocol":2,"instance":"test-instance-3","generation":1,"tunnel":"up","handshake_age_s":0,"dataplane_age_s":0,"inbound_port":51413,"tunnel_tcp_port":51413,"tunnel_udp_port":51413,"proxy_listen":"127.0.0.1:9022"})";
+	set_health(forwarded);
+	{
+		std::lock_guard lock(events_mutex);
+		stats_body = R"({"bytes_in":1,"bytes_out":2,"connections_active":1,"inbound_tcp":0,"inbound_udp":0})";
+	}
+	vpn::configure(true, data, app, true, 51413);
+	assert(wait_until([] { return vpn::healthy() && vpn::stats().available; }, 5s));
+	assert(vpn::incoming_tcp() == vpn::Reachability::Unverified);
+	assert(vpn::incoming_udp() == vpn::Reachability::Unverified);
+	{
+		std::lock_guard lock(events_mutex);
+		stats_body = R"({"bytes_in":1,"bytes_out":2,"connections_active":1,"inbound_tcp":2,"inbound_udp":0})";
+	}
+	assert(wait_until([] { return vpn::incoming_tcp() == vpn::Reachability::Verified; }, 3s));
+	assert(vpn::incoming_udp() == vpn::Reachability::Unverified);
+	set_health(R"({"service":"stremio-wireguard-sidecar","version":"2.0.0","protocol":2,"instance":"test-instance-3","generation":1,"tunnel":"down","handshake_age_s":400,"dataplane_age_s":0,"inbound_port":51413,"tunnel_tcp_port":51413,"tunnel_udp_port":51413,"proxy_listen":"127.0.0.1:9022"})");
+	assert(wait_until([] { return !vpn::healthy(); }, 3s));
+	assert(vpn::incoming_tcp() == vpn::Reachability::Unverified);
+	set_health(successor);
+	{
+		std::lock_guard lock(events_mutex);
+		stats_body = R"({"bytes_in":1234,"bytes_out":5678})";
+	}
+	vpn::configure(true, data, app, true);
+	assert(wait_until([] { return vpn::healthy(); }, 5s));
 
 	set_health(R"({"service":"stremio-wireguard-sidecar","version":"2.0.0","protocol":2,"instance":"test-instance","generation":1,"tunnel":"up","handshake_age_s":181,"dataplane_age_s":0,"inbound_port":0,"proxy_listen":"127.0.0.1:9022"})");
 	std::atomic<bool> stopped_ensure_result{true};

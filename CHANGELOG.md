@@ -2,13 +2,34 @@
 
 ## Unreleased
 
-- Add an experimental WireGuard sidecar and restart-required VPN setting.
-  PS5 VLC playback remains unavailable in VPN mode pending verification of
-  its network isolation. HTTP redirects apply routing policy per hop; in VPN
-  mode, redirects from remote servers to direct loopback targets are refused.
-  The diagnostics server binds loopback only in VPN mode, and the sidecar
-  reports its proxy listener and traffic counters. Sidecar launch, throughput
-  and traffic isolation still need console verification.
+Built-in WireGuard VPN for Stremio Plus (pending console hardware validation;
+see [docs/VPN.md](docs/VPN.md)).
+
+- Settings → VPN: import, replace, check and remove a WireGuard configuration
+  from a USB drive or `/data/Stremio/import/`; stored atomically with mode
+  `0600`, keys never shown or logged. Connection status (VPN disabled,
+  Connecting, Connected, Reconnecting, Blocked — no protected connection,
+  Invalid configuration), retry, traffic totals, public IP check through the
+  tunnel and incoming TCP/UDP reachability based on observed unsolicited
+  inbound traffic.
+- VPN mode is fail-closed: login, sync, catalogues, add-ons and downloads
+  wait until the tunnel is healthy; tunnel loss suspends torrents, downloads
+  and remote playback and never falls back to direct networking. Mode
+  changes need a restart.
+- VLC playback works in VPN mode through the app's routed HTTP bridge
+  (progressive, HLS, DASH, subtitles); release builds always link the
+  controlled VLC registry.
+- Native torrents (peers, HTTP/UDP trackers, DHT, web seeds, uploads and
+  incoming TCP/UDP with provider port forwarding) use the tunnel.
+- Socket guard extended to `bind`, `listen`, `accept`, `send`, the libkernel
+  underscore aliases and `sceNet*` equivalents; only the sidecar's loopback
+  ports, its UDP relay ports and `AF_UNIX` are allowed. IPv6 and other
+  loopback ports are refused in VPN mode.
+- The build audits the title's network imports and fails on unwrapped socket
+  calls or Sony HTTP/SSL imports. The WireGuard sidecar is now required in
+  every package.
+- Removed the superseded WireGuard and network probe prototypes.
+- Added license notices for the sidecar's Go, WireGuard and gVisor components.
 
 ## 0.6.00 - 2026-11-03
 

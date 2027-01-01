@@ -967,6 +967,11 @@ type supervisor struct {
 
 func (s *supervisor) run(ctx context.Context) {
 	path := filepath.Join(s.dir, "wg-sidecar.conf")
+	// The app validates the installed configuration before it trusts a sidecar.
+	if err := os.WriteFile(filepath.Join(s.dir, "wg.conf"), s.config, 0o600); err != nil {
+		s.t.Error(err)
+		return
+	}
 	for ctx.Err() == nil {
 		settings, err := loadSettings(path)
 		if err != nil {

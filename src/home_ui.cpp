@@ -1768,13 +1768,14 @@ struct HomeUi::Impl {
                 if (id == "autoplay_next" || id == "next_episode_delay_seconds" || id == "seek_seconds" || id == "shoulder_seek_seconds" || id == "show_stats") return 4;
                 if (id == "download_directory" || id == "torrent_speed_profile" || id == "addons" || id == "reload" || id == "server_url") return 5;
                 if (id == "reduced_motion" || id == "high_contrast" || id == "controller_ambient_light" || id == "ui_sounds" || id == "sound_volume") return 6;
-                if (id == "diagnostics_server" || id == "exit") return 7;
+                if (id.rfind("vpn_", 0) == 0) return 7;
+                if (id == "diagnostics_server" || id == "exit") return 8;
                 return 0;
             };
-            const std::array<const char*, 8> headers{{tr("Generali", "General"), tr("Video e schermo", "Video & Display"),
+            const std::array<const char*, 9> headers{{tr("Generali", "General"), tr("Video e schermo", "Video & Display"),
                 "Audio", tr("Sottotitoli", "Subtitles"), tr("Riproduzione", "Playback"),
                 tr("Download e add-on", "Downloads & Add-ons"), tr("Interfaccia", "Interface"),
-                tr("Applicazione", "Application")}};
+                "VPN", tr("Applicazione", "Application")}};
             for (int group = 0; group < int(headers.size()); ++group) {
                 bool header = false;
                 for (std::size_t i = 0; i < app.s_rows.size(); ++i) {

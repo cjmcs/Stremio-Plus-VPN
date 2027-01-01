@@ -20,6 +20,11 @@
 #define MSG_NOSIGNAL 0
 #endif
 
+#ifdef PLATFORM_PS5_NATIVE
+extern "C" int vpn_native_socket_guard_allow_relay_port(uint16_t port);
+extern "C" void vpn_native_socket_guard_release_relay_port(uint16_t port);
+#endif
+
 namespace net {
 namespace {
 
@@ -477,7 +482,13 @@ bool UdpSocket::open(uint16_t bind_port, int timeout_ms, const std::atomic<bool>
 		if (bind_port) local.sin_addr.s_addr = htonl(INADDR_LOOPBACK + 1);
 		if (control.start_associate(local) && wait_status(control, timeout_ms, cancel)) {
 			const auto& relay = control.bound();
-			if (relay.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && relay.sin_port &&
+			bool admitted = relay.sin_addr.s_addr == htonl(INADDR_LOOPBACK) && relay.sin_port;
+#ifdef PLATFORM_PS5_NATIVE
+			// The guard admits this loopback port only for the association's lifetime.
+			admitted = admitted && vpn_native_socket_guard_allow_relay_port(ntohs(relay.sin_port)) == 0;
+#endif
+			if (admitted) relay_port_ = ntohs(relay.sin_port);
+			if (admitted &&
 			    ::connect(fd_, reinterpret_cast<const sockaddr*>(&relay), sizeof(relay)) == 0 &&
 			    set_nonblocking(fd_) && route_.valid() && (control_ = control.release()) >= 0) {
 				bound_port_ = bind_port;
@@ -539,8 +550,11 @@ ssize_t UdpSocket::receive(char* buffer, size_t capacity, sockaddr_in& from, cha
 void UdpSocket::close() {
 	if (fd_ >= 0) ::close(fd_);
 	if (control_ >= 0) ::close(control_);
+#ifdef PLATFORM_PS5_NATIVE
+	if (relay_port_) vpn_native_socket_guard_release_relay_port(relay_port_);
+#endif
 	fd_ = control_ = -1;
-	bound_port_ = 0;
+	bound_port_ = relay_port_ = 0;
 }
 
 bool resolve_ipv4(const std::string& host, uint16_t port, std::vector<sockaddr_in>& out) {

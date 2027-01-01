@@ -144,6 +144,7 @@ public:
 private:
 	int fd_ = -1, control_ = -1;
 	uint16_t bound_port_ = 0;
+	uint16_t relay_port_ = 0;  // loopback relay port admitted by the native guard
 	Route route_;
 };
 

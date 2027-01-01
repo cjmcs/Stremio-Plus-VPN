@@ -428,3 +428,35 @@ func TestWriteSOCKSReplyShape(t *testing.T) {
 		t.Fatalf("reply = %x", response)
 	}
 }
+
+func TestForwardedUDPCountsOnlyUnsolicitedSources(t *testing.T) {
+	association := &udpAssociation{contacted: make(map[netip.AddrPort]int64)}
+	now := time.Now().UnixNano()
+	peer := netip.MustParseAddrPort("198.51.100.7:6881")
+	stranger := netip.MustParseAddrPort("198.51.100.8:6881")
+	association.noteContacted(peer, now)
+	if association.unsolicited(peer, now) {
+		t.Fatal("a reply from a contacted source was counted as inbound")
+	}
+	if !association.unsolicited(stranger, now) {
+		t.Fatal("a datagram from a new source was not counted as inbound")
+	}
+	if !association.unsolicited(peer, now+int64(udpContactedTTL)+1) {
+		t.Fatal("contact records must expire")
+	}
+
+	full := &udpAssociation{contacted: make(map[netip.AddrPort]int64)}
+	for i := 0; i < udpContactedLimit; i++ {
+		full.noteContacted(netip.AddrPortFrom(netip.AddrFrom4([4]byte{10, byte(i >> 16), byte(i >> 8), byte(i)}), 1), now)
+	}
+	full.noteContacted(stranger, now)
+	if full.unsolicited(stranger, now) || full.unsolicited(netip.MustParseAddrPort("192.0.2.1:1"), now) {
+		t.Fatal("counting must stop instead of guessing once contacts cannot be recorded")
+	}
+
+	unforwarded := &udpAssociation{}
+	unforwarded.noteContacted(peer, now)
+	if unforwarded.unsolicited(stranger, now) {
+		t.Fatal("only forwarded-port associations provide inbound evidence")
+	}
+}

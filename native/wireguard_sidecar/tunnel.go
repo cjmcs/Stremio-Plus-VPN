@@ -47,6 +47,7 @@ type tunnel struct {
 	udpIn       atomic.Uint64
 	udpOut      atomic.Uint64
 	inboundTCP  atomic.Uint64
+	inboundUDP  atomic.Uint64
 	// newBind is replaced in tests; production uses the default UDP bind.
 	newBind func() conn.Bind
 	// probe is replaced in tests that have no DNS server inside the tunnel.
@@ -81,6 +82,7 @@ type proxyStats struct {
 	UDPDatagramsIn      uint64 `json:"udp_datagrams_in"`
 	UDPDatagramsOut     uint64 `json:"udp_datagrams_out"`
 	InboundTCP          uint64 `json:"inbound_tcp"`
+	InboundUDP          uint64 `json:"inbound_udp"`
 }
 
 func (t *tunnel) stats() proxyStats {
@@ -95,6 +97,7 @@ func (t *tunnel) stats() proxyStats {
 		UDPDatagramsIn:      t.udpIn.Load(),
 		UDPDatagramsOut:     t.udpOut.Load(),
 		InboundTCP:          t.inboundTCP.Load(),
+		InboundUDP:          t.inboundUDP.Load(),
 	}
 }
 

@@ -6,7 +6,22 @@
 
 namespace vpn {
 
-enum class State { Disabled, Connecting, Connected, Reconnecting, Blocked };
+// Connected means a verified tunnel (fresh handshake and tunneled DNS), not
+// merely a running sidecar. Every other enabled state blocks external traffic.
+enum class State { Disabled, Connecting, Connected, Reconnecting, Blocked, InvalidConfig };
+
+struct Stats {
+	bool available = false;
+	uint64_t bytes_up = 0, bytes_down = 0;
+	int64_t connections = 0;
+	// Connections or datagrams that arrived unsolicited through the provider's
+	// forwarded port during the current sidecar instance.
+	uint64_t inbound_tcp = 0, inbound_udp = 0;
+};
+
+// Incoming reachability is proven only by traffic that actually arrived
+// through the forwarded port, never by a local listener existing.
+enum class Reachability { NotForwarded, Unverified, Verified };
 
 bool enabled();
 bool healthy();
@@ -17,6 +32,16 @@ bool proxy_credentials(std::string& user, std::string& password);
 uint16_t forwarded_port();
 uint16_t tunnel_udp_port();
 std::string status_text();
+Stats stats();
+Reachability incoming_tcp();
+Reachability incoming_udp();
+// <data dir>/wg.conf, the only configuration the sidecar loads.
+std::string config_path();
+// User action: recheck the configuration and reconnect now (never direct).
+void retry();
+// After importing or removing the configuration: invalidate every route and
+// restart the sidecar so it loads the new file. Fails closed meanwhile.
+void reload_config();
 
 // The sidecar reads its private config locally. The app only streams the
 // packaged sidecar ELF to the local payload loader and checks its loopback API.

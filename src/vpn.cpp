@@ -18,6 +18,7 @@
 
 #include "http.h"
 #include "util.h"
+#include "vpn_config.h"
 
 #ifdef PLATFORM_PS5_NATIVE
 extern "C" void vpn_native_socket_guard_set_enabled(int enabled);
@@ -67,11 +68,17 @@ std::string g_instance;
 uint64_t g_sidecar_generation = 0;
 std::string g_status = "VPN off";
 struct ProxyStats {
-	uint64_t bytes_in = 0;
-	uint64_t bytes_out = 0;
+	uint64_t bytes_in = 0;   // sent into the tunnel (upload)
+	uint64_t bytes_out = 0;  // received from the tunnel (download)
+	int64_t connections = 0;
+	uint64_t inbound_tcp = 0, inbound_udp = 0;
 	bool available = false;
 };
 ProxyStats g_proxy_stats;
+std::atomic<bool> g_retry_requested{false};
+// A sidecar told to stop (to load a new configuration) must not be accepted
+// again while it shuts down.
+std::string g_retired_instance;
 bool g_launched = false;
 std::thread g_monitor;
 std::chrono::steady_clock::time_point g_next_launch_attempt{};
@@ -346,12 +353,13 @@ struct Health {
 	bool dataplane_fresh = false;
 	bool proxy_listening = false;
 	bool inbound_matches = false;
+	bool retired = false;
 	std::string instance;
 	uint64_t generation = 0;
 
 	bool ready() const {
 		return reachable && authorized && identity && proxy_listening && inbound_matches &&
-		       tunnel && handshake_fresh && dataplane_fresh;
+		       !retired && tunnel && handshake_fresh && dataplane_fresh;
 	}
 };
 
@@ -376,6 +384,10 @@ Health query_health() {
 		return found != health.end() && found->is_string() ? found->get<std::string>() : std::string();
 	};
 	result.instance = string_field("instance");
+	{
+		std::lock_guard lock(g_mutex);
+		result.retired = !g_retired_instance.empty() && result.instance == g_retired_instance;
+	}
 	const int64_t generation = integer_field(health, "generation", -1);
 	result.generation = generation > 0 ? static_cast<uint64_t>(generation) : 0;
 	result.identity = result.authorized && string_field("service") == kService &&
@@ -401,6 +413,7 @@ const char* health_problem(const Health& health) {
 	if (!health.identity) return "Unexpected process on the WireGuard sidecar port";
 	if (!health.proxy_listening) return "SOCKS proxy is not listening on 127.0.0.1:9022";
 	if (!health.inbound_matches) return "WireGuard sidecar uses a different forwarded port; restart the app";
+	if (health.retired) return "Restarting the WireGuard sidecar with the new configuration";
 	if (!health.tunnel) return "WireGuard tunnel is down";
 	if (!health.handshake_fresh) return "Waiting for a fresh WireGuard handshake";
 	return "Waiting for traffic through the tunnel";
@@ -416,8 +429,15 @@ bool query_proxy_stats(ProxyStats* stats) {
 	if (bytes_in == value.end() || bytes_out == value.end() ||
 	    !bytes_in->is_number_unsigned() || !bytes_out->is_number_unsigned())
 		return false;
+	const auto counter = [&](const char* key) -> uint64_t {
+		const auto found = value.find(key);
+		return found != value.end() && found->is_number_unsigned() ? found->get<uint64_t>() : 0;
+	};
 	stats->bytes_in = bytes_in->get<uint64_t>();
 	stats->bytes_out = bytes_out->get<uint64_t>();
+	stats->connections = integer_field(value, "connections_active", 0);
+	stats->inbound_tcp = counter("inbound_tcp");
+	stats->inbound_udp = counter("inbound_udp");
 	stats->available = true;
 	return true;
 }
@@ -443,8 +463,11 @@ void accept_health(const Health& health) {
 		std::lock_guard lock(g_mutex);
 		changed = !g_instance.empty() &&
 		          (g_instance != health.instance || g_sidecar_generation != health.generation);
+		// Inbound evidence belongs to one sidecar instance and port mapping.
+		if (g_instance != health.instance) g_proxy_stats = {};
 		g_instance = health.instance;
 		g_sidecar_generation = health.generation;
+		g_retired_instance.clear();
 	}
 	if (changed) g_generation.fetch_add(1);
 	g_next_launch_attempt = {};
@@ -464,6 +487,13 @@ bool ensure_sidecar_running_impl(bool respect_backoff) {
 		return false;
 	if (!write_sidecar_settings()) {
 		set_state(State::Blocked, "Could not write the private sidecar settings");
+		return false;
+	}
+	const auto config = vpn_config::inspect(config_path());
+	if (!config.valid) {
+		set_state(State::InvalidConfig, "Invalid WireGuard configuration: " + config.error);
+		// A sidecar left from an earlier run must not keep serving.
+		(void)control_request("POST", "/stop");
 		return false;
 	}
 
@@ -518,9 +548,18 @@ bool ensure_sidecar_running_impl(bool respect_backoff) {
 }
 
 void monitor_sidecar() {
+	bool first = true;
 	while (!g_stop_monitor.load()) {
-		std::this_thread::sleep_for(std::chrono::seconds(1));
+		for (int i = 0; !first && i < 10 && !g_stop_monitor.load() && !g_retry_requested.load(); ++i)
+			std::this_thread::sleep_for(std::chrono::milliseconds(100));
 		if (g_stop_monitor.load() || !g_enabled.load()) continue;
+		if (g_retry_requested.exchange(false) || first) {
+			first = false;
+			(void)ensure_sidecar_running_impl(false);
+			continue;
+		}
+		// Only a user action or a new configuration leaves this state.
+		if (g_state.load() == State::InvalidConfig) continue;
 		bool retry = false;
 		{
 			std::lock_guard attempt_lock(g_supervisor_mutex);
@@ -555,6 +594,7 @@ const char* state_name(State value) {
 		case State::Connected: return "CONNECTED";
 		case State::Reconnecting: return "RECONNECTING";
 		case State::Blocked: return "BLOCKED";
+		case State::InvalidConfig: return "INVALID_CONFIG";
 	}
 	return "BLOCKED";
 }
@@ -584,6 +624,61 @@ std::string status_text() {
 	return status;
 }
 uint64_t routing_generation() { return g_generation.load(); }
+
+Stats stats() {
+	Stats result;
+	if (!g_enabled.load()) return result;
+	std::lock_guard lock(g_mutex);
+	result.available = g_proxy_stats.available;
+	result.bytes_up = g_proxy_stats.bytes_in;
+	result.bytes_down = g_proxy_stats.bytes_out;
+	result.connections = g_proxy_stats.connections;
+	result.inbound_tcp = g_proxy_stats.inbound_tcp;
+	result.inbound_udp = g_proxy_stats.inbound_udp;
+	return result;
+}
+
+Reachability incoming_tcp() {
+	if (!g_enabled.load() || !g_forwarded_port.load()) return Reachability::NotForwarded;
+	return healthy() && stats().inbound_tcp > 0 ? Reachability::Verified : Reachability::Unverified;
+}
+
+Reachability incoming_udp() {
+	if (!g_enabled.load() || !g_tunnel_udp_port.load()) return Reachability::NotForwarded;
+	return healthy() && stats().inbound_udp > 0 ? Reachability::Verified : Reachability::Unverified;
+}
+
+std::string config_path() {
+	std::lock_guard lock(g_mutex);
+	return g_data_dir.empty() ? std::string() : g_data_dir + "/wg.conf";
+}
+
+void retry() {
+	if (!g_enabled.load()) return;
+	std::lock_guard attempt_lock(g_supervisor_mutex);
+	g_next_launch_attempt = {};
+	g_retry_delay = std::chrono::seconds(2);
+	g_retry_requested.store(true);
+}
+
+void reload_config() {
+	if (!g_enabled.load() || g_stop_monitor.load()) return;
+	{
+		std::lock_guard attempt_lock(g_supervisor_mutex);
+		{
+			std::lock_guard lock(g_mutex);
+			if (!g_instance.empty()) g_retired_instance = g_instance;
+			g_instance.clear();
+			g_proxy_stats = {};
+		}
+		g_generation.fetch_add(1);
+		set_state(g_was_connected.load() ? State::Reconnecting : State::Connecting,
+		          "Applying the new WireGuard configuration");
+		// The sidecar reads wg.conf only at launch.
+		(void)control_request("POST", "/stop");
+	}
+	retry();
+}
 
 bool resolve_ipv4(const std::string& hostname, std::vector<std::string>& addresses) {
 	addresses.clear();
@@ -619,8 +714,10 @@ void configure(bool should_enable, const std::string& data_dir, const std::strin
 		g_data_dir = data_dir;
 		g_proxy_stats = {};
 		g_instance.clear();
+		g_retired_instance.clear();
 		g_sidecar_generation = 0;
 	}
+	g_retry_requested.store(false);
 	g_forwarded_port.store(forwarded);
 	g_tunnel_tcp_port.store(forwarded ? (tcp_port ? tcp_port : forwarded) : 0);
 	g_tunnel_udp_port.store(udp_port < 0 ? forwarded : std::clamp(udp_port, 0, 65535));
@@ -638,7 +735,8 @@ void configure(bool should_enable, const std::string& data_dir, const std::strin
 	}
 	g_stop_monitor.store(false);
 	if (!start_sidecar) return;
-	(void)ensure_sidecar_running();
+	// The monitor makes the first attempt, so startup never waits on the
+	// tunnel; everything stays blocked until it reports a verified tunnel.
 	std::lock_guard attempt_lock(g_supervisor_mutex);
 	if (g_enabled.load() && !g_stop_monitor.load() && !g_monitor.joinable())
 		g_monitor = std::thread(monitor_sidecar);

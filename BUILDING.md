@@ -190,9 +190,8 @@ completed local files do not need a healthy tunnel. Unsupported network
 protocols cannot fall back to VLC's legacy access modules. The build checks
 the linked VLC entry points against the generated registry.
 
-`STREMIO_VLC_VPN_RESTRICTED=0 ./build.sh ps5` is a legacy diagnostic build;
-it does not permit VLC playback when VPN is enabled. A remote playback session
-that loses its route stops with an error; reopen it once the VPN is ready.
+A remote playback session that loses its route stops with an error; reopen
+it once the VPN is ready.
 See the [networking inventory and console validation procedure](native/wireguard_sidecar/README.md#application-networking-and-playback)
 for the distinction between host coverage and firmware 13.60 verification.
 
@@ -239,16 +238,30 @@ The native build also compiles and packages `sandbox-elevator.elf` and
 ELF loader on port `9021`. These payloads are separate from the native
 application executable and are validated for the loader's ELF framing.
 
-Set `PS5_GO_ROOT` to the patched Go 1.27.1 toolchain used by
-`native/wireguard_probe` to also build and package `wireguard-sidecar.elf`
-beside `eboot.bin`. Without it the build prints a skip message and the VPN
-sidecar is not packaged. The Go runtime is not linked into the title.
-With it, the build also creates the standalone `wireguard-diagnostic.elf`
-in the native build directory; that payload is not packaged with the title.
-Install a local WireGuard configuration at `/data/Stremio/wg.conf`; never
-include it in the application package. See the
-[sidecar guide](native/wireguard_sidecar/README.md) for configuration and
-the firmware 13.60 console validation procedure.
+The WireGuard sidecar is a required part of the package. `./build.sh ps5`
+builds `wireguard-sidecar.elf` with the patched Go 1.27.1 toolchain
+(`tools/toolchain-env.sh` sets `PS5_GO_ROOT` to `.deps/go1.27.1-ps5` once
+`tools/restore-deps.sh` has built it) and fails if the toolchain is missing;
+packaging fails if the sidecar, `download-writer.elf` or
+`sandbox-elevator.elf` is absent. No Go installation is needed on the
+console: the app starts and stops the sidecar itself. The Go runtime is not
+linked into the title. The build also creates the standalone
+`wireguard-diagnostic.elf` in the native build directory; that payload is not
+packaged. Never include a WireGuard configuration in the package; users import
+theirs from **Settings > VPN** (see [docs/VPN.md](docs/VPN.md)).
+
+The native link wraps the socket entry points listed in
+`native/vpn_socket_guard.wraps` (libc/libkernel `connect`, `bind`, `sendto`,
+`sendmsg`, `send`, `listen`, `accept` and their underscore aliases, plus the
+matching `sceNet*` calls and `sceNetResolverStartNtoa`). After linking,
+`tools/audit-network-imports.py` checks every dynamic import of `pie.elf` and
+fails the build if a network-originating import is not wrapped or if the
+title imports `sceHttp*`, `sceSsl*`, `sceNpWebApi*` or an unreviewed `sceNet*`
+function. The report is written to `build/native/network-imports.json`. Release
+builds always use the controlled VLC registry; `STREMIO_VLC_VPN_RESTRICTED=0`
+is rejected. See the [sidecar guide](native/wireguard_sidecar/README.md) and
+[docs/VPN-HARDWARE-VALIDATION.md](docs/VPN-HARDWARE-VALIDATION.md) for the
+firmware 13.60 console validation procedure.
 
 For the PS5 VPN/VLC dependency checkpoint, including verified source mirrors
 for archives whose official hosts are unreachable and the patched Go setup, see
@@ -378,6 +391,23 @@ python3 tests/run_ps5_audio_tests.py
 python3 tests/run_video_gl_tests.py
 python3 tests/run_video_gl_allocation_tests.py
 python3 tests/run_texture_cache_tests.py
+```
+
+VPN checks (run from the repository root with `GOTOOLCHAIN=local`; the
+WireGuard runners start a real userspace WireGuard peer, the production
+sidecar and an `LD_PRELOAD` egress audit that fails on any direct socket):
+
+```sh
+python3 tests/run_vpn_socket_guard_tests.py      # kill switch + link-time import audit
+python3 tests/run_vpn_config_tests.py            # import/validation corpus (ASan/UBSan)
+python3 tests/run_vpn_supervisor_tests.py        # states, retry, reload, reachability
+python3 tests/run_http_vpn_tests.py
+python3 tests/run_console_dns_tests.py
+python3 tests/run_diag_server_tests.py
+(cd native/wireguard_sidecar && go test -race ./...)
+python3 tests/run_net_transport_tests.py --wireguard
+python3 tests/run_torrent_wireguard_tests.py --dht-source DIR/dht   # upstream jech/dht sources
+python3 tests/run_playback_wireguard_tests.py     # needs the host VLC build
 ```
 
 The host integration runners expect CMake's Unix Makefiles generator. They

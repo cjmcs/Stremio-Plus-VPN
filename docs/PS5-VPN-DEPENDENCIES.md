@@ -7,7 +7,7 @@ and the build scripts remain authoritative.
 
 ## Status
 
-An earlier `./build.sh ps5` build completed with `PS5_GO_ROOT` set: all 17 VLC
+An earlier `./build.sh ps5` build completed with `PS5_GO_ROOT` set (the sidecar is now mandatory): all 17 VLC
 dependency recipes, static VLC 3.0.24 (106 plugins), the native title, the
 `wireguard-sidecar.elf` payload, the build receipt check, and packaging
 (`dist/PPSA74126`, `.zip`, `.ffpfsc`). The VPN host tests

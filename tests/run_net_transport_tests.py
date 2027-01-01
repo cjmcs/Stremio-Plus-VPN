@@ -40,7 +40,7 @@ if args.wireguard or args.provider:
         "-Wno-unused-function", "-pthread",
         "-I" + str(root / "src"), "-I" + str(root / "third_party"),
         str(root / "tests/test_wireguard_native.cpp"), str(root / "src/net_transport.cpp"),
-        str(root / "src/vpn.cpp"), str(root / "src/http.cpp"), str(root / "src/util.cpp"),
+        str(root / "src/vpn.cpp"), str(root / "src/vpn_config.cpp"), str(root / "src/http.cpp"), str(root / "src/util.cpp"),
         str(root / "src/torrent/bencode.cpp"), *flags, "-lcrypto", "-o", str(native),
     ], check=True)
     subprocess.run(

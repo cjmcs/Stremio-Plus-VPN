@@ -151,6 +151,10 @@ func runNativeWireGuard(t *testing.T, forwarding bool) {
 	if err := os.WriteFile(filepath.Join(directory, "wg-sidecar.conf"), settingsData, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	// The supervisor validates the installed configuration before it trusts a sidecar.
+	if err := os.WriteFile(filepath.Join(directory, "wg.conf"), splitRoutes, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	settings, err := parseSidecarSettings(settingsData)
 	if err != nil {
 		t.Fatal(err)

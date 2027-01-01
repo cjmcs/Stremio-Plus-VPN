@@ -102,6 +102,9 @@ func TestProviderForwardedTorrent(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(directory, "wg-sidecar.conf"), settingsData, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if err := os.WriteFile(filepath.Join(directory, "wg.conf"), config, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	settings, err := parseSidecarSettings(settingsData)
 	if err != nil {
 		t.Fatal(err)

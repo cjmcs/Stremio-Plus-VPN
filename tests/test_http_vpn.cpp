@@ -160,8 +160,9 @@ int main(int argc, char** argv) {
 	ready = false;
 	response = http_get("http://nonexistent.invalid/test", 5);
 	assert(!response.ok());
+	// VPN mode refuses loopback HTTP too: a local service could relay it.
 	response = http_get(local + "/test", 5);
-	assert(response.ok() && response.body == "local");
+	assert(!response.ok() && response.error == "VPN routing unavailable");
 	response = http_get(local + "/redirect", 5);
 	assert(!response.ok());
 	assert(http_loopback_url(local) && http_loopback_url("http://[::1]:90/"));
@@ -172,22 +173,18 @@ int main(int argc, char** argv) {
 	active = false;
 	response = http_get(std::string("http://localhost:") + argv[2] + "/redirect-loopback", 5);
 	assert(response.ok() && response.body == "local");
-	active = true;
 	std::string local_error;
 	auto* local_io = NetStream::open_avio(local + "/test", {}, nullptr, &local_error);
 	assert(local_io);
 	unsigned char local_bytes[8]{};
 	assert(local_io->read_packet(local_io->opaque, local_bytes, sizeof(local_bytes)) == 5);
 	NetStream::close_avio(&local_io);
+	active = true;
+	assert(!NetStream::open_avio(local + "/test", {}, nullptr, &local_error));
 	ready = true;
-	response = http_get(local + "/redirect", 5);
-	assert(response.ok() && response.body == "ok");
-	std::string redirect_error;
-	auto* redirect_io = NetStream::open_avio(local + "/redirect", {}, nullptr, &redirect_error);
-	assert(redirect_io);
-	unsigned char redirect_bytes[8]{};
-	assert(redirect_io->read_packet(redirect_io->opaque, redirect_bytes, sizeof(redirect_bytes)) == 2);
-	NetStream::close_avio(&redirect_io);
+	response = http_get(local + "/test", 5);
+	assert(!response.ok() && response.error == "VPN routing unavailable");
+	assert(!NetStream::open_avio(local + "/redirect", {}, nullptr, &local_error));
 	std::thread change([] {
 		std::this_thread::sleep_for(std::chrono::milliseconds(300));
 		++generation;
@@ -265,7 +262,7 @@ int main(int argc, char** argv) {
 	std::fprintf(stderr, "SKIP DASH: FFmpeg before 8 uses avio_open2 directly for DASH fragments\n");
 #endif
 	// A remote HLS playlist cannot redirect a nested segment request onto the
-	// local network, even though ordinary loopback playback is supported.
+	// local network.
 	exercise_nested_demuxer("http://nonexistent.invalid/hls-redirect.m3u8",
 	                       "http://nonexistent.invalid/redirect-segment.ts", AVERROR(EIO));
 	exercise_nested_demuxer("http://nonexistent.invalid/hls-direct.m3u8",

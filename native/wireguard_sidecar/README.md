@@ -7,8 +7,12 @@ the numeric peer endpoint.
 
 ## Configuration and startup
 
-1. Copy your standard configuration to `/data/Stremio/wg.conf` with mode
-   `0600`, then enable **WireGuard VPN** and restart the app.
+1. Put your standard `.conf` file on a USB drive (root folder) or in
+   `/data/Stremio/import/`, open **Settings > VPN > WireGuard configuration >
+   Import**, pick it, then enable **WireGuard VPN** and restart the app. The
+   app validates the file and stores it atomically as `/data/Stremio/wg.conf`
+   with mode `0600`; keys are never shown or logged. See
+   [docs/VPN.md](../../docs/VPN.md).
 2. Use one `[Interface]` and one `[Peer]`. The parser supports `PrivateKey`,
    `Address`, `DNS`, `MTU`, `PublicKey`, `PresharedKey`, `Endpoint`,
    `AllowedIPs` and `PersistentKeepalive`. It requires an IPv4 address and
@@ -86,7 +90,7 @@ not Tailscale. This toolchain choice is not a firmware compatibility claim.
 | --- | --- |
 | Host-tested | `go test -race ./...` here, `python3 tests/run_net_transport_tests.py --wireguard` and `python3 tests/run_torrent_wireguard_tests.py --dht-source DIR/dht` from the repository root. The integration tests use an actual WireGuard peer. |
 | Cross-compiled | The patched Go compiler emits the FreeBSD/amd64 PIE. This alone does not verify the PS5 ELF or runtime. |
-| PS5 build-verified | `BUILD_JOBS=4 ./build.sh ps5` links both launcher payloads with the SDK and builds the packaged app. |
+| PS5 build-verified | `BUILD_JOBS=4 ./build.sh ps5` links both launcher payloads with the SDK, audits the app's network imports and packages the sidecar (the build fails without it). |
 | PS5 hardware-tested | Complete the console procedure below and record the firmware, build SHA, result, and packet-capture observations. |
 
 `bash tools/restore-deps.sh` restores pinned inputs and bootstraps Go.
@@ -139,7 +143,8 @@ umask 077
 The controlled diagnostic server is a test fixture, not a production
 dependency. Use freely distributable media. Socket wrappers and the
 controlled VLC registry are defense in depth, not proof of title-wide
-isolation. Legacy VLC builds remain blocked in VPN mode.
+isolation. Release builds always link the controlled VLC registry. The full
+release procedure is [docs/VPN-HARDWARE-VALIDATION.md](../../docs/VPN-HARDWARE-VALIDATION.md).
 
 ## Application networking and playback
 
@@ -154,8 +159,7 @@ isolation. Legacy VLC builds remain blocked in VPN mode.
 
 There is no automatic application updater or separate debrid client. Remote
 addresses returned by add-ons enter the corresponding HTTP or torrent path.
-The diagnostic network probe is a separate test payload, not a production
-playback transport. The sidecar alone owns the external WireGuard socket.
+The sidecar alone owns the external WireGuard socket.
 
 On a firmware 13.60 console, run the packaged title against controlled HTTPS
 and torrent fixtures whose traffic can be observed at both the console

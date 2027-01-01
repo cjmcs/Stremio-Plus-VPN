@@ -1,0 +1,2 @@
+connect _connect bind _bind sendto _sendto sendmsg _sendmsg send listen _listen accept _accept
+sceNetConnect sceNetBind sceNetSendto sceNetSend sceNetListen sceNetAccept sceNetResolverStartNtoa

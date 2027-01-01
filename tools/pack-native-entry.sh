@@ -8,6 +8,9 @@ SRC="$OUT_DIR/$TITLE"
 [[ -f $SRC/build-receipt.json && -s $SRC/eboot.bin ]] || {
     echo "Build the current native app before packaging" >&2; exit 2;
 }
+for payload in wireguard-sidecar.elf download-writer.elf sandbox-elevator.elf; do
+    [[ -s $SRC/$payload ]] || { echo "The app folder lacks $payload" >&2; exit 2; }
+done
 python3 "$STREMIO_ROOT/tools/build-receipt.py" --verify "$STREMIO_ROOT" "$SRC"
 MKPFS=$(bash "$BOILERPLATE_DIR/tools/setup-packaging-dependencies.sh" ffpfsc)
 mkdir -p "$BUILD_DIR"

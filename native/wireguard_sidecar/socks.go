@@ -245,7 +245,8 @@ func (server *socksServer) associate(ctx context.Context, client net.Conn, host 
 		cancel()
 	}()
 	serveSOCKS5UDP(associationCtx, client, transport, host, port, server.settings.udpPort(),
-		udpCounters{in: &server.tunnel.udpIn, out: &server.tunnel.udpOut})
+		udpCounters{in: &server.tunnel.udpIn, out: &server.tunnel.udpOut,
+			unsolicited: &server.tunnel.inboundUDP})
 }
 
 // bind waits for one connection accepted inside the tunnel on the forwarded

@@ -18,6 +18,15 @@ extern int sceNetSendto(int socket, const void *data, size_t length, int flags,
                         const struct sockaddr *destination, uint32_t destination_length);
 extern int sceNetResolverStartNtoa(int resolver, const char *hostname, struct in_addr *address,
                                    int timeout_us, int retries, int flags);
+extern int sceNetSend(int socket, const void *data, size_t length, int flags);
+extern int sceNetListen(int socket, int backlog);
+extern int sceNetAccept(int socket, struct sockaddr *address, uint32_t *length);
+extern int _connect(int, const struct sockaddr *, socklen_t);
+extern int _bind(int, const struct sockaddr *, socklen_t);
+extern ssize_t _sendto(int, const void *, size_t, int, const struct sockaddr *, socklen_t);
+extern ssize_t _sendmsg(int, const struct msghdr *, int);
+extern int _listen(int, int);
+extern int _accept(int, struct sockaddr *, socklen_t *);
 extern void vpn_native_socket_guard_set_enabled(int enabled);
 extern int vpn_native_outbound_blocked(void);
 
@@ -32,6 +41,13 @@ static int (*const sce_sendto_ref)(int, const void *, size_t, int, const struct 
 static int (*const resolver_ref)(int, const char *, struct in_addr *, int, int, int) =
     sceNetResolverStartNtoa;
 
+static const void *const wrapped_refs[] = {
+    (const void *)sendmsg, (const void *)send, (const void *)listen, (const void *)accept,
+    (const void *)sceNetSend, (const void *)sceNetListen, (const void *)sceNetAccept,
+    (const void *)_connect, (const void *)_bind, (const void *)_sendto, (const void *)_sendmsg,
+    (const void *)_listen, (const void *)_accept,
+};
+
 int main(void)
 {
     struct sockaddr_in loopback = {0};
@@ -44,5 +60,6 @@ int main(void)
            loopback.sin_addr.s_addr != htonl(INADDR_LOOPBACK) ||
            posix_connect_ref == NULL || posix_bind_ref == NULL || posix_sendto_ref == NULL ||
            sce_connect_ref == NULL || sce_bind_ref == NULL || sce_sendto_ref == NULL ||
-           resolver_ref == NULL || vpn_native_outbound_blocked() != 0;
+           resolver_ref == NULL || wrapped_refs[sizeof(wrapped_refs) / sizeof(*wrapped_refs) - 1] == NULL ||
+           vpn_native_outbound_blocked() != 0;
 }

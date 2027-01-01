@@ -530,6 +530,16 @@ private:
 	double toast_until_ = 0;
 	double last_clock_ = 0;
 	std::string vpn_status_display_;
+	// VPN mode: account, catalog and library requests wait for a verified tunnel.
+	bool network_start_pending_ = false;
+	int vpn_last_state_ = -1;
+	std::string vpn_public_ip_;      // last tunnel public-IP check result (display only)
+	bool vpn_ip_checking_ = false;
+	void start_network();
+	void vpn_tick();
+	void open_vpn_config_menu();
+	void open_vpn_connection_menu();
+	void check_vpn_public_ip();
 	int generation_ = 0;  // bumped to invalidate in-flight work for a page
 
 	Settings settings_;

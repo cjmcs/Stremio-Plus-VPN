@@ -44,6 +44,17 @@ Changing that folder moves your existing downloads to the new destination.
 Episode downloads keep the series title, season and episode numbers, and the
 episode title together, including after a restart or when you are offline.
 
+**Built-in WireGuard VPN for Stremio Plus only.** Import a standard WireGuard
+configuration from a USB drive in Settings → VPN, turn the VPN on and restart.
+The tunnel runs on the console inside the app: account sync, catalogues,
+add-ons, artwork, subtitles, direct streams, HLS/DASH and torrent traffic
+(including incoming peers when your provider forwards a port) go through it,
+while other PS5 applications keep using your normal connection. If the tunnel
+is not ready the app waits instead of connecting directly; offline downloads
+still play. Protection is enforced inside the application (there is no
+firmware-level per-app firewall), and console packet-capture validation is
+still pending. See [docs/VPN.md](docs/VPN.md).
+
 **VLC playback, inside the Stremio Plus interface.** The native player uses
 VideoLAN's libVLC 3.0.24, adapted from [ZiZc3's VLC port for PS5](https://github.com/ZiZc3/VLC).
 VLC handles media demuxing, decoding, and synchronization while Stremio Plus
@@ -386,7 +397,8 @@ version, the steps that triggered it, and these files:
 Settings → Diagnostics server publishes the same files over plain HTTP on
 port 9029 for a computer on the same network: `/log` (add `?follow=1` to
 stream it), `/events`, `/status`, `/crash` and `/boot`. It is off by default
-and has no authentication, so use it on a home network only.
+and has no authentication, so use it on a home network only. It is not
+available while the VPN is enabled.
 
 For download problems, include when the slowdown started and whether a video
 was playing at the time. Checkpoint failures record the operation that failed

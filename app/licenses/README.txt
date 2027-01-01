@@ -46,6 +46,14 @@ Stremio icons, stremio-video               MIT                             Strem
 dashboard-icons (logo)                     Apache-2.0                      dashboard-icons.txt
 Noto Sans, Noto Emoji (Google)             SIL OFL 1.1                     ../fonts/OFL.txt
 Noto Naskh Arabic UI (Google)              SIL OFL 1.1                     ../fonts/NotoNaskhArabicUI-NOTICE.txt
+WireGuard sidecar (wireguard-sidecar.elf):
+  Go 1.27.1 runtime/std library (patched)  BSD-3-Clause + patent grant     wireguard-sidecar/Go-*.txt
+  golang.org/x/crypto, net, sys, time      BSD-3-Clause + patent grant     wireguard-sidecar/golang.org-x-*.txt
+  wireguard-go b3bc704ef0ee (WireGuard LLC) MIT                            wireguard-sidecar/wireguard-go-LICENSE.txt
+  gVisor netstack 39ed1f5ac29c (Google)    Apache-2.0                      wireguard-sidecar/gVisor-LICENSE.txt
+  google/btree 1.1.2                       Apache-2.0                      wireguard-sidecar/btree-LICENSE.txt
+  ps5-tailscale launcher 872a4e9e          GPL-3.0                         ../LICENSE
+    (holdmysocks; ELF loader shim only, not Tailscale)
 
 "Stremio" and the Stremio logo are trademarks of their owner, used only to
 identify the service this unofficial client connects to. This app is not
