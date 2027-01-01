@@ -198,15 +198,28 @@ void main10(const std::string& folder) {
             "Main10 did not retain its wide YUV source planes");
     require(pump.frame.shift == 0 && pump.frame.colors == YuvColors::Hdr10 && !pump.frame.full_range && !pump.frame.hlg,
             "Main10 alignment, PQ or limited-range metadata was lost");
-    require(pump.frame.size() == std::size_t(3840) * 2160 * 3, "Packed Main10 plane size is incorrect");
-    require(pump.frame.offsets[1] == std::size_t(3840) * 2160 * 2 &&
-            pump.frame.offsets[2] == pump.frame.offsets[1] + std::size_t(1920) * 1080 * 2,
-            "Main10 chroma plane offsets are incorrect");
+    // VLC may lend padded coded planes; validate the visible rows that the
+    // renderer uploads rather than requiring a tightly packed allocation.
+    const auto& frame = pump.frame;
+    require(frame.data() != nullptr, "Main10 frame has no pixel data");
+    std::size_t previous_end = 0;
+    for (unsigned plane = 0; plane < frame.offsets.size(); ++plane) {
+        const std::size_t row = std::size_t(plane ? (frame.w + 1) / 2 : frame.w) * 2;
+        const std::size_t rows = plane ? (frame.h + 1) / 2 : frame.h;
+        const std::size_t pitch = frame.pitches[plane] ? frame.pitches[plane] : row;
+        const std::size_t offset = frame.offsets[plane];
+        require(pitch >= row && pitch % 2 == 0, "Main10 plane pitch cannot hold a visible row");
+        require(offset >= previous_end && offset % 2 == 0, "Main10 plane offsets overlap or are misaligned");
+        require(offset <= frame.size() && row <= frame.size() - offset &&
+                rows - 1 <= (frame.size() - offset - row) / pitch,
+                "Main10 visible plane extends beyond the frame allocation");
+        previous_end = offset + (rows - 1) * pitch + row;
+    }
     require(player.codec_summary().find("software") != std::string::npos,
             "Host test unexpectedly bypassed the software decoder");
     pump.until([&] { return player.state() == Player::State::Ended; }, 6, "Main10 EOF was not reached");
     player.close();
-    std::cout << "PASS 4K HEVC Main10 software decode, source resolution, plane packing and PQ metadata\n";
+    std::cout << "PASS 4K HEVC Main10 software decode, source resolution, visible plane geometry and PQ metadata\n";
 }
 
 double prefix_video_time(const std::string& path, int64_t prefix) {
