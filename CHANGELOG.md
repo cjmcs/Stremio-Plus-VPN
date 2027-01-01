@@ -4,24 +4,31 @@
 
 ## 0.7.00-rc.1 - 2027-01-01
 
-Features adapted from [Sp9nky's unofficial Stremio PS5 port](https://github.com/Sp9nky/unofficial-stremio-ps5-port)
-to this fork's VPN, playback and storage design. The native package builds,
-links and passes its import and VPN socket audits; Linux host tests passed.
-Console validation of the new features is pending.
+First 0.7.00 release candidate, with features adapted from
+[Sp9nky's unofficial Stremio PS5 port](https://github.com/Sp9nky/unofficial-stremio-ps5-port)
+to this fork's VPN, playback and storage design. Install this release candidate
+manually; the in-app updater only offers newer stable releases. The native
+package built and passed its import and VPN socket audits, and Linux host tests
+passed. Console validation of the new features is pending.
+
+### Added
 
 - Settings → Playback → Video player: choose VLC (default) or the
   experimental built-in FFmpeg/SDL player, in one title. The choice applies to
   the next video; switching releases the other engine's decoders and audio.
   On the console the built-in player uses VLC's pre-grant VideoDec2 compute
   queue and cached memory answers for H.264/HEVC hardware decoding.
-- Check for updates now installs stable releases in the app: it finds the
-  running folder or `.ffpfsc` image under `homebrew` (internal, extended or
-  USB storage), downloads the matching asset through the current route (VPN
-  when enabled), verifies size and GitHub SHA-256, unpacks ZIPs with path,
-  link, CRC and size checks, and swaps the copy in place with rollback. The
-  previous copy is kept in `.PPSA74126-update`; `/data/Stremio` is untouched.
-- Skip intro from chapters or IntroDB timings, and a next-episode offer when
-  the credits start.
+- Settings → Application → Check for updates now installs stable releases in
+  the app. It locates the running folder or `.ffpfsc` image under `homebrew`
+  (internal, extended or USB storage), downloads the matching asset through
+  the current route (VPN when enabled), verifies size and GitHub SHA-256,
+  unpacks ZIPs with path, link, CRC and size checks, and swaps the copy in place
+  with rollback. The previous copy is kept in `.PPSA74126-update`;
+  `/data/Stremio` is untouched.
+- Skip an identified intro with D-pad Up. Timing uses media chapters first,
+  then IntroDB for supported online episodes. A next-episode offer appears
+  at the credits when timing is available. Its countdown opens the
+  start/resume prompt instead of starting playback without confirmation.
 - Local profiles with their own account, add-ons, watch history and TorBox key.
 - TorBox: API key or device-code pairing; cached torrents play from TorBox,
   others fall back to the built-in torrent engine.
@@ -29,9 +36,15 @@ Console validation of the new features is pending.
   Matroska/WebM, AVI and MPEG-TS playback. No archives, PAR repair or
   offline Usenet downloads.
 - Hebrew, Thai and CJK interface and subtitle text, with Thai shaping.
+
+### Fixed and improved
+
+- Rewinding an in-progress download now replays available video when playback
+  is waiting for more data, rather than waiting for the download to advance.
 - Torrents: tracker User-Agent, non-blocking discovery shutdown, independent
   UPnP setup and faster metadata start.
-- Title version `00.700.000`.
+
+Native title version: `00.700.000`. Title ID remains `PPSA74126`.
 
 ## 0.6.00-rc.1 - 2027-01-01
 

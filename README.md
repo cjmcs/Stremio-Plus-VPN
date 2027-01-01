@@ -1,12 +1,15 @@
 # Stremio Plus
 
-> **Stremio Plus 0.7.00 (prerelease).** A selectable built-in video player, in-app updates, local profiles, TorBox, Usenet, intro/credits skipping and Hebrew, Thai and CJK text, adapted from Sp9nky's PS5 port. See the [changelog](CHANGELOG.md) and [build instructions](BUILDING.md).
+> **Current prerelease: 0.7.00-rc.1.** [Installation and upgrades](#getting-started) · [Release notes](CHANGELOG.md#0700-rc1---2027-01-01) · [Build instructions](BUILDING.md)
 
 A native Stremio app for PlayStation 5, built around the way you watch on a TV.
 Browse your catalogs, pick a stream, save something for later, and keep your
 library together in an interface designed for the DualSense.
 
-See the [changelog](CHANGELOG.md) for the latest changes and upgrade notes.
+This release adds a choice of video player, in-app updates for stable
+releases, local profiles, TorBox, VPN-only Usenet, intro skipping and
+next-episode prompts at the credits. It also adds Hebrew, Thai and CJK text
+support. Validation of the new features on a PS5 is still pending.
 
 ![Stremio Plus home screen](docs/images/home.jpg)
 
@@ -55,7 +58,7 @@ still play. Protection is enforced inside the application (there is no
 firmware-level per-app firewall), and console packet-capture validation is
 still pending. See [docs/VPN.md](docs/VPN.md).
 
-**VLC playback, inside the Stremio Plus interface.** The native player uses
+**Two video players in one installation.** The default player uses
 VideoLAN's libVLC 3.0.24, adapted from [ZiZc3's VLC port for PS5](https://github.com/ZiZc3/VLC).
 VLC handles media demuxing, decoding, and synchronization while Stremio Plus
 keeps its Prospero UI, DualSense controls, and subtitle customization. The
@@ -65,8 +68,8 @@ other supported formats.
 The app follows the PS5's output resolution, with 1080p, 1440p, and 4K options.
 **Settings → Playback → Video player** switches to the experimental
 [built-in FFmpeg player](BUILDING.md#native-ps5-build), adapted from
-Sp9nky's PS5 port, for the next video. VLC remains the default and keeps the
-VLC-specific hardware, Dolby Vision and audio passthrough paths.
+Sp9nky's PS5 port, for the next video. Use VLC for Dolby Vision handling and
+HDMI audio passthrough.
 
 **Audio to your receiver.** Settings → Audio passthrough sends Dolby
 Digital, Dolby Digital Plus, DTS core and 48 kHz Dolby TrueHD (including source Atmos data) to the
@@ -134,9 +137,8 @@ then sync them in Stremio Plus.
 
 ## Screenshots
 
-These PS5 captures show the 0.5.11 interface. Version 0.5.18 has a revised
-Downloads coverflow with sharper posters, gallery sorting and simpler
-completed entries, together with a revised Discover layout.
+These PS5 captures show the 0.5.11 interface, not the current prerelease.
+Downloads and Discover have changed since these screenshots were taken.
 
 | Stream selection | Library |
 | --- | --- |
@@ -152,8 +154,8 @@ completed entries, together with a revised Discover layout.
 
 You need a PS5 with a working native homebrew loader, a Stremio account, and
 the add-ons you want to use configured on that account. Download the native
-`PPSA74126.ffpfsc` image or folder archive from the
-[0.7.00 prerelease](https://github.com/cjmcs/Stremio-Plus-VPN/releases/tag/v0.7.00-rc.1),
+`PPSA74126.ffpfsc` image or `PPSA74126.zip` folder archive from the
+[0.7.00-rc.1 prerelease](https://github.com/cjmcs/Stremio-Plus-VPN/releases/tag/v0.7.00-rc.1),
 then install the format supported by your loader. Firmware 13.60 VPN
 validation is still pending. Build instructions are in [BUILDING.md](BUILDING.md).
 The application's title ID is `PPSA74126`.
@@ -189,6 +191,21 @@ another device. Once connected, Stremio Plus opens your home screen. The
 interface follows the console language where supported, with English as the
 fallback. English and Italian are currently available, and you can choose
 either in Settings. Signing out returns to the sign-in screen.
+
+### Updating an existing installation
+
+Install `0.7.00-rc.1` manually: **Settings → Application → Check for updates**
+only offers newer stable releases, not release candidates. When a newer
+stable release is available, the updater downloads the folder ZIP or
+`.ffpfsc` image matching your installation under `homebrew` on internal,
+extended or USB storage. It uses the VPN when enabled, checks the download
+size and GitHub SHA-256, and replaces the installed copy. Reopen the app from
+the PS5 home screen after it closes.
+
+The updater keeps the previous copy in a hidden `.PPSA74126-update` folder
+beside `homebrew` and leaves `/data/Stremio` alone. If it cannot identify the
+installation or update it safely, install the release manually using the
+same package format.
 
 ## Controls
 
@@ -241,6 +258,10 @@ read; a file percentage is not treated as a time limit. A previously viewed
 position is offered again only when the same source and its saved byte prefix
 are available. If a crash rolls a download back to an earlier checkpoint,
 the later bookmark is preserved until the required prefix has been recovered.
+If playback is waiting for more data, you can still rewind into the portion
+already read.
+
+## Episode playback
 
 During an identified intro, press D-pad Up to skip it. For series, intro and
 credits timing comes from labeled media chapters first. For IMDb episodes,
@@ -248,33 +269,28 @@ the app can send the episode ID to IntroDB for timings not found in chapters;
 it never sends the playback URL or contacts IntroDB for offline downloads.
 
 At the credits, or at the end if no credits timing is available, an optional
-card shows the next episode's
-thumbnail, title, and number. Its countdown defaults to 15 seconds. Choose
-**Watch now** to open the start/resume choice or **Ignore** to dismiss the
-card; Circle also dismisses it. When the countdown reaches zero, the same
+card shows the next episode's thumbnail, title, and number. Its countdown
+defaults to 15 seconds. Choose **Watch now** to open the start/resume choice
+or **Ignore** to dismiss the card; Circle also dismisses it. When the
+countdown reaches zero, the same
 choice opens and waits for confirmation before starting the next episode.
-Autoplay and the countdown duration can be changed in Settings.
+Autoplay and the countdown duration can be changed in Settings → Playback.
 
-Use **Settings → TorBox** to pair with a code or enter an API key for the
-active profile. With TorBox connected, starting a built-in torrent first
-checks for a cached copy. A cache miss uses the built-in torrent engine; it
-does not ask TorBox to download an uncached torrent.
+## Profiles and stream providers
 
-Usenet sources from compatible addons can play directly posted
+**Settings → General → Local profiles** separates Stremio accounts, add-ons,
+watch history, and TorBox connections on a shared console. Device preferences
+remain shared.
+
+Use **Settings → General → TorBox** to pair with a code or enter an API key
+for the active profile. With TorBox connected, the app checks for a cached
+copy before starting a torrent that would use its built-in engine. A cache
+miss uses that engine without asking TorBox to download the torrent.
+
+Usenet sources from compatible add-ons can play directly posted
 Matroska/WebM, AVI and MPEG-TS videos. Usenet requires a connected WireGuard
 tunnel and a TLS-capable provider. Archived posts, PAR repair, and offline
 Usenet downloads are not supported.
-
-**Settings → Local profiles** separates Stremio accounts, addons, watch
-history, and TorBox connections on a shared console. Device preferences
-remain shared. **Settings → Application → Check for updates** checks stable
-releases and can install them itself: it downloads the folder ZIP or
-`.ffpfsc` image matching how the app is installed (in `homebrew` on internal,
-extended or USB storage), verifies its GitHub SHA-256, replaces the
-installation and closes the app. The old copy is kept in a hidden
-`.PPSA74126-update` folder beside `homebrew`, and `/data/Stremio` is never
-touched. Manual instructions remain available when the installation cannot
-be identified safely.
 
 ## Video and display options
 
@@ -488,7 +504,7 @@ and attribution are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 ### Corresponding source
 
-The [0.5.20 source tag](https://github.com/LoZazaMastro/Stremio-Plus/tree/0.5.20)
+The [0.7.00-rc.1 source tag](https://github.com/cjmcs/Stremio-Plus-VPN/tree/v0.7.00-rc.1)
 contains the corresponding application source, including modified playback
 components, retained VLC patches, dependency recipes, assets and build scripts.
 [BUILDING.md](BUILDING.md) explains how to reproduce the native packages.
