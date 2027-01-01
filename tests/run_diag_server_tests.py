@@ -15,6 +15,24 @@ ROOT = Path(__file__).resolve().parents[1]
 checks = 0
 
 
+def local_interface_address():
+    probe = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        probe.connect(("192.0.2.1", 9))
+        address = probe.getsockname()[0]
+        if not address.startswith("127.") and address != "0.0.0.0":
+            return address
+    except OSError:
+        pass
+    finally:
+        probe.close()
+    for entry in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+        address = entry[4][0]
+        if not address.startswith("127.") and address != "0.0.0.0":
+            return address
+    return None
+
+
 def check(condition, description):
     global checks
     checks += 1
@@ -63,16 +81,16 @@ def main():
                 time.sleep(0.02)
             raise RuntimeError("Server did not apply desired state")
 
-        def connect(port, receive_buffer=None):
+        def connect(port, receive_buffer=None, host="127.0.0.1"):
             client = socket.socket()
             if receive_buffer:
                 client.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, receive_buffer)
             client.settimeout(4)
-            client.connect(("127.0.0.1", port)); clients.append(client)
+            client.connect((host, port)); clients.append(client)
             return client
 
-        def request(port, target):
-            client = connect(port)
+        def request(port, target, host="127.0.0.1"):
+            client = connect(port, host=host)
             client.sendall(("GET " + target + " HTTP/1.1\r\nHost: localhost\r\n\r\n").encode())
             data = bytearray()
             while True:

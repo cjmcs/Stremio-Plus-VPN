@@ -7,7 +7,7 @@ and the build scripts remain authoritative.
 
 ## Status
 
-The full `./build.sh ps5` build completed with `PS5_GO_ROOT` set: all 17 VLC
+An earlier `./build.sh ps5` build completed with `PS5_GO_ROOT` set: all 17 VLC
 dependency recipes, static VLC 3.0.24 (106 plugins), the native title, the
 `wireguard-sidecar.elf` payload, the build receipt check, and packaging
 (`dist/PPSA74126`, `.zip`, `.ffpfsc`). The VPN host tests
@@ -15,8 +15,9 @@ dependency recipes, static VLC 3.0.24 (106 plugins), the native title, the
 `run_torrent_vpn_tests.py`, `run_vpn_supervisor_tests.py`) and
 `go test ./...` in `native/wireguard_sidecar` passed.
 
-Not verified: anything on a console. Sidecar launch through the loader,
-netstack throughput and VPN isolation still need PS5 testing.
+That build does not verify subsequent source changes. Nothing has been
+verified on a console: sidecar launch through the loader, netstack throughput,
+VPN isolation and network traffic observation still need PS5 testing.
 
 Build outputs and caches (`.deps/`, `build/`, `dist/`) are ignored by Git and
 are absent from a fresh clone; rebuild them with the steps below. The

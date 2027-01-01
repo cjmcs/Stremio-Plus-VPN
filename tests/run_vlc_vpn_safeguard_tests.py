@@ -38,7 +38,7 @@ class VlcVpnSafeguard(unittest.TestCase):
         ):
             method = body(source, signature)
             guard = re.search(
-                r'if\s*\(\s*vpn::enabled\(\)\s*\)\s*\{\s*'
+                r'if\s*\(\s*vpn::enabled\(\)\s*&&\s*!kVlcVpnRestricted\s*\)\s*\{\s*'
                 r'fail\("[^"]+"\);\s*return\s*' + return_value + r'\s*;\s*\}',
                 method,
             )
@@ -46,6 +46,12 @@ class VlcVpnSafeguard(unittest.TestCase):
             self.assertLess(guard.end(), method.index(first_operation))
             # No URL, file, torrent, or tunnel-health exception may precede the guard.
             self.assertNotRegex(method[:guard.start()], r"options|url|local|healthy|proxy")
+
+    def test_restricted_flag_only_comes_from_restricted_registry(self):
+        source = read("src/player_vlc.cpp")
+        self.assertRegex(source, r"#ifdef STREMIO_VLC_VPN_RESTRICTED\s+constexpr bool kVlcVpnRestricted = true;")
+        self.assertRegex(read("CMakeLists.txt"),
+                         r"if\(STREMIO_VLC_VPN_RESTRICTED\)\s+target_compile_definitions\(stremio PRIVATE STREMIO_VLC_VPN_RESTRICTED=1\)")
 
     def test_all_media_creation_and_reopens_use_guarded_start(self):
         source = without_comments(read("src/player_vlc.cpp"))

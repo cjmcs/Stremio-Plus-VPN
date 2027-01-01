@@ -23,9 +23,13 @@ namespace {
 std::atomic<int> socket_setup_calls{0};
 std::atomic<bool> reachable{true};
 std::atomic<bool> allow_launch{false};
+#ifdef PLATFORM_PS5_NATIVE
+std::atomic<int> socket_guard_enabled{0};
+#endif
 std::mutex events_mutex;
 std::vector<std::string> events;
-std::string health_body = R"({"tunnel":"up","handshake_age_s":0})";
+std::string health_body = R"({"tunnel":"up","handshake_age_s":0,"proxy_listen":"127.0.0.1:9022"})";
+std::string stats_body = R"({"bytes_in":0,"bytes_out":0})";
 std::string loader_bytes;
 
 void record(const std::string& event) {
@@ -86,7 +90,7 @@ private:
 				std::string body;
 				{
 					std::lock_guard lock(events_mutex);
-					body = health_body;
+					body = request.find("GET /stats ") == 0 ? stats_body : health_body;
 				}
 				if (request.find("GET /resolve?host=router.example ") == 0)
 					body = R"({"addresses":["8.8.8.8","1.1.1.1"]})";
@@ -112,7 +116,14 @@ void http_setup_handle(void* handle) {
 #ifdef PLATFORM_PS5_NATIVE
 extern "C" int sceNetSocket(const char*, int, int, int) { return allow_launch ? 42 : -1; }
 extern "C" int sceNetSetsockopt(int, int, int, const void*, std::uint32_t) { return 0; }
-extern "C" int sceNetConnect(int, const void*, std::uint32_t) { return 0; }
+extern "C" int sceNetConnect(int, const void* address, std::uint32_t length) {
+	const auto* bytes = static_cast<const std::uint8_t*>(address);
+	assert(bytes && length == 16);
+	assert(bytes[0] == 16 && bytes[1] == AF_INET);
+	assert(bytes[2] == 0x23 && bytes[3] == 0x3d);
+	assert(bytes[4] == 127 && bytes[5] == 0 && bytes[6] == 0 && bytes[7] == 1);
+	return 0;
+}
 extern "C" int sceNetSend(int, const void* data, std::size_t length, int) {
 	{
 		std::lock_guard lock(events_mutex);
@@ -124,6 +135,19 @@ extern "C" int sceNetSend(int, const void* data, std::size_t length, int) {
 extern "C" int sceNetSocketClose(int) {
 	record("loader close");
 	return 0;
+}
+#endif
+
+#ifdef PLATFORM_PS5_NATIVE
+extern "C" void vpn_native_socket_guard_set_enabled(int enabled) {
+	socket_guard_enabled = enabled;
+}
+extern "C" int vpn_native_outbound_blocked() {
+	return socket_guard_enabled ? 1 : 0;
+}
+extern "C" int vpn_native_socket_guard_sce_net_connect(
+	int socket, const struct sockaddr* address, std::uint32_t length) {
+	return sceNetConnect(socket, address, length);
 }
 #endif
 
@@ -148,6 +172,9 @@ int main() {
 
 	vpn::configure(true, data, app, false);
 	assert(vpn::enabled() && !vpn::healthy() && vpn::proxy_url().empty());
+#ifdef PLATFORM_PS5_NATIVE
+	assert(socket_guard_enabled == 1);
+#endif
 	const auto enabled_generation = vpn::routing_generation();
 	vpn::set_enabled(false);
 	assert(vpn::enabled() && vpn::routing_generation() == enabled_generation);
@@ -181,6 +208,13 @@ int main() {
 	assert(resolved.size() == 2 && resolved[0] == "8.8.8.8" && resolved[1] == "1.1.1.1");
 	assert(!vpn::resolve_ipv4("router.example/invalid", resolved) && resolved.empty());
 
+	// A mismatched proxy binding never makes the VPN healthy.
+	set_health(R"({"tunnel":"up","handshake_age_s":0,"proxy_listen":"0.0.0.0:9022"})");
+	assert(!vpn::ensure_sidecar_running());
+	assert(!vpn::healthy() && vpn::proxy_url().empty());
+	set_health(R"({"tunnel":"up","handshake_age_s":0,"proxy_listen":"127.0.0.1:9022"})");
+	assert(vpn::ensure_sidecar_running() && vpn::healthy());
+
 	// Reconfiguring invalidates in-flight work even when the preference is unchanged.
 	const auto connected_generation = vpn::routing_generation();
 	vpn::configure(true, data, app, false);
@@ -188,28 +222,48 @@ int main() {
 	assert(vpn::ensure_sidecar_running());
 
 	// A stale handshake must revoke readiness before the retry loop completes.
-	set_health(R"({"tunnel":"up","handshake_age_s":181})");
+	set_health(R"({"tunnel":"up","handshake_age_s":181,"proxy_listen":"127.0.0.1:9022"})");
 	const auto before_stale = vpn::routing_generation();
 	std::atomic<bool> ensure_result{false};
 	std::thread waiter([&] { ensure_result = vpn::ensure_sidecar_running(); });
 	assert(wait_until([] { return !vpn::healthy(); }, 2s));
 	assert(vpn::enabled() && vpn::proxy_url().empty());
 	assert(vpn::routing_generation() > before_stale);
-	set_health(R"({"tunnel":"up","handshake_age_s":180})");
+	set_health(R"({"tunnel":"up","handshake_age_s":180,"proxy_listen":"127.0.0.1:9022"})");
 	waiter.join();
 	assert(ensure_result && vpn::healthy());
 
+	// A fresh handshake cannot override a proxy binding that changes during polling.
+	set_health(R"({"tunnel":"up","handshake_age_s":181,"proxy_listen":"127.0.0.1:9022"})");
+	std::atomic<bool> proxy_recheck_result{true};
+	std::thread proxy_waiter([&] { proxy_recheck_result = vpn::ensure_sidecar_running(); });
+	assert(wait_until([] { return !vpn::healthy(); }, 2s));
+	set_health(R"({"tunnel":"up","handshake_age_s":0,"proxy_listen":"0.0.0.0:9022"})");
+	proxy_waiter.join();
+	assert(!proxy_recheck_result && !vpn::healthy());
+	set_health(R"({"tunnel":"up","handshake_age_s":0,"proxy_listen":"127.0.0.1:9022"})");
+	assert(vpn::ensure_sidecar_running() && vpn::healthy());
+
 	// Malformed responses cannot make the proxy ready.
-	set_health(R"({"tunnel":"up","handshake_age_s":"0"})");
+	set_health(R"({"tunnel":"up","handshake_age_s":"0","proxy_listen":"127.0.0.1:9022"})");
 	std::thread invalid_waiter([] { (void)vpn::ensure_sidecar_running(); });
 	assert(wait_until([] { return !vpn::healthy(); }, 2s));
-	set_health(R"({"tunnel":"up","handshake_age_s":0})");
+	set_health(R"({"tunnel":"up","handshake_age_s":0,"proxy_listen":"127.0.0.1:9022"})");
 	invalid_waiter.join();
 	assert(vpn::healthy());
 
 	// Monitor detects loss, invalidates the routing generation and recovers.
+	{
+		std::lock_guard lock(events_mutex);
+		stats_body = R"({"bytes_in":1234,"bytes_out":5678})";
+	}
 	vpn::configure(true, data, app, true);
 	assert(vpn::healthy());
+	assert(wait_until([] {
+		const auto status = vpn::status_text();
+		return status.find("1234 B ingress (upload) / 5678 B egress (download)") !=
+		    std::string::npos;
+	}, 3s));
 	const auto before_loss = vpn::routing_generation();
 	reachable = false;
 	assert(wait_until([] { return !vpn::healthy(); }, 4s));
@@ -223,7 +277,7 @@ int main() {
 	assert(wait_until([] { return vpn::healthy(); }, 8s));
 	assert(vpn::routing_generation() > before_loss);
 
-	set_health(R"({"tunnel":"up","handshake_age_s":181})");
+	set_health(R"({"tunnel":"up","handshake_age_s":181,"proxy_listen":"127.0.0.1:9022"})");
 	std::atomic<bool> stopped_ensure_result{true};
 	std::thread stopping_waiter([&] { stopped_ensure_result = vpn::ensure_sidecar_running(); });
 	assert(wait_until([] { return !vpn::healthy(); }, 2s));
@@ -232,6 +286,11 @@ int main() {
 	assert(!stopped_ensure_result);
 	assert(!vpn::enabled() && !vpn::healthy() && vpn::proxy_url().empty());
 	assert(vpn::status_text() == "VPN off");
+#ifdef PLATFORM_PS5_NATIVE
+	assert(socket_guard_enabled == 1);
+	vpn::configure(false, data, app, false);
+	assert(socket_guard_enabled == 0);
+#endif
 	{
 		std::lock_guard lock(events_mutex);
 		bool stop_seen = false;
@@ -241,7 +300,8 @@ int main() {
 				if (stop_seen) loader_closed_after_stop = true;
 				continue;
 			}
-			assert(event.find("GET /health ") == 0 || event.find("GET /resolve?host=router.example ") == 0 ||
+			assert(event.find("GET /health ") == 0 || event.find("GET /stats ") == 0 ||
+			       event.find("GET /resolve?host=router.example ") == 0 ||
 			       event.find("POST /stop ") == 0);
 			assert(event.find("PRIVATE-CONFIG-SECRET") == std::string::npos);
 			assert(event.find("config-path-secret") == std::string::npos);

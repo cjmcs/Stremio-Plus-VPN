@@ -18,8 +18,11 @@
 #include "util.h"
 
 #ifdef PLATFORM_PS5_NATIVE
+extern "C" void vpn_native_socket_guard_set_enabled(int enabled);
+extern "C" int vpn_native_outbound_blocked(void);
+extern "C" int vpn_native_socket_guard_sce_net_connect(
+	int socket, const struct sockaddr* address, std::uint32_t address_length);
 extern "C" {
-int sceNetConnect(int socket, const void* address, std::uint32_t length);
 int sceNetSend(int socket, const void* data, std::size_t length, int flags);
 int sceNetSetsockopt(int socket, int level, int option, const void* value, std::uint32_t length);
 int sceNetSocket(const char* name, int domain, int type, int protocol);
@@ -32,6 +35,7 @@ namespace {
 
 constexpr char kApiBase[] = "http://127.0.0.1:9023";
 constexpr char kProxyUrl[] = "socks5h://127.0.0.1:9022";
+constexpr char kExpectedProxyListen[] = "127.0.0.1:9022";
 constexpr size_t kReplyLimit = 16u << 10;
 #ifdef PLATFORM_PS5_NATIVE
 constexpr int64_t kSidecarLimit = 16ll << 20;
@@ -46,6 +50,12 @@ std::mutex g_mutex;
 std::mutex g_supervisor_mutex;
 std::string g_app_dir;
 std::string g_status = "VPN off";
+struct ProxyStats {
+	uint64_t bytes_in = 0;
+	uint64_t bytes_out = 0;
+	bool available = false;
+};
+ProxyStats g_proxy_stats;
 bool g_launched = false;
 std::thread g_monitor;
 std::chrono::steady_clock::time_point g_next_launch_attempt{};
@@ -152,7 +162,8 @@ bool launch_sidecar() {
 	};
 	const Address address{sizeof(Address), 2, static_cast<std::uint16_t>((9021u << 8) | (9021u >> 8)),
 	                      0x0100007f, 0, {0}};
-	if (sceNetConnect(socket, &address, sizeof(address)) < 0) {
+	if (vpn_native_socket_guard_sce_net_connect(socket,
+	        reinterpret_cast<const struct sockaddr*>(&address), sizeof(address)) < 0) {
 		(void)sceNetSocketClose(socket);
 		return false;
 	}
@@ -193,6 +204,7 @@ struct Health {
 	bool reachable = false;
 	bool tunnel = false;
 	bool handshake_fresh = false;
+	bool proxy_listening = false;
 };
 
 Health query_health() {
@@ -207,13 +219,32 @@ Health query_health() {
 	if (!health.is_object()) return result;
 	const auto tunnel = health.find("tunnel");
 	const auto age = health.find("handshake_age_s");
+	const auto proxy = health.find("proxy_listen");
 	if (tunnel != health.end() && tunnel->is_string())
 		result.tunnel = tunnel->get<std::string>() == "up";
+	if (proxy != health.end() && proxy->is_string())
+		result.proxy_listening = proxy->get<std::string>() == kExpectedProxyListen;
 	if (age != health.end() && age->is_number_integer()) {
 		const auto seconds = age->get<int64_t>();
 		result.handshake_fresh = seconds >= 0 && seconds <= 180;
 	}
 	return result;
+}
+
+bool query_proxy_stats(ProxyStats* stats) {
+	std::string response;
+	if (!control_request("GET", "/stats", &response)) return false;
+	const json value = json::parse(response, nullptr, false);
+	if (!value.is_object()) return false;
+	const auto bytes_in = value.find("bytes_in");
+	const auto bytes_out = value.find("bytes_out");
+	if (bytes_in == value.end() || bytes_out == value.end() ||
+	    !bytes_in->is_number_unsigned() || !bytes_out->is_number_unsigned())
+		return false;
+	stats->bytes_in = bytes_in->get<uint64_t>();
+	stats->bytes_out = bytes_out->get<uint64_t>();
+	stats->available = true;
+	return true;
 }
 
 void store_result(bool ready, const std::string& status) {
@@ -260,6 +291,10 @@ bool ensure_sidecar_running_impl(bool respect_backoff) {
 			return false;
 		}
 	}
+	if (!state.proxy_listening) {
+		store_result(false, "SOCKS proxy is not listening on 127.0.0.1:9022");
+		return false;
+	}
 	if (!state.tunnel) {
 		store_result(false, "WireGuard tunnel is down");
 		return false;
@@ -274,7 +309,11 @@ bool ensure_sidecar_running_impl(bool respect_backoff) {
 			if (state.reachable && state.tunnel && state.handshake_fresh) break;
 		} while (std::chrono::steady_clock::now() < deadline);
 	}
-	if (!state.reachable || !state.tunnel || !state.handshake_fresh) {
+	if (!state.reachable || !state.proxy_listening || !state.tunnel || !state.handshake_fresh) {
+		if (!state.proxy_listening) {
+			store_result(false, "SOCKS proxy is not listening on 127.0.0.1:9022");
+			return false;
+		}
 		store_result(false, "Waiting for a fresh WireGuard handshake");
 		return false;
 	}
@@ -295,9 +334,18 @@ void monitor_sidecar() {
 			if (g_stop_monitor.load() || !g_enabled.load()) continue;
 			const Health state = query_health();
 			if (g_stop_monitor.load() || !g_enabled.load()) continue;
+			if (state.reachable) {
+				ProxyStats stats;
+				if (query_proxy_stats(&stats)) {
+					std::lock_guard lock(g_mutex);
+					g_proxy_stats = stats;
+				}
+			}
 			if (!state.reachable) {
 				store_result(false, "WireGuard sidecar is unreachable; retrying");
 				retry = true;
+			} else if (!state.proxy_listening) {
+				store_result(false, "SOCKS proxy is not listening on 127.0.0.1:9022");
 			} else if (state.tunnel && state.handshake_fresh) {
 				g_next_launch_attempt = {};
 				g_retry_delay = std::chrono::seconds(2);
@@ -318,10 +366,15 @@ bool healthy() { return g_enabled.load() && g_healthy.load(); }
 std::string proxy_url() { return healthy() ? kProxyUrl : ""; }
 std::string status_text() {
 	std::lock_guard lock(g_mutex);
+	std::string status = g_status;
+	if (g_proxy_stats.available)
+		status += " — Traffic: " + std::to_string(g_proxy_stats.bytes_in) +
+		    " B ingress (upload) / " + std::to_string(g_proxy_stats.bytes_out) +
+		    " B egress (download)";
 	if (g_desired.load() != g_enabled.load())
 		return std::string(g_desired.load() ? "Restart app to enable VPN" : "Restart app to disable VPN")
-		    + " — " + g_status;
-	return g_status;
+		    + " — " + status;
+	return status;
 }
 uint64_t routing_generation() { return g_generation.load(); }
 
@@ -349,9 +402,13 @@ bool resolve_ipv4(const std::string& hostname, std::vector<std::string>& address
 }
 
 void configure(bool should_enable, const std::string&, const std::string& app_dir, bool start_sidecar) {
+#ifdef PLATFORM_PS5_NATIVE
+	vpn_native_socket_guard_set_enabled(should_enable ? 1 : 0);
+#endif
 	{
 		std::lock_guard lock(g_mutex);
 		g_app_dir = app_dir;
+		g_proxy_stats = {};
 	}
 	const bool previous = g_enabled.exchange(should_enable);
 	g_desired.store(should_enable);
@@ -389,6 +446,7 @@ void stop_sidecar() {
 	bool launched;
 	{
 		std::lock_guard lock(g_mutex);
+		g_proxy_stats = {};
 		launched = g_launched;
 	}
 	if (was_enabled || launched) (void)control_request("POST", "/stop");
@@ -408,5 +466,9 @@ void stop_sidecar() {
 }  // namespace vpn
 
 extern "C" int vpn_native_dns_blocked() {
+#ifdef PLATFORM_PS5_NATIVE
+	return vpn_native_outbound_blocked();
+#else
 	return vpn::enabled() ? 1 : 0;
+#endif
 }

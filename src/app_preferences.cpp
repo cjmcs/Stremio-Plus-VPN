@@ -241,8 +241,8 @@ void App::settings_refresh() {
     const std::string vpn_status = vpn::status_text();
     vpn_status_display_ = vpn_status;
     row(Vpn, "vpn_enabled", t("WireGuard VPN", "WireGuard VPN"),
-        t("Instrada il traffico di rete dell'app attraverso il tunnel al prossimo avvio. Richiede un file WireGuard privato in /data/Stremio/wg.conf. La modalità attuale resta attiva fino al riavvio.",
-          "Routes app network traffic through the tunnel on next launch. Requires a private WireGuard file at /data/Stremio/wg.conf. The current mode remains active until restart."));
+        t("Instrada il traffico supportato attraverso il tunnel al prossimo avvio. La riproduzione VLC non è disponibile in modalità VPN. Richiede un file WireGuard privato in /data/Stremio/wg.conf. La modalità attuale resta attiva fino al riavvio.",
+          "Routes supported traffic through the tunnel on next launch. VLC playback is unavailable in VPN mode. Requires a private WireGuard file at /data/Stremio/wg.conf. The current mode remains active until restart."));
     toggle(Vpn, settings_.vpn_enabled);
     s_rows[Vpn].hint = t("Stato: ", "Status: ") + vpn_status + "\n" + s_rows[Vpn].hint;
     s_sel = std::clamp(s_sel, 0, Count - 1);

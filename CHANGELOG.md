@@ -6,7 +6,9 @@
   PS5 VLC playback remains unavailable in VPN mode pending verification of
   its network isolation. HTTP redirects apply routing policy per hop; in VPN
   mode, redirects from remote servers to direct loopback targets are refused.
-  Sidecar launch and throughput still need console verification.
+  The diagnostics server binds loopback only in VPN mode, and the sidecar
+  reports its proxy listener and traffic counters. Sidecar launch, throughput
+  and traffic isolation still need console verification.
 
 ## 0.6.00 - 2026-11-03
 
