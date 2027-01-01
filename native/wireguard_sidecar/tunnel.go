@@ -276,7 +276,7 @@ func (t *tunnel) dial(ctx context.Context, address string) (net.Conn, error) {
 		if !validDomainName(host) {
 			return nil, errors.New("invalid domain")
 		}
-		addresses, lookupErr := tunnelNet.LookupContextHost(dialCtx, host)
+		addresses, lookupErr := tunnelNet.LookupContextIPv4(dialCtx, host)
 		if lookupErr != nil {
 			return nil, errTunnelDNS
 		}
@@ -302,7 +302,7 @@ func (t *tunnel) resolveIPv4(ctx context.Context, host string) ([]netip.Addr, er
 		return nil, err
 	}
 	defer cancel()
-	addresses, err := tunnelNet.LookupContextHost(resolveCtx, host)
+	addresses, err := tunnelNet.LookupContextIPv4(resolveCtx, host)
 	if err != nil {
 		return nil, err
 	}
@@ -381,7 +381,7 @@ func (writer *handshakeStatsWriter) Write(data []byte) (int, error) {
 }
 
 func defaultProbe(ctx context.Context, tunnelNet *netstack.Net) error {
-	_, err := tunnelNet.LookupContextHost(ctx, bootstrapDNSName)
+	_, err := tunnelNet.LookupContextIPv4(ctx, bootstrapDNSName)
 	return err
 }
 

@@ -78,6 +78,36 @@ func TestDiagnosticsOverRealWireGuard(t *testing.T) {
 	t.Logf("heap %.1f MiB, sys %.1f MiB, peak sys %.1f MiB", report.HeapInuseMB, report.SysMB, report.PeakSysMB)
 }
 
+func TestIPv4TunnelTrafficWithSilentAAAADNS(t *testing.T) {
+	server, config := startTestPeer(t)
+	server.DropAAAA()
+	config = bytes.Replace(config, []byte("Address = 10.99.0.2/32"), []byte("Address = 10.99.0.2/32, fd00::2/128"), 1)
+	config = bytes.Replace(config, []byte("AllowedIPs = 0.0.0.0/0"), []byte("AllowedIPs = 0.0.0.0/0, ::/0"), 1)
+	defer clear(config)
+	active := &tunnel{}
+	if err := active.replace(config); err != nil {
+		t.Fatal(err)
+	}
+	defer active.clear()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	upstream, err := active.dial(ctx, net.JoinHostPort("catalog.example", strconv.Itoa(wgtest.PortEcho)))
+	if err != nil {
+		t.Fatalf("IPv4 dial with working A records: %v", err)
+	}
+	upstream.Close()
+	if _, err := active.resolveIPv4(ctx, "tracker.example"); err != nil {
+		t.Fatalf("IPv4 resolve with working A records: %v", err)
+	}
+	if err := defaultProbe(ctx, active.network()); err != nil {
+		t.Fatalf("IPv4 health probe with working A records: %v", err)
+	}
+	if err := ctx.Err(); err != nil {
+		t.Fatalf("IPv4 tunnel traffic waited for unanswered AAAA records: %v", err)
+	}
+}
+
 func TestUDPAssociationRejectsUnforwardedBindPort(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")

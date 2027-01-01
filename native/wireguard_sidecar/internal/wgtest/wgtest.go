@@ -198,6 +198,9 @@ func (server *Server) SetUp() error { return server.device.Up() }
 // SetDNSFailure makes the tunnel DNS service answer every query with SERVFAIL.
 func (server *Server) SetDNSFailure(fail bool) { server.services.dnsFail.Store(fail) }
 
+// DropAAAA simulates a DNS server that answers A queries but ignores AAAA.
+func (server *Server) DropAAAA() { server.services.dropAAAA.Store(true) }
+
 func (server *Server) Close() {
 	server.services.Close()
 	server.device.Close()
@@ -233,6 +236,7 @@ type Services struct {
 	wg       sync.WaitGroup
 	slots    chan struct{}
 	dnsFail  atomic.Bool
+	dropAAAA atomic.Bool
 }
 
 func StartServices(network Network, serverIP, clientIP netip.Addr) (*Services, error) {
@@ -416,6 +420,9 @@ func (services *Services) dns(query []byte) []byte {
 	}
 	question, err := parser.Question()
 	if err != nil {
+		return nil
+	}
+	if question.Type == dnsmessage.TypeAAAA && services.dropAAAA.Load() {
 		return nil
 	}
 	rcode := dnsmessage.RCodeSuccess

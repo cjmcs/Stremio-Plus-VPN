@@ -826,7 +826,17 @@ func (tnet *Net) tryOneName(ctx context.Context, name string, qtype dnsmessage.T
 }
 
 func (tnet *Net) LookupContextHost(ctx context.Context, host string) ([]string, error) {
-	if host == "" || (!tnet.hasV6 && !tnet.hasV4) {
+	return tnet.lookupContextHost(ctx, host, false)
+}
+
+// LookupContextIPv4 resolves a destination without waiting for AAAA responses.
+func (tnet *Net) LookupContextIPv4(ctx context.Context, host string) ([]string, error) {
+	return tnet.lookupContextHost(ctx, host, true)
+}
+
+func (tnet *Net) lookupContextHost(ctx context.Context, host string, ipv4Only bool) ([]string, error) {
+	lookupV6 := tnet.hasV6 && !ipv4Only
+	if host == "" || (!lookupV6 && !tnet.hasV4) {
 		return nil, &net.DNSError{Err: errNoSuchHost.Error(), Name: host, IsNotFound: true}
 	}
 	zlen := len(host)
@@ -836,7 +846,10 @@ func (tnet *Net) LookupContextHost(ctx context.Context, host string) ([]string, 
 		}
 	}
 	if ip, err := netip.ParseAddr(host[:zlen]); err == nil {
-		return []string{ip.String()}, nil
+		if !ipv4Only || ip.Is4() {
+			return []string{ip.String()}, nil
+		}
+		return nil, &net.DNSError{Err: errNoSuitableAddress.Error(), Name: host}
 	}
 
 	if !isDomainName(host) {
@@ -852,7 +865,7 @@ func (tnet *Net) LookupContextHost(ctx context.Context, host string) ([]string, 
 	if tnet.hasV4 {
 		lanes++
 	}
-	if tnet.hasV6 {
+	if lookupV6 {
 		lanes++
 	}
 	lane := make(chan result, lanes)
@@ -863,7 +876,7 @@ func (tnet *Net) LookupContextHost(ctx context.Context, host string) ([]string, 
 			lane <- result{p, server, err}
 		}()
 	}
-	if tnet.hasV6 {
+	if lookupV6 {
 		go func() {
 			p, server, err := tnet.tryOneName(ctx, host+".", dnsmessage.TypeAAAA)
 			lane <- result{p, server, err}
@@ -931,8 +944,10 @@ func (tnet *Net) LookupContextHost(ctx context.Context, host string) ([]string, 
 	}
 	// We don't do RFC6724. Instead just put V6 addresses first if an IPv6 address is enabled
 	var addrs []netip.Addr
-	if tnet.hasV6 {
+	if lookupV6 {
 		addrs = append(addrsV6, addrsV4...)
+	} else if ipv4Only {
+		addrs = addrsV4
 	} else {
 		addrs = append(addrsV4, addrsV6...)
 	}

@@ -110,7 +110,9 @@ mode.
   `SaveConfig`, `FwMark` and `ListenPort`. Files must be under 64 KiB.
 
 **IPv6:** Stremio's application traffic uses IPv4 inside the tunnel. IPv6
-destinations are refused in VPN mode (they are never sent directly).
+destinations are refused in VPN mode (they are never sent directly). Application
+lookups and the tunnel health check ask only for IPv4 records (A), even with a
+dual-stack profile, so unanswered IPv6 queries (AAAA) cannot delay them.
 
 ## Network coverage
 

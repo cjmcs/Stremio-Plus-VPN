@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 0.7.01 - 2027-01-01
+
+- Fix a WireGuard timeout that could prevent the library, catalogs, and add-ons
+  from loading on dual-stack profiles. IPv4 traffic and the tunnel health
+  check no longer wait for IPv6 DNS replies. DNS stays inside the tunnel.
+- Publish on the stable update channel so the `0.7.00` release candidates can
+  install it from **Settings → Application → Check for updates**. The PS5 title
+  remains `PPSA74126`; native content version is now `00.701.000`.
+
 ## 0.7.00-rc.3 - 2027-01-01
 
 - With **Playback statistics** enabled, streaming playback shows the public
