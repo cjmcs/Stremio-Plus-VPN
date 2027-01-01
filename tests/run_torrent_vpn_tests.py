@@ -34,6 +34,7 @@ def main():
         "-ffunction-sections", "-fdata-sections", "-I" + str(root / "src"),
         "-I" + str(root / "third_party"), str(root / "tests/test_torrent_vpn.cpp"),
         str(root / "src/torrent/bencode.cpp"), str(root / "src/util.cpp"),
+        str(root / "src/net_transport.cpp"),
         *optional, "-Wl,--gc-sections", "-lcrypto", "-o", str(output),
     ], check=True)
     subprocess.run([str(output)], check=True, env=dict(os.environ, ASAN_OPTIONS="detect_leaks=0"), timeout=15)

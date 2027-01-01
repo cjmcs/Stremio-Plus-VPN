@@ -9,7 +9,7 @@ import (
 	"testing"
 	"time"
 
-	"golang.zx2c4.com/wireguard/tun/netstack"
+	"github.com/cjmcs/stremio-plus-vpn/native/wireguard_sidecar/internal/netstack"
 )
 
 func inboundTestTunnel(t *testing.T) (*tunnel, context.CancelFunc, netip.Addr) {

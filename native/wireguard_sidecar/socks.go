@@ -39,8 +39,8 @@ func newSOCKSServer(active *tunnel, dialer tcpDialer, settings sidecarSettings) 
 		tunnel: active, dialer: dialer, settings: settings,
 		associations: make(chan struct{}, settings.maxAssociations),
 	}
-	if settings.forwardedPort != 0 {
-		server.inbound = &inboundHub{tunnel: active, port: settings.forwardedPort, limit: settings.maxInbound}
+	if port := settings.tcpPort(); port != 0 {
+		server.inbound = &inboundHub{tunnel: active, port: port, limit: settings.maxInbound}
 	}
 	return server
 }
@@ -244,7 +244,7 @@ func (server *socksServer) associate(ctx context.Context, client net.Conn, host 
 		stopTunnelWatch()
 		cancel()
 	}()
-	serveSOCKS5UDP(associationCtx, client, transport, host, port, server.settings.forwardedPort,
+	serveSOCKS5UDP(associationCtx, client, transport, host, port, server.settings.udpPort(),
 		udpCounters{in: &server.tunnel.udpIn, out: &server.tunnel.udpOut})
 }
 

@@ -70,7 +70,7 @@ def main():
             "-I" + str(root / "src"), "-I" + str(root / "third_party"), "-I" + str(root / "native"),
             str(root / "src/download_transfer.cpp"), str(root / "native/download_writer/client.cpp"),
             str(root / "tests/test_download_writer_transfer.cpp"), str(root / "src/netstream.cpp"),
-            str(root / "src/http.cpp"), str(root / "src/util.cpp"), str(root / "tests/vpn_off_stub.cpp"), "-Wl,--wrap=fstatfs", *dependencies, "-o", str(transfer),
+            str(root / "src/http.cpp"), str(root / "src/net_transport.cpp"), str(root / "src/util.cpp"), str(root / "tests/vpn_off_stub.cpp"), "-Wl,--wrap=fstatfs", *dependencies, "-o", str(transfer),
         ], check=True, timeout=180)
         fixture = folder / "synthetic.mp4"
         subprocess.run([

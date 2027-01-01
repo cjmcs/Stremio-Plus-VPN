@@ -521,6 +521,9 @@ static bool parse_magnet(const std::string& magnet, Stream& stream) {
 			stream.info_hash = normalize_info_hash(value.substr(9));
 		else if (key == "tr") {
 			if (starts_with(lower(value), "udp://") || http_valid_url(value)) unique_append(stream.sources, "tracker:" + value);
+		} else if (key == "ws") {
+			// BEP 19 web seed; fetched by the torrent engine through its protected transport.
+			if (http_valid_url(value)) unique_append(stream.sources, "webseed:" + value);
 		} else if (key == "dn" && stream.filename.empty()) stream.filename = value;
 	}
 	return !stream.info_hash.empty();

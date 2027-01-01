@@ -20,7 +20,7 @@ enum Row {
     SubBackground, SubColor, SubEffect, SubFont, SubDelay,
     AudioLangs, Autoplay, NextEpisodeDelay, SeekStep, ShoulderSeekStep, Resolution, ReducedMotion, Contrast,
     ControllerLight, Sounds, Volume, Statistics, Addons, Reload, DiagServer, Exit,
-    AudioPassthrough, DisplayRefresh, HdrOutput, Vpn, Count
+    AudioPassthrough, DisplayRefresh, HdrOutput, Vpn, VpnForwardedPort, VpnTunnelTcpPort, VpnTunnelUdpPort, Count
 };
 
 struct LanguageChoice { const char* code; const char* italian; const char* english; };
@@ -241,10 +241,22 @@ void App::settings_refresh() {
     const std::string vpn_status = vpn::status_text();
     vpn_status_display_ = vpn_status;
     row(Vpn, "vpn_enabled", t("WireGuard VPN", "WireGuard VPN"),
-        t("Instrada il traffico supportato attraverso il tunnel al prossimo avvio. La riproduzione VLC non è disponibile in modalità VPN. Richiede un file WireGuard privato in /data/Stremio/wg.conf. La modalità attuale resta attiva fino al riavvio.",
-          "Routes supported traffic through the tunnel on next launch. VLC playback is unavailable in VPN mode. Requires a private WireGuard file at /data/Stremio/wg.conf. The current mode remains active until restart."));
+        t("Instrada il traffico di Stremio attraverso il tunnel WireGuard al prossimo avvio. Richiede un file WireGuard privato in /data/Stremio/wg.conf. La modalità attuale resta attiva fino al riavvio.",
+          "Routes Stremio network traffic through WireGuard on next launch. Requires a private WireGuard file at /data/Stremio/wg.conf. The current mode remains active until restart."));
     toggle(Vpn, settings_.vpn_enabled);
     s_rows[Vpn].hint = t("Stato: ", "Status: ") + vpn_status + "\n" + s_rows[Vpn].hint;
+    row(VpnForwardedPort, "vpn_forwarded_port", t("Porta TCP pubblica VPN", "VPN public TCP port"),
+        t("Porta TCP pubblica inoltrata dal provider. Zero disattiva i peer in ingresso via TCP. Richiede il riavvio.",
+          "Public TCP port forwarded by your provider. Zero disables incoming TCP peers. Requires restart."),
+        settings_.vpn_forwarded_port ? std::to_string(settings_.vpn_forwarded_port) : t("Disattiva", "Off"));
+    row(VpnTunnelTcpPort, "vpn_tunnel_tcp_port", t("Porta TCP interna VPN", "VPN tunnel TCP port"),
+        t("Porta TCP di destinazione nel tunnel. Zero usa la porta TCP pubblica. Richiede il riavvio.",
+          "TCP destination port inside the tunnel. Zero uses the public TCP port. Requires restart."),
+        settings_.vpn_tunnel_tcp_port ? std::to_string(settings_.vpn_tunnel_tcp_port) : t("Automatica", "Auto"));
+    row(VpnTunnelUdpPort, "vpn_tunnel_udp_port", t("Porta UDP interna VPN", "VPN tunnel UDP port"),
+        t("Porta UDP di destinazione nel tunnel. -1 usa la porta TCP pubblica; zero disattiva l'inoltro UDP. Richiede il riavvio.",
+          "UDP destination port inside the tunnel. -1 uses the public TCP port; zero disables UDP forwarding. Requires restart."),
+        settings_.vpn_tunnel_udp_port < 0 ? t("Automatica", "Auto") : std::to_string(settings_.vpn_tunnel_udp_port));
     s_sel = std::clamp(s_sel, 0, Count - 1);
     dirty_all();
 }
@@ -318,6 +330,32 @@ void App::settings_button(Btn button) {
         case AudioLangs: open_language_checklist(s_sel == AudioLangs); break;
         case DateComponents: open_date_checklist(); break;
         case DownloadDirectory: open_download_directory_picker(); break;
+        case VpnForwardedPort:
+        case VpnTunnelTcpPort:
+        case VpnTunnelUdpPort: {
+            const bool italian = settings_.ui_language != "en";
+            const int selection = s_sel;
+            const bool udp = selection == VpnTunnelUdpPort;
+            const int port = udp ? settings_.vpn_tunnel_udp_port : selection == VpnTunnelTcpPort
+                           ? settings_.vpn_tunnel_tcp_port : settings_.vpn_forwarded_port;
+            open_input(setting.label, std::to_string(port), udp ? "-1 / 0-65535" : "0-65535",
+                [this, italian, selection, udp](const std::string& input) {
+                    const std::string value = trim(input);
+                    if (!(udp && value == "-1") &&
+                        (value.empty() || value.size() > 5 || value.find_first_not_of("0123456789") != std::string::npos ||
+                         std::strtoul(value.c_str(), nullptr, 10) > 65535)) {
+                        show_toast(italian ? "Inserisci una porta tra 0 e 65535" : "Enter a port from 0 to 65535");
+                        return;
+                    }
+                    const int selected_port = std::atoi(value.c_str());
+                    if (udp) settings_.vpn_tunnel_udp_port = selected_port;
+                    else if (selection == VpnTunnelTcpPort) settings_.vpn_tunnel_tcp_port = selected_port;
+                    else settings_.vpn_forwarded_port = selected_port;
+                    save_settings();
+                    settings_refresh();
+                });
+            break;
+        }
         case Addons: set_view("addons"); break;
         case Reload: load_addons(); if (signed_in()) load_library(); break;
         case Exit: exit_ = true; break;

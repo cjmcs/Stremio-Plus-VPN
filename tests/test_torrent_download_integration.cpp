@@ -212,7 +212,7 @@ struct ControlledSwarm {
 		      last_requested_piece <= int((prefix_size + media_size - 1) / piece_length),
 		      "only pieces intersecting the selected media file were requested");
 		check(verified_pieces > 0 && served_bytes > 0, "the real peer verifier admitted downloaded pieces to the cache");
-		check(!bt::impl().net.joinable() && torrent->tracker_threads.empty() && bt::impl().listen_fd == -1 &&
+		check(!bt::impl().net.joinable() && torrent->tracker_threads.empty() && !bt::impl().listener.is_open() &&
 		      bt::impl().dht_fd == -1 && network_attempts.load() == 0,
 		      "no socket, DNS lookup, tracker, DHT or network thread was used");
 	}

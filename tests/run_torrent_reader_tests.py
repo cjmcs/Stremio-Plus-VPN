@@ -16,7 +16,7 @@ def main():
                         "-Wno-deprecated-declarations", "-Wno-unused-function", "-pthread",
                         "-I" + str(project / "src"), "-I" + str(project / "third_party"),
                         str(project / "tests/test_torrent_readers.cpp"), str(project / "src/torrent/bencode.cpp"),
-                        str(project / "src/http.cpp"), str(project / "src/util.cpp"), *flags,
+                        str(project / "src/http.cpp"), str(project / "src/net_transport.cpp"), str(project / "src/util.cpp"), *flags,
                         "-o", str(executable)], check=True)
         subprocess.run([str(executable)], check=True, timeout=15)
 

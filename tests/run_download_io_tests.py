@@ -109,7 +109,7 @@ def main():
                 "-Wno-missing-field-initializers", "-Wno-reorder-ctor", "-pthread",
                 "-I" + str(root / "src"), "-I" + str(root / "third_party"),
                 str(transfer), str(root / "tests/test_download_io.cpp"),
-                str(root / "src/netstream.cpp"), str(root / "src/http.cpp"), str(root / "src/util.cpp"), str(root / "tests/vpn_off_stub.cpp"),
+                str(root / "src/netstream.cpp"), str(root / "src/http.cpp"), str(root / "src/net_transport.cpp"), str(root / "src/util.cpp"), str(root / "tests/vpn_off_stub.cpp"),
                 "-Wl,--wrap=write", "-Wl,--wrap=fsync", "-Wl,--wrap=rename", "-Wl,--wrap=fcntl", *flags, "-o", str(executable),
             ]
             if sanitize:

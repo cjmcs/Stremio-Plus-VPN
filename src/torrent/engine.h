@@ -7,10 +7,16 @@
 //     only gives the info hash;
 //   - downloads the pieces just ahead of where the player reads, in order,
 //     asking several peers for the next blocks when they're late;
+//   - also fetches pieces from HTTP web seeds (BEP 19) and reads swarm
+//     counts from tracker announces and scrapes (BEP 48 / BEP 15);
 //   - keeps pieces in a rolling cache file of a fixed size in the app's
 //     storage, so a big file streams without filling the disk.
 //
-// It only downloads and does not upload; incoming peer connections are accepted.
+// It uploads verified pieces still in its cache to interested peers and
+// accepts incoming peer connections. It does not serve metadata (BEP 9).
+// In VPN mode every connection, datagram and lookup goes through the shared
+// transport (net_transport.h) and the WireGuard sidecar; nothing falls back
+// to a direct socket.
 //
 // One network thread does peer and DHT work. A bounded worker verifies pieces
 // and writes the cache; positional reads and writes never hold the network lock.
@@ -47,7 +53,11 @@ struct Stats {
 	int peers = 0;                // connected
 	int seeders = -1;             // connected peers advertising every piece; unknown without metadata
 	int known_peers = 0;          // addresses found so far
-	bool incoming = false;        // the router forwards our port: peers can connect to us
+	bool incoming = false;        // a port is advertised (router mapping, or VPN provider forward); not a reachability proof
+	int swarm_seeders = -1;       // largest tracker-reported (announce/scrape) count; -1 unknown
+	int swarm_leechers = -1;
+	int web_seeds = 0;            // HTTP web seeds (BEP 19) in use
+	int64_t web_seed_bytes = 0;   // payload bytes fetched from web seeds
 	double download_rate = 0;     // unique payload bytes per second (late duplicate copies excluded)
 	double file_progress = 0;     // 0..1 of the selected file downloaded so far
 };

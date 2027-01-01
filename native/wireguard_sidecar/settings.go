@@ -28,6 +28,8 @@ const (
 type sidecarSettings struct {
 	token           []byte
 	forwardedPort   uint16
+	tunnelTCPPort   *uint16
+	tunnelUDPPort   *uint16
 	maxConnections  int
 	maxAssociations int
 	maxInbound      int
@@ -62,12 +64,20 @@ func parseSidecarSettings(input []byte) (sidecarSettings, error) {
 				return sidecarSettings{}, errors.New("sidecar token must be 32 to 128 hex digits")
 			}
 			settings.token = token
-		case "forwarded_port":
+		case "forwarded_port", "tunnel_tcp_port", "tunnel_udp_port":
 			port, err := strconv.Atoi(value)
 			if err != nil || port < 0 || port > 65535 {
 				return sidecarSettings{}, errors.New("invalid forwarded port")
 			}
-			settings.forwardedPort = uint16(port)
+			value := uint16(port)
+			switch key {
+			case "forwarded_port":
+				settings.forwardedPort = value
+			case "tunnel_tcp_port":
+				settings.tunnelTCPPort = &value
+			case "tunnel_udp_port":
+				settings.tunnelUDPPort = &value
+			}
 		case "max_connections":
 			if err := boundedSetting(value, 16, 4096, &settings.maxConnections); err != nil {
 				return sidecarSettings{}, err
@@ -90,7 +100,24 @@ func parseSidecarSettings(input []byte) (sidecarSettings, error) {
 	if len(settings.token) == 0 {
 		return sidecarSettings{}, errors.New("sidecar settings must contain a token")
 	}
+	if (settings.forwardedPort == 0) != (settings.tcpPort() == 0) {
+		return sidecarSettings{}, errors.New("public TCP port and tunnel TCP port must both be enabled or disabled")
+	}
 	return settings, nil
+}
+
+func (settings sidecarSettings) tcpPort() uint16 {
+	if settings.tunnelTCPPort != nil {
+		return *settings.tunnelTCPPort
+	}
+	return settings.forwardedPort
+}
+
+func (settings sidecarSettings) udpPort() uint16 {
+	if settings.tunnelUDPPort != nil {
+		return *settings.tunnelUDPPort
+	}
+	return settings.forwardedPort
 }
 
 func boundedSetting(value string, minimum, maximum int, output *int) error {

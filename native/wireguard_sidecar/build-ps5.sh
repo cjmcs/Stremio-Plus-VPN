@@ -5,6 +5,11 @@ script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_root="$(cd -- "$script_dir/../.." && pwd)"
 : "${PS5_PAYLOAD_SDK:?Set PS5_PAYLOAD_SDK to the PS5 Payload SDK directory}"
 : "${PS5_GO_ROOT:?Set PS5_GO_ROOT to the patched Go root for PS5}"
+mode="${MODE:-sidecar}"
+case "$mode" in
+    sidecar|diagnostic) ;;
+    *) echo "MODE must be sidecar or diagnostic" >&2; exit 2 ;;
+esac
 
 if [[ ! -x "$PS5_GO_ROOT/bin/go" || ! -x "$PS5_PAYLOAD_SDK/bin/prospero-clang" ]]; then
     echo "PS5_GO_ROOT or PS5_PAYLOAD_SDK is incomplete" >&2
@@ -13,7 +18,7 @@ fi
 
 build_dir="$repo_root/build/wireguard-sidecar"
 launcher_dir="$build_dir/ps5-tailscale"
-output="${OUTPUT:-$script_dir/wireguard-sidecar.elf}"
+output="${OUTPUT:-$script_dir/wireguard-$mode.elf}"
 mkdir -p -- "$build_dir" "$(dirname -- "$output")"
 rm -rf -- "$launcher_dir"
 mkdir -p -- "$launcher_dir"
@@ -36,13 +41,13 @@ patch -d "$launcher_dir" -p1 --forward < "$script_dir/launcher.patch"
 if [[ -d $repo_root/.deps/go-modules/download ]]; then
     export GOPROXY="file://$repo_root/.deps/go-modules/download"
 fi
-go_bin="$build_dir/wireguard-sidecar.bin"
+go_bin="$build_dir/wireguard-$mode.bin"
 (
     cd -- "$script_dir"
     GOROOT="$PS5_GO_ROOT" GOOS=freebsd GOARCH=amd64 CGO_ENABLED=0 \
         GOTOOLCHAIN=local GOFLAGS= \
         "$PS5_GO_ROOT/bin/go" build -mod=readonly -buildmode=pie -trimpath \
-        -ldflags='-s -w' -o "$go_bin" .
+        -ldflags="-s -w -X main.buildMode=$mode" -o "$go_bin" .
 )
 
 temporary_output="$output.tmp.$$"
@@ -50,7 +55,7 @@ trap 'rm -f -- "$temporary_output"' EXIT
 "$PS5_PAYLOAD_SDK/bin/prospero-clang" -O2 -Wall \
     -I"$launcher_dir/launcher" \
     "-DGO_IMAGE=\"$go_bin\"" \
-    '-DPROCESS_NAME="wireguard-sidecar.elf"' \
+    "-DPROCESS_NAME=\"wireguard-$mode.elf\"" \
     '-DGO_MAXPROCS="2"' \
     -o "$temporary_output" \
     "$launcher_dir/launcher/main.c" \

@@ -1,182 +1,196 @@
-# WireGuard sidecar
+# Native WireGuard sidecar
 
-This standalone Go process reads `/data/Stremio/wg.conf` on startup, creates
-an in-memory userspace WireGuard tunnel, and exposes a loopback-only health
-API and SOCKS5 proxy. The title does not upload or transmit the WireGuard
-configuration to the sidecar. The config file stays on the console and is
-never written or included in logs by this process.
+The PS5 app launches `wireguard-sidecar.elf` through local elfldr (port 9021).
+It uses one WireGuard userspace IP stack; application traffic never uses the
+sidecar's host resolver. Its physical traffic is encrypted WireGuard UDP to
+the numeric peer endpoint.
 
-The config parser is a private copy of the parser in
-`native/wireguard_probe/config.go`: the probe is a separate `main` package and
-cannot be imported. It accepts one `[Interface]` and one `[Peer]`, numeric
-`DNS`, and requires the normal address, key, endpoint, and `AllowedIPs`
-settings. Only `AllowedIPs` with the IPv4 default route `0.0.0.0/0` are
-accepted for proxy use; split-tunnel configs are rejected with
-`split-tunnel configs unsupported`. An IPv4 interface address and IPv4 DNS
-server are also required. The config must be a regular file, not a symlink,
-have no group/world permissions (for example, mode `0600`), and be no larger
-than 64 KiB. Input and key buffers are cleared when possible, but Go and
-WireGuard may keep copies; guaranteed secure erasure is not possible.
+## Configuration and startup
 
-The sidecar sends encrypted WireGuard packets to the configured peer outside
-the tunnel. Its pinned WireGuard bind accepts a numeric IP endpoint, not a
-hostname; configure a numeric IPv4 endpoint to avoid a bootstrap DNS lookup.
-The sidecar's configured DNS servers are used inside the tunnel for proxied
-destination names.
+1. Copy your standard configuration to `/data/Stremio/wg.conf` with mode
+   `0600`, then enable **WireGuard VPN** and restart the app.
+2. Use one `[Interface]` and one `[Peer]`. The parser supports `PrivateKey`,
+   `Address`, `DNS`, `MTU`, `PublicKey`, `PresharedKey`, `Endpoint`,
+   `AllowedIPs` and `PersistentKeepalive`. It requires an IPv4 address and
+   numeric IPv4 DNS server, and complete `AllowedIPs` coverage for IPv4 and
+   for IPv6 if configured. This can be a default route (`0.0.0.0/0` or `::/0`)
+   or a set of prefixes with no gaps, such as `0.0.0.0/1, 128.0.0.0/1`.
+   Application destinations are IPv4 only. Endpoint hostnames and scripts
+   are rejected. Obtain a numeric endpoint separately before importing.
+3. If the provider forwards TCP, set **VPN public TCP port** to the advertised
+   provider port. If the provider translates it, set **VPN tunnel TCP port**
+   to the destination port on your WireGuard address. For UDP, set **VPN
+   tunnel UDP port** to the destination of the provider's UDP mapping; the
+   public UDP port lives in the provider's configuration and is not advertised
+   by Stremio. Settings from older versions use the same port for both
+   listeners. For outgoing-only use, set the public TCP port and tunnel UDP
+   port to zero. Restart after changes. No UPnP is used in VPN mode.
 
-## API and proxy
+Four numbers are distinct and need not match: the provider's **public
+forwarded port** (the only one Stremio advertises), your **WireGuard
+address**, the **tunnel-side TCP/UDP listener ports** on that address that
+the provider's mapping targets, and the loopback **IPC endpoints** below.
+Trackers (HTTP and UDP announces), the DHT (`announce_peer`) and the BEP 10
+extension handshake (`p`) advertise the public port only while the
+tunnel-side TCP handoff is ready and the VPN is healthy; otherwise they send
+port 0 or only search. No address (`ip=`, `yourip`) is published. This does
+not verify public reachability.
 
-Defaults are:
+Torrent networking in VPN mode: TCP peers (outgoing through `CONNECT`,
+incoming through the tunnel listener with the remote address and port kept),
+HTTP/HTTPS and UDP tracker announce and scrape, DHT bootstrap (names resolved
+through tunnel DNS), queries, responses and incoming queries on one stable
+tunnel-side UDP port, magnet metadata from peers, peer exchange, HTTP web
+seeds (`ws=` in magnets, `webseed:` sources), uploads and downloads. uTP,
+local peer discovery, UPnP and NAT-PMP/PCP are not used in VPN mode, and
+nothing falls back to a direct path. On tunnel loss the engine drops
+protected connections, the listener, DHT and UDP associations and stops
+announcing, keeping verified pieces, partial files and the queue; when the
+tunnel returns it reconnects, reannounces and resumes through the new route.
+The engine serves only verified pieces that are still in its rolling cache,
+not evicted pieces or arbitrary files on the console.
 
-- Health and stop API: `http://127.0.0.1:9023`
-- SOCKS5: `socks5h://127.0.0.1:9022`
-- Config: `/data/Stremio/wg.conf`
+Port mappings are static settings today. A provider integration that
+allocates or renews ports calls `vpn::set_port_mapping(public, tcp, udp)`
+(`src/vpn.h`): it invalidates every route for the old mapping, rewrites the
+sidecar settings and restarts the sidecar, and nothing is announced until a
+sidecar reporting the new mapping is healthy. Outgoing-only use needs no
+provider API.
 
-`GET /health`, `GET /resolve?host=<hostname>`, and `POST /stop` are provided.
-There is deliberately no configuration-upload endpoint. `/resolve` accepts a
-valid hostname and returns IPv4 addresses obtained using the configured DNS
-through the active WireGuard network stack; unavailable tunnel DNS fails with
-an error rather than falling back to the title's resolver. Health returns
-exactly three fields:
-`tunnel` is `"up"` only when the device is configured and its last handshake
-is no more than 180 seconds old; otherwise it is `"down"`. `handshake_age_s`
-is the age in whole seconds rounded up (`-1` means no completed handshake
-yet), and `connections` counts active SOCKS5 TCP control connections. Before
-configuration, for example, it returns
-`{"tunnel":"down","handshake_age_s":-1,"connections":0}`. `POST /stop`
-responds `204` and gracefully closes the proxy, tunnel, and process.
-`SIGINT` and `SIGTERM` do the same.
+Do not share configurations, private keys, or the generated
+`/data/Stremio/wg-sidecar.conf`. The latter contains a local authentication
+token for the loopback API (`127.0.0.1:9023`) and SOCKS5 listener
+(`127.0.0.1:9022`). The API requires a bearer token for `/health`, `/stats`,
+`/resolve` and `/stop`. The SOCKS5 listener uses RFC 1929 authentication,
+`CONNECT` for TCP, `BIND` for incoming TCP and `UDP ASSOCIATE` for UDP.
+The native UDP client binds its local datagram port before association and
+registers that port over the authenticated control connection.
 
-The sidecar exits nonzero before opening its API if the local config cannot be
-opened securely, is invalid, or cannot start the WireGuard device.
+The supervisor requires the expected service, version, protocol and listener,
+a fresh handshake (within 180 seconds), and a recent tunneled DNS reply
+(within 90 seconds). A change of tunnel or sidecar instance invalidates old
+routes. Mode changes require a restart; losing readiness does not select
+direct networking.
 
-The SOCKS5 endpoint supports IPv4 TCP `CONNECT` and IPv4 UDP `ASSOCIATE`.
-Destination hostnames are resolved with the configured DNS through the tunnel.
-UDP associations are tied to their TCP control connection, restricted to a
-loopback client, and bounded to 16 live destination flows with five-second
-response timeouts. UDP trackers and outgoing DHT datagrams use this path when
-VPN mode is active. DHT bootstrap names are resolved through `/resolve`; a
-failed lookup or association does not use direct DNS or UDP. IPv6 destinations
-remain unsupported. Incoming peers, UPnP, and other UDP paths remain disabled
-in VPN mode. TCP streams close after two minutes without activity. The proxy is
-limited to 64 simultaneous clients and must remain loopback-only.
+## Build and evidence
 
-To avoid a health-check bootstrap deadlock, the sidecar immediately performs
-a bounded five-second `example.com` DNS lookup through the configured tunnel
-after startup. It retries every ten seconds while the peer has no handshake
-or its last handshake is at least 120 seconds old, ahead of the 180-second
-health threshold. DNS results and configuration
-values are not logged. The health API reports age derived from actual
-WireGuard handshake timestamps, not merely success of the lookup. Its
-`proxy_listen` field reports the actual SOCKS listener address. `GET /stats`
-reports connection counts and proxy payload bytes: `bytes_in` is received from
-clients and `bytes_out` is sent to clients. Counters reset when the sidecar
-restarts and do not include protocol overhead.
-Generic `wireguard-sidecar: stage=...` markers aid startup/shutdown diagnosis;
-listener addresses, config values, and keys are not logged. Device shutdown is
-bounded to five seconds.
-A recent handshake alone does not establish that every application network
-path is protected; playback must remain disabled until the title's isolation
-and its native build have been verified.
-The title's console curl resolver rejects hostname lookups while VPN mode is
-effective, but this is not an outbound network boundary. Other DNS and socket
-APIs, native services such as `sceHttp`, operations already in flight, shared
-modules, and separate payloads are not covered by this check. Linker wrappers
-alone cannot intercept calls made inside shared modules or direct syscalls.
-Remote redirects cannot select the title's direct loopback exception, but
-other destinations still go through the tunnel and can reach services
-accessible there. Redirect filtering is not a general SSRF boundary.
+See [BUILDING.md](../../BUILDING.md) for host prerequisites and archived
+inputs. The pinned sidecar inputs are patched Go 1.27.1 (source and patch in
+`source-archives/go/`), WireGuard Go `b3bc704ef0ee` (exact version and
+checksums in `go.mod` and `go.sum`), PS5 Payload SDK 0.42, LLVM 18 tooling and
+the `holdmysocks/ps5-tailscale` launcher at `872a4e9e` (checksum and local
+patch in `build-ps5.sh`). The project reuses the launcher and its Go port,
+not Tailscale. This toolchain choice is not a firmware compatibility claim.
 
-### Isolation audit status
+| Validation level | How to identify it |
+| --- | --- |
+| Host-tested | `go test -race ./...` here, `python3 tests/run_net_transport_tests.py --wireguard` and `python3 tests/run_torrent_wireguard_tests.py --dht-source DIR/dht` from the repository root. The integration tests use an actual WireGuard peer. |
+| Cross-compiled | The patched Go compiler emits the FreeBSD/amd64 PIE. This alone does not verify the PS5 ELF or runtime. |
+| PS5 build-verified | `BUILD_JOBS=4 ./build.sh ps5` links both launcher payloads with the SDK and builds the packaged app. |
+| PS5 hardware-tested | Complete the console procedure below and record the firmware, build SHA, result, and packet-capture observations. |
 
-No complete outbound deny mechanism has been established for the PS5 title.
-The title routes its HTTP transfers, outgoing torrent TCP peers, outgoing UDP
-tracker announces, and outgoing DHT traffic through the sidecar in VPN mode.
-The torrent listener and UPnP remain disabled. The loader, download writer and
-filesystem elevation clients use direct local connections. The optional
-diagnostics server listens on all IPv4 interfaces and is disabled in VPN mode.
-
-These controls cover instrumented application paths, not every native or
-shared-module network operation.
-
-VLC's compiled plugin list also contains network access and adaptive media
-modules, and the PS5 HTTP module uses platform networking. Its compatibility
-archive includes a resolver capable of direct UDP DNS; whether that object is
-selected in a particular native link must be verified from the built binary.
-The compatibility resolver now refuses VPN-mode hostname lookups and direct
-DNS attempts.
-The native link supplies `console_curl.o`, which defines `getaddrinfo`;
-`vlc_resolver.o` is a member of `libps5compat.a` with separately named
-`vlcps5_getaddrinfo` symbols. `resolv_stub.o` is in `libresolv.a` and its
-resolver calls fail. Archive membership alone does not establish which
-members were selected in the final title.
-The custom HTTP plugin's priority and the curl DNS guard do not contain all
-of these paths. VPN-mode VLC playback remains blocked until all nested inputs
-and fallback paths are contained and a native build and console traffic
-observation verify the result.
-
-The VPN preference takes effect on restart. Routing-generation and health
-checks stop instrumented transfers, including DHT, when tunnel health changes,
-but do not prove that untracked sockets or operations in shared modules have
-stopped. The sidecar's encrypted packets to the numeric WireGuard peer
-necessarily travel outside the tunnel. IPv6 remains unsupported. This routing
-implementation has host-test coverage only; PS5-native build, sidecar runtime,
-and traffic-path verification remain necessary before claiming native
-compatibility.
-
-### Backlog: broader sidecar coverage
-
-The following are required extensions of the WireGuard solution, not currently
-supported VPN-mode features:
-
-- Design incoming torrent-peer support around the sidecar's tunnel and
-  reachable endpoint/port-forward requirements; current SOCKS5 TCP and UDP
-  associations are outbound-only and do not provide an inbound listener.
-- Route VLC playback and every nested network input through the sidecar without
-  direct DNS or socket fallbacks. VLC playback remains blocked in VPN mode.
-- Invalidate active connections and reject new traffic when tunnel health or
-  routing generation changes.
-- Improve VPN status reporting with handshake age, proxy readiness and useful
-  failure reasons; add coverage for recovery after sidecar restarts.
-- Add focused host tests for each transport, then verify the native build and
-  traffic paths on PS5 before claiming complete VPN coverage.
-
-The sidecar includes an experimental, dormant IPv4 netstack TCP listener with
-bounded sessions and tunnel-cancellation tests. It has no production caller,
-authenticated app handoff, provider mapping or readiness signal; it does not
-enable or advertise incoming peers. A provider-forwarded public TCP port and
-its tunnel-side mapping must be supplied and verified before enabling it.
-The host FFmpeg networking tests exercise nested media requests, but the
-native VLC playback block remains in place. These tests are not a PS5 network
-boundary or evidence that all media inputs are contained.
-
-Repository Issues are disabled, so this backlog is recorded here until an
-issue tracker is available.
-
-## Host checks
-
-From this directory:
+`bash tools/restore-deps.sh` restores pinned inputs and bootstraps Go.
+The native build produces `wireguard-sidecar.elf` and
+`wireguard-diagnostic.elf` under its build directory; only the production
+sidecar ships in the app. To build only the diagnostic after restoring the
+toolchain:
 
 ```sh
-go test ./...
-go vet ./...
-go build -o wireguard-sidecar .
+source tools/toolchain-env.sh
+MODE=diagnostic OUTPUT="$PWD/build/wireguard-diagnostic.elf" \
+  bash native/wireguard_sidecar/build-ps5.sh
 ```
 
-These checks validate host behavior only; they do not establish PS5 runtime
-compatibility, successful provider connectivity, or console network behavior.
+## Controlled firmware 13.60 test
 
-## PS5 build and launch
+On a test machine, with `$SERVER_IPV4` set to its numeric LAN address and
+UDP 51820 reachable from the console:
 
-`build-ps5.sh` produces `wireguard-sidecar.elf` using the PS5 Payload SDK and
-patched Go toolchain. Set `PS5_PAYLOAD_SDK` and `PS5_GO_ROOT`; the launcher
-sources are fetched at a pinned revision and SHA-256 verified. Build output and
-launcher sources stay under the repository's `build/wireguard-sidecar`
-directory.
+```sh
+cd native/wireguard_sidecar
+go build -mod=readonly -o ../../build/wg-test-server ./cmd/wg-test-server
+umask 077
+../../build/wg-test-server -init "$PWD/test-state" -endpoint "$SERVER_IPV4"
+../../build/wg-test-server -state "$PWD/test-state/server.state"
+```
 
-The native app may stream this ELF to the local loader on port 9021. The loaded
-process remains resident to serve health/proxy requests and reads
-`/data/Stremio/wg.conf` itself at startup. Place the config on the console
-before launch. The sidecar does not supervise itself or rewrite the config.
-On-device loader behavior, firmware compatibility, graceful loader teardown,
-WireGuard provider handshake, and torrent behavior require console validation.
+1. Quit Stremio. Copy `test-state/ps5/{wg.conf,target.conf}` into
+   `/data/Stremio/wg-diagnostic/` on the console; keep them private.
+2. Send `wireguard-diagnostic.elf` to the console's supported elfldr on
+   TCP 9021. Wait for `/data/Stremio/wg-diagnostic/report.json`. The report
+   covers handshake, DNS, TCP and UDP in both directions, concurrent
+   connections, throughput, memory, interruption/recovery, and shutdown.
+   A report containing a failed step is not a hardware pass.
+3. For the packaged app, switch to a controlled WireGuard peer with internet
+   egress and a forwarded port. Exercise a legal test torrent (TCP peer,
+   HTTP and UDP tracker announce and scrape, DHT, a magnet with a `ws=` web
+   seed), HTTPS catalog and media, and downloads. From a machine outside
+   the VPN, connect a BitTorrent client to the provider's public IP and
+   forwarded port; confirm it downloads from the console and that the app
+   sees that machine's public address. Repeat with a provider or
+   configuration without port forwarding (outgoing-only). Confirm
+   traffic with captures at both endpoints; verify remote peer addresses and
+   ports and record whether the provider actually forwards TCP and UDP.
+4. Interrupt the endpoint during those transfers. Verify the app blocks,
+   no direct DNS or application TCP/UDP escapes, and recovery opens new
+   connections only through WireGuard. Confirm VPN-off and offline behavior
+   separately and verify unrelated console applications remain unaffected.
+
+The controlled diagnostic server is a test fixture, not a production
+dependency. Use freely distributable media. Socket wrappers and the
+restricted VLC profile are defense in depth, not proof of title-wide
+isolation: shared modules, platform services and other unchecked paths
+require console traffic observation. Unrestricted VLC playback remains
+blocked in VPN mode. No firmware 13.60 hardware results are implied by
+a passing host diagnostic.
+
+## Torrent end-to-end test (host)
+
+`python3 tests/run_torrent_wireguard_tests.py --dht-source DIR/dht` (upstream
+[jech/dht](https://github.com/jech/dht) `dht.c` and `dht.h`, the library the
+PS5 build links) builds `tests/test_torrent_wireguard.cpp` against the real
+engine, transport, VPN supervisor and HTTP client and runs
+`torrent_e2e_test.go`. A controlled provider (a userspace WireGuard peer)
+hosts the whole swarm inside the tunnel: an HTTP tracker with scrape, a UDP
+tracker, eight DHT nodes answering the bootstrap names, four seeders (each
+found only through one of HTTP tracker, UDP tracker, DHT and PEX) that
+serve metadata and pieces, and a web seed. The provider owns a public
+address (`198.18.0.7`). Its gateway accepts connections on a loopback
+"public" endpoint outside the tunnel and re-originates them from that
+address, keeping the source port, to the client's tunnel-side ports, as
+provider DNAT does. The scenarios:
+
+- **forwarded**: magnet to metadata, playback with a seek, full download;
+  an external peer connects through the public port and downloads 2 MiB
+  from the engine, which must see it as `198.18.0.7` with its port; an
+  external DHT ping through the public UDP port; the tunnel is cut during
+  a throttled transfer (the engine must drop its connections and listener,
+  stop advertising and contact nothing) and restored (the transfer resumes
+  and earlier pieces are still cached); the provider mapping then changes,
+  the old tunnel-side listener must be gone, and an external peer reaches
+  the engine on the new public port.
+- **outgoing**: no forwarding; nothing listens in the tunnel, announces
+  carry port 0, the DHT only searches, and everything else still works.
+- **direct**: the same workload with the VPN off, as the baseline.
+
+Every swarm service must only ever see the client's tunnel address. The
+native process runs under `tests/egress_audit.c` (LD_PRELOAD), which
+refuses and records any non-loopback connect or send and any system DNS
+lookup; any record fails the test. Results (throughput, time to first byte,
+seek, CPU, memory, peers, UDP loss, interruption detection and resume) go to
+`build/tests/torrent-wireguard/report.json`. They are loopback host numbers
+comparing VPN-on with VPN-off on one machine, not console or provider
+measurements; RSS includes the harness's own read buffers.
+
+The kernel variant below is optional. It cannot run where the host forbids
+TUN or veth egress (for example sandboxes with an eBPF egress firewall),
+which is why the userspace gateway exists.
+
+For the native torrent ingress regression on Linux, run
+`python3 tests/run_net_transport_tests.py --provider` from the repository root.
+It needs user/network namespaces, `/dev/net/tun`, `ip`, `nft`, and permission
+to send through the TUN inside the namespace. The fixture gives the torrent
+peer a separate network namespace outside WireGuard, forwards TCP
+`198.18.0.1:51413` to `10.99.0.2:51414` with DNAT, and checks the peer's
+source address and uploaded bytes. These are isolated test addresses, not
+evidence of reachability through a commercial provider or on PS5 hardware.

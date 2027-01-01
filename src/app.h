@@ -152,6 +152,9 @@ struct Settings {
 	bool hdr_output = true;           // HDR10 scan-out while an HDR video plays (PS5)
 	bool diagnostics_server = false;  // HTTP log server on port 9029, for testing from a computer
 	bool vpn_enabled = false;        // fail-closed routing through the local WireGuard sidecar
+	int vpn_forwarded_port = 0;      // provider-forwarded public TCP port; zero disables inbound TCP
+	int vpn_tunnel_tcp_port = 0;     // zero uses the public TCP port
+	int vpn_tunnel_udp_port = -1;    // -1 uses the public TCP port; zero disables UDP forwarding
 	int date_components = 15;  // Weekday, day, month, year; zero hides the date.
 	std::string date_format = "short";
 	bool controller_ambient_light = true;

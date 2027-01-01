@@ -54,6 +54,8 @@ func (a *api) serveHTTP(w http.ResponseWriter, r *http.Request) {
 		status.Instance = a.instance
 		status.ProxyListen = a.proxyListen
 		status.InboundPort = a.settings.forwardedPort
+		status.TunnelTCPPort = a.settings.tcpPort()
+		status.TunnelUDPPort = a.settings.udpPort()
 		writeJSON(w, http.StatusOK, status)
 	case r.URL.Path == "/resolve" && r.Method == http.MethodGet:
 		host := r.URL.Query().Get("host")
@@ -256,6 +258,8 @@ func main() {
 	select {
 	case <-signalCh:
 	case <-instance.api.stop:
+	case <-instance.proxyEnd:
+		stage("SOCKS listener stopped")
 	case err := <-instance.apiErr:
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			fmt.Fprintln(os.Stderr, "wireguard-sidecar: server stopped")

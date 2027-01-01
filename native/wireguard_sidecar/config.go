@@ -238,13 +238,8 @@ func (config *tunnelConfig) clearSecrets() {
 // internet traffic through the peer. Split tunnels are rejected rather than
 // letting part of Stremio's traffic fall outside the VPN.
 func validateRouting(config tunnelConfig) error {
-	var v4Default, v6Default, v4Address, v6Address bool
-	for _, prefix := range config.peer.allowedIPs {
-		if prefix.Bits() == 0 {
-			v4Default = v4Default || prefix.Addr().Is4()
-			v6Default = v6Default || prefix.Addr().Is6()
-		}
-	}
+	v4Default, v6Default := fullRoutes(config.peer.allowedIPs)
+	var v4Address, v6Address bool
 	for _, prefix := range config.addresses {
 		v4Address = v4Address || prefix.Addr().Is4()
 		v6Address = v6Address || prefix.Addr().Is6()
@@ -256,11 +251,11 @@ func validateRouting(config tunnelConfig) error {
 		return errors.New("IPv4 address and DNS required")
 	}
 	if v6Address && !v6Default {
-		return errors.New("IPv6 address requires AllowedIPs ::/0")
+		return errors.New("IPv6 address requires full IPv6 AllowedIPs coverage")
 	}
 	for _, server := range config.dns {
 		if server.Is6() && !v6Default {
-			return errors.New("IPv6 DNS requires AllowedIPs ::/0")
+			return errors.New("IPv6 DNS requires full IPv6 AllowedIPs coverage")
 		}
 	}
 	return nil
@@ -275,11 +270,25 @@ func hasIPv4DNS(config tunnelConfig) bool {
 	return false
 }
 
-func routesProxyTraffic(config tunnelConfig) bool {
-	for _, prefix := range config.peer.allowedIPs {
-		if prefix.Addr().Is4() && prefix.Bits() == 0 {
-			return true
+func fullRoutes(prefixes []netip.Prefix) (ipv4, ipv6 bool) {
+	covered := make(map[netip.Prefix]bool, len(prefixes))
+	children := make(map[netip.Prefix]uint8)
+	for _, prefix := range prefixes {
+		prefix = prefix.Masked()
+		for !covered[prefix] {
+			covered[prefix] = true
+			if prefix.Bits() == 0 {
+				ipv4 = ipv4 || prefix.Addr().Is4()
+				ipv6 = ipv6 || prefix.Addr().Is6()
+				break
+			}
+			// Distinct covered siblings together cover their entire parent.
+			prefix = netip.PrefixFrom(prefix.Addr(), prefix.Bits()-1).Masked()
+			children[prefix]++
+			if children[prefix] != 2 {
+				break
+			}
 		}
 	}
-	return false
+	return ipv4, ipv6
 }

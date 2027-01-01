@@ -34,7 +34,7 @@ def main():
                '-pthread', '-fsanitize=address,undefined', '-fno-omit-frame-pointer',
                '-DBT_ENGINE_SOURCE="' + str(engine) + '"', '-I' + str(engine.parent.parent),
                '-I' + str(root / 'src'), '-I' + str(root / 'third_party'), str(test),
-               str(root / 'src/torrent/bencode.cpp'), str(root / 'src/http.cpp'), str(root / 'src/util.cpp'),
+               str(root / 'src/torrent/bencode.cpp'), str(root / 'src/http.cpp'), str(root / 'src/net_transport.cpp'), str(root / 'src/util.cpp'),
                '-Wl,--wrap=connect', '-Wl,--wrap=getaddrinfo', '-Wl,--wrap=fwrite', '-Wl,--wrap=pwrite',
                *flags, '-o', str(binary)]
         for symbol, marker in [('BT_ASYNC_DISK_WORKER', 'start_disk_worker_locked'),

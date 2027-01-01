@@ -62,7 +62,14 @@ bool App::init(const std::string& base_dir, const std::string& data_dir, bool of
 
 	system_ui_language_ = platform_ui_language();
 	load_settings();
-	vpn::configure(!offline_ && settings_.vpn_enabled, data_dir_, base_dir_);
+#ifdef PLATFORM_PS5_NATIVE
+	const std::string wireguard_dir = "/data/Stremio";
+#else
+	const std::string& wireguard_dir = data_dir_;
+#endif
+	vpn::configure(!offline_ && settings_.vpn_enabled, wireguard_dir, base_dir_, true,
+	               static_cast<uint16_t>(settings_.vpn_forwarded_port),
+	               static_cast<uint16_t>(settings_.vpn_tunnel_tcp_port), settings_.vpn_tunnel_udp_port);
 	load_progress();
 	// Keep the old download directory in the inventory when selecting another
 	// volume. The registry in appdata records every previously used directory.
@@ -200,6 +207,15 @@ void App::load_settings() {
         settings_.hdr_output = jbool(j, "hdr_output", true);
         settings_.diagnostics_server = jbool(j, "diagnostics_server", false);
         settings_.vpn_enabled = jbool(j, "vpn_enabled", false);
+        const auto vpn_port = [&](const char* name, int fallback) {
+            const json& port = jobj(j, name);
+            if (port.is_number_unsigned()) return int(std::min<uint64_t>(port.get<uint64_t>(), 65535));
+            if (port.is_number_integer()) return int(std::clamp<int64_t>(port.get<int64_t>(), fallback, 65535));
+            return fallback;
+        };
+        settings_.vpn_forwarded_port = vpn_port("vpn_forwarded_port", 0);
+        settings_.vpn_tunnel_tcp_port = vpn_port("vpn_tunnel_tcp_port", 0);
+        settings_.vpn_tunnel_udp_port = vpn_port("vpn_tunnel_udp_port", -1);
 
 		const json& ex = jobj(j, "extra_addons");
 		if (ex.is_array())
@@ -282,7 +298,8 @@ void App::flush_settings(bool synchronous) {
         {"date_format", settings_.date_format}, {"date_components", settings_.date_components},
         {"controller_ambient_light", settings_.controller_ambient_light},
         {"hdr_output", settings_.hdr_output}, {"diagnostics_server", settings_.diagnostics_server},
-        {"vpn_enabled", settings_.vpn_enabled},
+        {"vpn_enabled", settings_.vpn_enabled}, {"vpn_forwarded_port", settings_.vpn_forwarded_port},
+        {"vpn_tunnel_tcp_port", settings_.vpn_tunnel_tcp_port}, {"vpn_tunnel_udp_port", settings_.vpn_tunnel_udp_port},
         {"subtitle_offset_ms", settings_.subtitle_offset_ms},
         {"display_output_mode", display_output_preference_name(settings_.display_resolution)},
 		{"display_refresh", settings_.display_refresh},

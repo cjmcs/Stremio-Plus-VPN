@@ -124,7 +124,7 @@ def main():
         command = [os.environ.get("CXX", "g++"), "-std=c++17", "-O1", "-Wall", "-Wextra", "-Wpedantic", "-pthread",
                    "-I" + str(project / "src"), "-I" + str(project / "third_party"),
                    str(project / "tests/test_addon_protocol.cpp"), str(project / "src/stremio.cpp"),
-                   str(project / "src/http.cpp"), str(project / "src/util.cpp"), str(project / "tests/vpn_off_stub.cpp"), "-o", str(binary), *curl_flags]
+                   str(project / "src/http.cpp"), str(project / "src/net_transport.cpp"), str(project / "src/util.cpp"), str(project / "tests/vpn_off_stub.cpp"), "-o", str(binary), *curl_flags]
         subprocess.run(command, check=True)
         if args.no_http:
             subprocess.run([str(binary)], check=True)

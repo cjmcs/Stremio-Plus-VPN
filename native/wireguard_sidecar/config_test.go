@@ -22,8 +22,8 @@ func TestParseConfigAndDefaultRoute(t *testing.T) {
 		t.Fatalf("parseConfig() error: %v", err)
 	}
 	defer config.clearSecrets()
-	if !routesProxyTraffic(config) {
-		t.Fatal("expected IPv4 default route to enable proxy traffic")
+	if err := validateRouting(config); err != nil {
+		t.Fatalf("full routes rejected: %v", err)
 	}
 	if config.mtu != 1420 || len(config.dns) != 1 {
 		t.Fatalf("unexpected parsed config defaults: MTU %d, DNS entries %d", config.mtu, len(config.dns))
@@ -41,25 +41,26 @@ func TestParseConfigRejectsUnsupportedSettingWithoutEchoingInput(t *testing.T) {
 	}
 }
 
-func TestRoutesRequireDefaultRoute(t *testing.T) {
-	config, err := parseConfig(syntheticConfig("10.0.0.0/8"))
-	if err != nil {
-		t.Fatalf("parseConfig() error: %v", err)
-	}
-	defer config.clearSecrets()
-	if routesProxyTraffic(config) {
-		t.Fatal("expected a limited route not to enable proxy traffic")
-	}
-}
-
-func TestIPv6DefaultRouteIsRejected(t *testing.T) {
-	config, err := parseConfig(syntheticConfig("::/0"))
-	if err != nil {
-		t.Fatalf("parseConfig() error: %v", err)
-	}
-	defer config.clearSecrets()
-	if routesProxyTraffic(config) {
-		t.Fatal("expected IPv6-only default route to be rejected")
+func TestAllowedIPsMustCoverEntireAddressFamily(t *testing.T) {
+	for _, tc := range []struct {
+		name, allowedIPs string
+		valid            bool
+	}{
+		{"complete split IPv4", "0.0.0.0/1, 128.0.0.0/1", true},
+		{"complete mixed lengths", "192.0.0.0/2, 10.0.0.0/1, 128.0.0.0/2", true},
+		{"gap despite duplicates and overlap", "0.0.0.0/1, 10.0.0.0/1, 64.0.0.0/2, 128.0.0.0/2", false},
+		{"IPv6 only", "::/0", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config, err := parseConfig(syntheticConfig(tc.allowedIPs))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer config.clearSecrets()
+			if err := validateRouting(config); (err == nil) != tc.valid {
+				t.Fatalf("validateRouting() = %v, want valid=%t", err, tc.valid)
+			}
+		})
 	}
 }
 
@@ -99,11 +100,11 @@ func TestIPv6RoutingMustBeComplete(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := validateRouting(config); err == nil || !strings.Contains(err.Error(), "::/0") {
+	if err := validateRouting(config); err == nil || !strings.Contains(err.Error(), "full IPv6") {
 		t.Fatalf("IPv6 address without IPv6 default route: %v", err)
 	}
 	config.clearSecrets()
-	full := strings.Replace(dual, "AllowedIPs = 0.0.0.0/0", "AllowedIPs = 0.0.0.0/0, ::/0", 1)
+	full := strings.Replace(dual, "AllowedIPs = 0.0.0.0/0", "AllowedIPs = 0.0.0.0/0, ::/1, 8000::/1", 1)
 	if config, err = parseConfig([]byte(full)); err != nil {
 		t.Fatal(err)
 	}

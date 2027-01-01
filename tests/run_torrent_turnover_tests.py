@@ -59,7 +59,7 @@ def main():
                        '-I' + str(root / 'src'), '-I' + str(root / 'third_party'),
                        '-DENGINE_IMPLEMENTATION="' + str(engine) + '"',
                        str(root / 'tests/test_torrent_turnover.cpp'), str(root / 'src/torrent/bencode.cpp'),
-                       str(root / 'src/http.cpp'), str(root / 'src/util.cpp'),
+                       str(root / 'src/http.cpp'), str(root / 'src/net_transport.cpp'), str(root / 'src/util.cpp'),
                        '-Wl,--wrap=socket', '-Wl,--wrap=connect', '-Wl,--wrap=getaddrinfo',
                        *flags, '-o', str(executable)]
             if label == 'current':

@@ -173,7 +173,7 @@ int main() {
                         "http://127.0.0.1/movie"}) {
   MediaSelection selection;
   selection.input.options.url = url;
-  check(!selection.start_media(0) && selection.selected == 0 && selection.input.fatal,
+  check(!selection.start_media(0) && selection.selected == 0 && selection.failed,
         "VPN rejects every input before any VLC media selection, including disguised manifests");
   void* opened = reinterpret_cast<void*>(1);
   int64_t size = 99;
@@ -194,11 +194,10 @@ int main() {
        "VPN callback bypasses source read");
  vpn::ready = false;
  check(stremio_vlc_input_read(&denied_input, data, 4) == -1 &&
-       denied.failure().find("disconnected") != std::string::npos, "callback surfaces VPN disconnection");
+       denied.failure().find("restricted VLC build") != std::string::npos, "unrestricted callback stays blocked");
  MediaSelection disconnected;
  check(!disconnected.start_media(0) && disconnected.selected == 0 &&
-       disconnected.input.failure().find("disconnected") != std::string::npos,
-       "unhealthy VPN blocks media selection with a disconnection error");
+       disconnected.failed, "unrestricted VLC stays blocked when the VPN is disconnected");
  vpn::active = false; vpn::ready = true;
  MediaSelection stale_selection;
  ++vpn::generation;
@@ -293,8 +292,9 @@ selection = r'''
 struct MediaSelection {
  InputOwner input;
  bool stop_requested = false;
+ bool failed = false;
  unsigned selected = 0;
- void fail(const std::string&) {}
+ void fail(const std::string&) { failed = true; }
 ''' + start_guard + r'''
         ++selected;
         return true;

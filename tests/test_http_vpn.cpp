@@ -24,7 +24,18 @@ namespace vpn {
 bool enabled() { return active.load(); }
 bool healthy() { return ready.load(); }
 std::string proxy_url() { return proxy; }
+bool proxy_credentials(std::string& user, std::string& password) {
+	user = "stremio";
+	password = "fixture";
+	return healthy();
+}
+uint16_t forwarded_port() { return 0; }
+uint16_t tunnel_udp_port() { return 0; }
 uint64_t routing_generation() { return generation.load(); }
+bool resolve_ipv4(const std::string&, std::vector<std::string>& out) {
+	out.clear();
+	return false;
+}
 }
 
 namespace {

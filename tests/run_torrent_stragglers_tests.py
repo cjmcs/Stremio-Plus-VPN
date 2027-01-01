@@ -22,7 +22,7 @@ with tempfile.TemporaryDirectory(prefix='stremio-stragglers-') as temp:
                '-Wno-deprecated-declarations', '-Wno-unused-function', '-pthread', '-fsanitize=address,undefined',
                '-fno-omit-frame-pointer', '-I'+str(root/'src'), '-I'+str(root/'third_party'),
                '-DENGINE_IMPLEMENTATION="'+str(engine)+'"', str(root/'tests/test_torrent_stragglers.cpp'),
-               str(root/'src/torrent/bencode.cpp'), str(root/'src/http.cpp'), str(root/'src/util.cpp'),
+               str(root/'src/torrent/bencode.cpp'), str(root/'src/http.cpp'), str(root/'src/net_transport.cpp'), str(root/'src/util.cpp'),
                '-Wl,--wrap=socket', '-Wl,--wrap=connect', '-Wl,--wrap=getaddrinfo', *flags, '-o', str(exe)]
     subprocess.run(command, check=True, timeout=180)
     env = dict(os.environ, ASAN_OPTIONS='detect_leaks=0:abort_on_error=1', UBSAN_OPTIONS='halt_on_error=1')

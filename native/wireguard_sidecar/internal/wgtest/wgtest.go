@@ -23,11 +23,11 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cjmcs/stremio-plus-vpn/native/wireguard_sidecar/internal/netstack"
 	"golang.org/x/crypto/curve25519"
 	"golang.org/x/net/dns/dnsmessage"
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
-	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
 // Service ports on the server's tunnel address.
@@ -112,6 +112,9 @@ type Options struct {
 	ClientKey Key
 	MTU       int
 	Preshared string // optional base64 preshared key
+	// Additional addresses owned by the server's netstack, e.g. the public
+	// address a test provider gateway uses as the source of forwarded traffic.
+	ExtraAddresses []netip.Addr
 }
 
 // Server is a running controlled WireGuard peer.
@@ -119,14 +122,23 @@ type Server struct {
 	options  Options
 	device   *device.Device
 	services *Services
+	net      *netstack.Net
 	port     uint16
+}
+
+// Net is the server's userspace network stack (its tunnel side).
+func (server *Server) Net() *netstack.Net { return server.net }
+
+func (server *Server) ListenTCP(port uint16) (net.Listener, error) {
+	return server.services.network.ListenTCP(netip.AddrPortFrom(server.options.ServerIP, port))
 }
 
 func Start(options Options) (*Server, error) {
 	if options.MTU == 0 {
 		options.MTU = 1420
 	}
-	tunDevice, tunnelNet, err := netstack.CreateNetTUN([]netip.Addr{options.ServerIP}, nil, options.MTU)
+	addresses := append([]netip.Addr{options.ServerIP}, options.ExtraAddresses...)
+	tunDevice, tunnelNet, err := netstack.CreateNetTUN(addresses, nil, options.MTU)
 	if err != nil {
 		return nil, err
 	}
@@ -156,7 +168,7 @@ func Start(options Options) (*Server, error) {
 		wg.Close()
 		return nil, err
 	}
-	return &Server{options: options, device: wg, services: services, port: port}, nil
+	return &Server{options: options, device: wg, services: services, net: tunnelNet, port: port}, nil
 }
 
 func listenPort(wg *device.Device) (uint16, error) {

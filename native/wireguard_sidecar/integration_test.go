@@ -1,11 +1,20 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
+	"io"
 	"net"
 	"net/netip"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/cjmcs/stremio-plus-vpn/native/wireguard_sidecar/internal/wgtest"
 )
@@ -107,5 +116,169 @@ func TestSidecarRefusesStartWithoutValidInputs(t *testing.T) {
 	}
 	if _, err := loadSettings(t.TempDir() + "/missing"); err == nil {
 		t.Fatal("missing settings accepted")
+	}
+}
+
+func TestNativeTransportOverWireGuard(t *testing.T) {
+	runNativeWireGuard(t, true)
+}
+
+func TestNativeTorrentOutgoingOnly(t *testing.T) {
+	runNativeWireGuard(t, false)
+}
+
+func runNativeWireGuard(t *testing.T, forwarding bool) {
+	t.Helper()
+	binary := os.Getenv("STREMIO_NATIVE_WG_TEST")
+	if binary == "" || testing.Short() {
+		t.Skip("run tests/run_net_transport_tests.py --wireguard")
+	}
+	server, config := startTestPeer(t)
+	splitRoutes := bytes.Replace(config, []byte("AllowedIPs = 0.0.0.0/0"),
+		[]byte("AllowedIPs = 0.0.0.0/1, 128.0.0.0/1"), 1)
+	clear(config)
+	defer clear(splitRoutes)
+	active := &tunnel{}
+	if err := active.replace(splitRoutes); err != nil {
+		t.Fatal(err)
+	}
+	defer active.clear()
+	directory := t.TempDir()
+	settingsData := []byte("token=" + testToken + "\nforwarded_port=0\n")
+	if forwarding {
+		settingsData = []byte("token=" + testToken + "\nforwarded_port=51413\ntunnel_tcp_port=51414\ntunnel_udp_port=51415\n")
+	}
+	if err := os.WriteFile(filepath.Join(directory, "wg-sidecar.conf"), settingsData, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	settings, err := parseSidecarSettings(settingsData)
+	if err != nil {
+		t.Fatal(err)
+	}
+	instance, err := startSidecar(active, settings, defaultAPIAddress, defaultProxyAddress)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer instance.shutdown()
+	const torrentPort = 51417
+	seeder, err := server.ListenTCP(torrentPort)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer seeder.Close()
+	seederResult := make(chan error, 1)
+	go func() {
+		connection, err := seeder.Accept()
+		if err == nil {
+			defer connection.Close()
+			err = serveNativeTorrent(connection)
+			if err == nil {
+				err = os.WriteFile(filepath.Join(directory, "torrent-uploaded"), nil, 0o600)
+			}
+		}
+		seederResult <- err
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	command := exec.CommandContext(ctx, binary, directory)
+	command.Env = append(os.Environ(), "STREMIO_TEST_SEEDER_PORT="+strconv.Itoa(torrentPort))
+	if !forwarding {
+		command.Env = append(command.Env, "STREMIO_TEST_OUTGOING_ONLY=1")
+	}
+	if out, err := command.CombinedOutput(); err != nil {
+		t.Fatalf("native transport: %v\n%s", err, out)
+	}
+	if err := <-seederResult; err != nil {
+		t.Fatalf("torrent peer: %v", err)
+	}
+}
+
+func serveNativeTorrent(connection net.Conn) error {
+	connection.SetDeadline(time.Now().Add(15 * time.Second))
+	handshake := make([]byte, 68)
+	if _, err := io.ReadFull(connection, handshake); err != nil {
+		return err
+	}
+	if string(handshake[:20]) != "\x13BitTorrent protocol" {
+		return errors.New("invalid torrent handshake")
+	}
+	clear(handshake[20:28])
+	copy(handshake[48:], bytes.Repeat([]byte{'P'}, 20))
+	handshake = append(handshake, "\x00\x00\x00\x02\x05\x80\x00\x00\x00\x01\x01"...)
+	if _, err := connection.Write(handshake); err != nil {
+		return err
+	}
+	block := bytes.Repeat([]byte{'V'}, 16<<10)
+	read := func() ([]byte, error) {
+		var size [4]byte
+		if _, err := io.ReadFull(connection, size[:]); err != nil {
+			return nil, err
+		}
+		length := binary.BigEndian.Uint32(size[:])
+		if length > uint32(len(block)+9) {
+			return nil, errors.New("torrent message exceeds fixture limit")
+		}
+		payload := make([]byte, length)
+		_, err := io.ReadFull(connection, payload)
+		return payload, err
+	}
+	for {
+		message, err := read()
+		if err != nil {
+			return err
+		}
+		if len(message) != 13 || message[0] != 6 {
+			continue
+		}
+		length := binary.BigEndian.Uint32(message[9:])
+		if !bytes.Equal(message[1:9], make([]byte, 8)) || length != uint32(len(block)) {
+			return errors.New("unexpected torrent piece request")
+		}
+		response := binary.BigEndian.AppendUint32(nil, length+9)
+		response = append(response, 7)
+		response = append(response, message[1:9]...)
+		response = append(response, block...)
+		if _, err := connection.Write(response); err != nil {
+			return err
+		}
+		break
+	}
+	for {
+		message, err := read()
+		if err != nil {
+			return err
+		}
+		if len(message) == 5 && message[0] == 4 {
+			break // the downloader verified the piece
+		}
+	}
+	if _, err := connection.Write([]byte("\x00\x00\x00\x01\x02")); err != nil {
+		return err
+	}
+	for {
+		message, err := read()
+		if err != nil {
+			return err
+		}
+		if len(message) == 1 && message[0] == 1 {
+			break
+		}
+	}
+	request := binary.BigEndian.AppendUint32(nil, 13)
+	request = append(request, 6)
+	request = append(request, make([]byte, 8)...)
+	request = binary.BigEndian.AppendUint32(request, uint32(len(block)))
+	if _, err := connection.Write(request); err != nil {
+		return err
+	}
+	for {
+		message, err := read()
+		if err != nil {
+			return err
+		}
+		if len(message) == len(block)+9 && message[0] == 7 && bytes.Equal(message[1:9], make([]byte, 8)) &&
+			bytes.Equal(message[9:], block) {
+			return nil
+		}
 	}
 }

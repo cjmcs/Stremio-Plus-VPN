@@ -44,7 +44,7 @@ set(STREMIO_SOURCES
     src/app_downloads.cpp src/download_manager.cpp src/download_transfer.cpp src/download_text.cpp
     src/growing_file_stream.cpp
     src/artcache.cpp src/bidi.cpp src/http.cpp src/hwdec_ps5.cpp src/player.cpp src/player_yuv.cpp
-    src/netstream.cpp src/stremio.cpp src/stream_presentation.cpp src/subtitles.cpp src/tasks.cpp src/util.cpp src/vpn.cpp
+    src/net_transport.cpp src/netstream.cpp src/stremio.cpp src/stream_presentation.cpp src/subtitles.cpp src/tasks.cpp src/util.cpp src/vpn.cpp
     src/yuv_convert.cpp src/video_gl.cpp src/video_dovi.cpp src/hdr_out.cpp src/diag_server.cpp
     src/texture_cache.cpp src/diagnostics.cpp src/display_output.cpp
     src/torrent/bencode.cpp src/torrent/engine.cpp src/torrent/torrent_stream.cpp

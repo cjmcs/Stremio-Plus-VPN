@@ -63,7 +63,8 @@ type udpCounters struct {
 // serveSOCKS5UDP relays one SOCKS5 UDP association. requested is the
 // ASSOCIATE request address: 0.0.0.0:0 or the client's loopback endpoint
 // (RFC 1928), or 0.0.0.0:<forwarded port> to receive unsolicited datagrams
-// on the provider-forwarded port inside the tunnel.
+// on the provider-forwarded port inside the tunnel. The native client uses
+// 127.0.0.2:<client port> to request forwarding and pin its local endpoint.
 func serveSOCKS5UDP(ctx context.Context, control net.Conn, transport udpTransport, requestedHost string,
 	requestedPort uint16, forwardedPort uint16, counters udpCounters) {
 	controlIP := controlPeerIPv4(control)
@@ -83,6 +84,13 @@ func serveSOCKS5UDP(ctx context.Context, control net.Conn, transport udpTranspor
 	case requestedIP.IsUnspecified():
 	case requestedIP.IsLoopback() && requestedIP == *controlIP:
 		clientPort = requestedPort
+	case requestedIP == netip.AddrFrom4([4]byte{127, 0, 0, 2}) &&
+		*controlIP == netip.AddrFrom4([4]byte{127, 0, 0, 1}):
+		if forwardedPort == 0 || requestedPort == 0 {
+			_ = writeSOCKSReply(control, 2)
+			return
+		}
+		bindPort, clientPort = forwardedPort, requestedPort
 	default:
 		_ = writeSOCKSReply(control, 8)
 		return
@@ -109,6 +117,9 @@ func serveSOCKS5UDP(ctx context.Context, control net.Conn, transport udpTranspor
 		ctx: ctx, relay: relay, remote: remote, transport: transport,
 		controlIP: *controlIP, clientPort: clientPort, counters: counters,
 		resolved: make(map[string]resolvedHost),
+	}
+	if clientPort != 0 {
+		association.client.Store(net.UDPAddrFromAddrPort(netip.AddrPortFrom(*controlIP, clientPort)))
 	}
 	association.run(control)
 }

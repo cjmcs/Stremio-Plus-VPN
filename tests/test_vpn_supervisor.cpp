@@ -28,9 +28,11 @@ std::atomic<int> socket_guard_enabled{0};
 #endif
 std::mutex events_mutex;
 std::vector<std::string> events;
-std::string health_body = R"({"tunnel":"up","handshake_age_s":0,"proxy_listen":"127.0.0.1:9022"})";
+std::string health_body =
+    R"({"service":"stremio-wireguard-sidecar","version":"2.0.0","protocol":2,"instance":"test-instance","generation":1,"tunnel":"up","handshake_age_s":0,"dataplane_age_s":0,"inbound_port":0,"proxy_listen":"127.0.0.1:9022"})";
 std::string stats_body = R"({"bytes_in":0,"bytes_out":0})";
 std::string loader_bytes;
+std::string sidecar_token = "0123456789abcdef0123456789abcdef";
 
 void record(const std::string& event) {
 	std::lock_guard lock(events_mutex);
@@ -88,6 +90,8 @@ private:
 			record(request);
 			if (reachable.load()) {
 				std::string body;
+				const std::string authorization = "Authorization: Bearer " + sidecar_token;
+				const bool authenticated = request.find(authorization) != std::string::npos;
 				{
 					std::lock_guard lock(events_mutex);
 					body = request.find("GET /stats ") == 0 ? stats_body : health_body;
@@ -95,7 +99,9 @@ private:
 				if (request.find("GET /resolve?host=router.example ") == 0)
 					body = R"({"addresses":["8.8.8.8","1.1.1.1"]})";
 				if (request.find("POST /stop ") == 0) body = "{}";
-				const std::string response = "HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: " +
+				const std::string response = std::string(authenticated ? "HTTP/1.1 200 OK\r\n" :
+				    "HTTP/1.1 401 Unauthorized\r\n") +
+				    "Connection: close\r\nContent-Length: " +
 				    std::to_string(body.size()) + "\r\n\r\n" + body;
 				(void)send(client, response.data(), response.size(), MSG_NOSIGNAL);
 			}
@@ -161,6 +167,12 @@ int main() {
 	const std::string elf(128, 'E');
 	{ std::ofstream file(app + "/wireguard-sidecar.elf", std::ios::binary); file << elf; }
 	{ std::ofstream file(data + "/wireguard.conf"); file << "PRIVATE-CONFIG-SECRET"; }
+	{
+		std::ofstream file(data + "/wg-sidecar.conf");
+		file << "token=" << sidecar_token << "\nforwarded_port=0\nmax_connections=512\n";
+	}
+	std::filesystem::permissions(data + "/wg-sidecar.conf",
+	                             std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
 
 	vpn::configure(false, data, app, false);
 	assert(!vpn::enabled() && !vpn::healthy() && vpn::proxy_url().empty());
@@ -208,11 +220,34 @@ int main() {
 	assert(resolved.size() == 2 && resolved[0] == "8.8.8.8" && resolved[1] == "1.1.1.1");
 	assert(!vpn::resolve_ipv4("router.example/invalid", resolved) && resolved.empty());
 
+	const std::string initial_health = health_body;
+	const auto before_restart = vpn::routing_generation();
+	std::string restarted = initial_health;
+	restarted.replace(restarted.find("test-instance"), sizeof("test-instance") - 1, "new-instance");
+	set_health(restarted);
+	assert(vpn::ensure_sidecar_running() && vpn::routing_generation() > before_restart);
+
+	std::string wrong_version = initial_health;
+	wrong_version.replace(wrong_version.find("2.0.0"), 5, "1.0.0");
+	set_health(wrong_version);
+	assert(!vpn::ensure_sidecar_running() && vpn::state() == vpn::State::Blocked);
+	set_health(initial_health);
+	assert(vpn::ensure_sidecar_running());
+
+	std::string stale_data = initial_health;
+	const std::string dataplane_key = "\"dataplane_age_s\":";
+	stale_data.replace(stale_data.find(dataplane_key) + dataplane_key.size(), 1, "91");
+	set_health(stale_data);
+	std::thread data_waiter([] { assert(vpn::ensure_sidecar_running()); });
+	assert(wait_until([] { return vpn::state() == vpn::State::Reconnecting; }, 2s));
+	set_health(initial_health);
+	data_waiter.join();
+
 	// A mismatched proxy binding never makes the VPN healthy.
-	set_health(R"({"tunnel":"up","handshake_age_s":0,"proxy_listen":"0.0.0.0:9022"})");
+	set_health(R"({"service":"stremio-wireguard-sidecar","version":"2.0.0","protocol":2,"instance":"test-instance","generation":1,"tunnel":"up","handshake_age_s":0,"dataplane_age_s":0,"inbound_port":0,"proxy_listen":"0.0.0.0:9022"})");
 	assert(!vpn::ensure_sidecar_running());
 	assert(!vpn::healthy() && vpn::proxy_url().empty());
-	set_health(R"({"tunnel":"up","handshake_age_s":0,"proxy_listen":"127.0.0.1:9022"})");
+	set_health(R"({"service":"stremio-wireguard-sidecar","version":"2.0.0","protocol":2,"instance":"test-instance","generation":1,"tunnel":"up","handshake_age_s":0,"dataplane_age_s":0,"inbound_port":0,"proxy_listen":"127.0.0.1:9022"})");
 	assert(vpn::ensure_sidecar_running() && vpn::healthy());
 
 	// Reconfiguring invalidates in-flight work even when the preference is unchanged.
@@ -222,33 +257,33 @@ int main() {
 	assert(vpn::ensure_sidecar_running());
 
 	// A stale handshake must revoke readiness before the retry loop completes.
-	set_health(R"({"tunnel":"up","handshake_age_s":181,"proxy_listen":"127.0.0.1:9022"})");
+	set_health(R"({"service":"stremio-wireguard-sidecar","version":"2.0.0","protocol":2,"instance":"test-instance","generation":1,"tunnel":"up","handshake_age_s":181,"dataplane_age_s":0,"inbound_port":0,"proxy_listen":"127.0.0.1:9022"})");
 	const auto before_stale = vpn::routing_generation();
 	std::atomic<bool> ensure_result{false};
 	std::thread waiter([&] { ensure_result = vpn::ensure_sidecar_running(); });
 	assert(wait_until([] { return !vpn::healthy(); }, 2s));
 	assert(vpn::enabled() && vpn::proxy_url().empty());
 	assert(vpn::routing_generation() > before_stale);
-	set_health(R"({"tunnel":"up","handshake_age_s":180,"proxy_listen":"127.0.0.1:9022"})");
+	set_health(R"({"service":"stremio-wireguard-sidecar","version":"2.0.0","protocol":2,"instance":"test-instance","generation":1,"tunnel":"up","handshake_age_s":180,"dataplane_age_s":0,"inbound_port":0,"proxy_listen":"127.0.0.1:9022"})");
 	waiter.join();
 	assert(ensure_result && vpn::healthy());
 
 	// A fresh handshake cannot override a proxy binding that changes during polling.
-	set_health(R"({"tunnel":"up","handshake_age_s":181,"proxy_listen":"127.0.0.1:9022"})");
+	set_health(R"({"service":"stremio-wireguard-sidecar","version":"2.0.0","protocol":2,"instance":"test-instance","generation":1,"tunnel":"up","handshake_age_s":181,"dataplane_age_s":0,"inbound_port":0,"proxy_listen":"127.0.0.1:9022"})");
 	std::atomic<bool> proxy_recheck_result{true};
 	std::thread proxy_waiter([&] { proxy_recheck_result = vpn::ensure_sidecar_running(); });
 	assert(wait_until([] { return !vpn::healthy(); }, 2s));
-	set_health(R"({"tunnel":"up","handshake_age_s":0,"proxy_listen":"0.0.0.0:9022"})");
+	set_health(R"({"service":"stremio-wireguard-sidecar","version":"2.0.0","protocol":2,"instance":"test-instance","generation":1,"tunnel":"up","handshake_age_s":0,"dataplane_age_s":0,"inbound_port":0,"proxy_listen":"0.0.0.0:9022"})");
 	proxy_waiter.join();
 	assert(!proxy_recheck_result && !vpn::healthy());
-	set_health(R"({"tunnel":"up","handshake_age_s":0,"proxy_listen":"127.0.0.1:9022"})");
+	set_health(R"({"service":"stremio-wireguard-sidecar","version":"2.0.0","protocol":2,"instance":"test-instance","generation":1,"tunnel":"up","handshake_age_s":0,"dataplane_age_s":0,"inbound_port":0,"proxy_listen":"127.0.0.1:9022"})");
 	assert(vpn::ensure_sidecar_running() && vpn::healthy());
 
 	// Malformed responses cannot make the proxy ready.
-	set_health(R"({"tunnel":"up","handshake_age_s":"0","proxy_listen":"127.0.0.1:9022"})");
+	set_health(R"({"service":"stremio-wireguard-sidecar","version":"2.0.0","protocol":2,"instance":"test-instance","generation":1,"tunnel":"up","handshake_age_s":"0","dataplane_age_s":0,"inbound_port":0,"proxy_listen":"127.0.0.1:9022"})");
 	std::thread invalid_waiter([] { (void)vpn::ensure_sidecar_running(); });
 	assert(wait_until([] { return !vpn::healthy(); }, 2s));
-	set_health(R"({"tunnel":"up","handshake_age_s":0,"proxy_listen":"127.0.0.1:9022"})");
+	set_health(R"({"service":"stremio-wireguard-sidecar","version":"2.0.0","protocol":2,"instance":"test-instance","generation":1,"tunnel":"up","handshake_age_s":0,"dataplane_age_s":0,"inbound_port":0,"proxy_listen":"127.0.0.1:9022"})");
 	invalid_waiter.join();
 	assert(vpn::healthy());
 
@@ -277,7 +312,7 @@ int main() {
 	assert(wait_until([] { return vpn::healthy(); }, 8s));
 	assert(vpn::routing_generation() > before_loss);
 
-	set_health(R"({"tunnel":"up","handshake_age_s":181,"proxy_listen":"127.0.0.1:9022"})");
+	set_health(R"({"service":"stremio-wireguard-sidecar","version":"2.0.0","protocol":2,"instance":"test-instance","generation":1,"tunnel":"up","handshake_age_s":181,"dataplane_age_s":0,"inbound_port":0,"proxy_listen":"127.0.0.1:9022"})");
 	std::atomic<bool> stopped_ensure_result{true};
 	std::thread stopping_waiter([&] { stopped_ensure_result = vpn::ensure_sidecar_running(); });
 	assert(wait_until([] { return !vpn::healthy(); }, 2s));

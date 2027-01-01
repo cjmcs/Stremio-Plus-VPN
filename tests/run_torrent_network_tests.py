@@ -81,7 +81,7 @@ def main():
                    "-pthread", '-DBT_ENGINE_SOURCE="' + str(engine) + '"',
                    "-I" + str(engine.parent.parent), "-I" + str(root / "src"), "-I" + str(root / "third_party"),
                    str(root / "tests/test_torrent_network.cpp"), str(root / "src/torrent/bencode.cpp"),
-                   str(root / "src/http.cpp"), str(root / "src/util.cpp"),
+                   str(root / "src/http.cpp"), str(root / "src/net_transport.cpp"), str(root / "src/util.cpp"),
                    "-Wl,--wrap=connect", "-Wl,--wrap=getaddrinfo", "-Wl,--wrap=fwrite", "-Wl,--wrap=pwrite",
                    *flags, "-o", str(binary)]
             if "start_disk_worker_locked" in engine.read_text():

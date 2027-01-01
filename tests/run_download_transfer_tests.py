@@ -32,8 +32,12 @@ class Socks(socketserver.BaseRequestHandler):
         try:
             version, count = recv_exact(self.request, 2)
             assert version == 5
-            recv_exact(self.request, count)
-            self.request.sendall(b"\x05\x00")
+            assert 2 in recv_exact(self.request, count)
+            self.request.sendall(b"\x05\x02")
+            version, length = recv_exact(self.request, 2)
+            assert version == 1 and recv_exact(self.request, length) == b"stremio"
+            assert recv_exact(self.request, recv_exact(self.request, 1)[0]) == b"fixture"
+            self.request.sendall(b"\x01\x00")
             version, command, _, kind = recv_exact(self.request, 4)
             assert (version, command) == (5, 1)
             if kind == 1:
@@ -213,7 +217,7 @@ with tempfile.TemporaryDirectory(prefix="stremio-download-transfer-") as folder:
     compiler = os.environ.get("HOST_CXX", "clang++-18")
     command = [compiler, "-std=c++20", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-Wno-missing-field-initializers", "-Wno-reorder-ctor",
                "-pthread", "-fsanitize=address,undefined", "-fno-omit-frame-pointer", "-I" + str(root / "src"), "-I" + str(root / "third_party"),
-               str(root / "src/download_transfer.cpp"), str(root / "src/netstream.cpp"), str(root / "src/http.cpp"), str(root / "src/util.cpp"),
+               str(root / "src/download_transfer.cpp"), str(root / "src/netstream.cpp"), str(root / "src/http.cpp"), str(root / "src/net_transport.cpp"), str(root / "src/util.cpp"),
                str(root / "tests/test_download_transfer.cpp"), str(root / "tests/vpn_off_stub.cpp"), "-Wl,--wrap=write", "-Wl,--wrap=fsync", "-o", str(binary), *flags]
     environment = dict(os.environ)
     environment.setdefault("ASAN_OPTIONS", "detect_leaks=0")

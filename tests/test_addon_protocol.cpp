@@ -185,6 +185,10 @@ void streams_and_subtitles() {
 	expect(streams[0].sources.size() == 2 && streams[0].filename == "Episode One.mkv", "magnet tracker query and display name survive conversion");
 	magnet["url"] = "magnet:?xt=urn:btih:" + hash + "&tr=udp%3A%2F%2Ftracker.example%3A80";
 	expect(parse_streams(json::array({magnet}), "P2P")[0].info_hash == hash, "hex magnet accepted");
+	magnet["url"] = "magnet:?xt=urn:btih:" + hash + "&ws=https%3A%2F%2Fseed.example%2Ffiles%2F&ws=javascript%3Aalert(1)";
+	streams = parse_streams(json::array({magnet}), "P2P");
+	expect(streams.size() == 1 && streams[0].sources == std::vector<std::string>{"webseed:https://seed.example/files/"},
+	       "magnet web seeds keep only HTTP(S) URLs");
 	magnet["url"] = "magnet:?xt=urn:btih:invalid";
 	expect(parse_streams(json::array({magnet}), "P2P").empty(), "malformed magnet is not a playable empty URL");
 

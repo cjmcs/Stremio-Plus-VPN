@@ -6,6 +6,7 @@
 #include <limits>
 
 #include "util.h"
+#include "net_transport.h"
 #include "vpn.h"
 
 const char* kUserAgent = "Mozilla/5.0 (PlayStation; PlayStation 5/1.00) Stremio-PS5/1.0";
@@ -68,14 +69,7 @@ bool HttpRouting::setup(void* handle, const std::string& url) const {
 			return curl_easy_setopt(c, CURLOPT_PROXY, "") == CURLE_OK &&
 			       curl_easy_setopt(c, CURLOPT_NOPROXY, "") == CURLE_OK && valid(true);
 		}
-		const std::string proxy = vpn::proxy_url();
-		// Never resolve the proxy name outside the tunnel, or accept an empty
-		// proxy (which curl interprets as direct routing).
-		if (proxy.compare(0, 20, "socks5h://127.0.0.1:") != 0 ||
-		    proxy.size() == 20 || proxy.find_first_not_of("0123456789", 20) != std::string::npos) return false;
-		if (curl_easy_setopt(c, CURLOPT_PROXY, proxy.c_str()) != CURLE_OK ||
-		    curl_easy_setopt(c, CURLOPT_PROXYTYPE, CURLPROXY_SOCKS5_HOSTNAME) != CURLE_OK ||
-		    curl_easy_setopt(c, CURLOPT_NOPROXY, "") != CURLE_OK) return false;
+		return net::configure_curl(c) && valid(false);
 	}
 	return valid(loopback);
 }
@@ -116,7 +110,7 @@ struct RedirectContext {
 	bool loopback = false, final_headers = false, redirect = false, location = false;
 	long status = 0;
 	size_t header_bytes = 0;
-	std::vector<std::string> pending_headers;
+	std::vector<std::string> pending_headers{};
 };
 
 size_t redirect_header(char* data, size_t size, size_t count, void* opaque) {

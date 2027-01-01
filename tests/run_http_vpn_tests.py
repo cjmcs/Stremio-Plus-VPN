@@ -30,8 +30,12 @@ class Proxy(socketserver.BaseRequestHandler):
         try:
             version, methods = receive(self.request, 2)
             assert version == 5
-            receive(self.request, methods)
-            self.request.sendall(b"\x05\x00")
+            assert 2 in receive(self.request, methods)
+            self.request.sendall(b"\x05\x02")
+            version, length = receive(self.request, 2)
+            assert version == 1 and receive(self.request, length) == b"stremio"
+            assert receive(self.request, receive(self.request, 1)[0]) == b"fixture"
+            self.request.sendall(b"\x01\x00")
             version, command, _, kind = receive(self.request, 4)
             assert (version, command, kind) == (5, 1, 3)
             host = receive(self.request, receive(self.request, 1)[0])
@@ -146,7 +150,7 @@ with tempfile.TemporaryDirectory(prefix="http-vpn-test-", dir=root) as folder:
     flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "libcurl", "libavformat", "libavutil"], text=True).split()
     avformat_version = subprocess.check_output(["pkg-config", "--modversion", "libavformat"], text=True).strip()
     subprocess.run([os.environ.get("HOST_CXX", "c++"), "-std=c++17", "-pthread", "-I", str(root / "src"), "-I", str(root / "third_party"),
-                    str(root / "tests/test_http_vpn.cpp"), str(root / "src/http.cpp"), str(root / "src/netstream.cpp"),
+                    str(root / "tests/test_http_vpn.cpp"), str(root / "src/http.cpp"), str(root / "src/net_transport.cpp"), str(root / "src/netstream.cpp"),
                     str(root / "src/util.cpp"), "-o", str(binary), *flags], check=True)
     with Server(("127.0.0.1", 0), Proxy) as server, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Local) as local:
         server.local_port = local.server_port

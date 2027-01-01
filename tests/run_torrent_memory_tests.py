@@ -12,7 +12,7 @@ output = root / "build/tests/torrent-memory"
 output.mkdir(parents=True, exist_ok=True)
 binary = output / "test_torrent_memory"
 flags = shlex.split(subprocess.check_output([os.environ.get("PKG_CONFIG", "pkg-config"), "--cflags", "--libs", "libcurl", "openssl"], text=True))
-sources = [root / "tests/test_torrent_memory.cpp", root / "src/torrent/bencode.cpp", root / "src/http.cpp", root / "src/util.cpp"]
+sources = [root / "tests/test_torrent_memory.cpp", root / "src/torrent/bencode.cpp", root / "src/http.cpp", root / "src/net_transport.cpp", root / "src/util.cpp"]
 command = [os.environ.get("CXX", "g++"), "-std=c++17", "-O1", "-g", "-Wall", "-Wextra",
            "-Wno-deprecated-declarations", "-Wno-unused-function", "-pthread", "-I" + str(root / "src"),
            "-I" + str(root / "third_party"), *map(str, sources), *flags, "-o", str(binary)]

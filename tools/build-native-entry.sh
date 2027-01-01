@@ -132,6 +132,7 @@ make -C "$HERE/download_writer/helper" PS5_PAYLOAD_SDK="$SDK" OUTPUT="$B/downloa
 python3 "$HERE/filesystem/validate-helper.py" "$B/download-writer.elf"
 if [[ -n ${PS5_GO_ROOT:-} ]]; then
     OUTPUT="$B/wireguard-sidecar.elf" bash "$HERE/wireguard_sidecar/build-ps5.sh"
+    MODE=diagnostic OUTPUT="$B/wireguard-diagnostic.elf" bash "$HERE/wireguard_sidecar/build-ps5.sh"
 else
     echo "Skipping WireGuard sidecar: PS5_GO_ROOT is not set"
 fi

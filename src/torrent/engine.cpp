@@ -27,6 +27,7 @@
 #include <thread>
 
 #include "../http.h"
+#include "../net_transport.h"
 #include "../util.h"
 #include "../vpn.h"
 #include "bencode.h"
@@ -76,6 +77,11 @@ const int64_t kMaxRamCache = 64ll << 20;      // included in the 128 MiB payload
 const double kUrgentRetry = 1;      // rescue a waiting reader before fetching more bulk data
 const double kPauseAfter = 45;       // no reader for this long: stop downloading
 const int kTrackerThreads = 2;
+const double kScrapeInterval = 600;  // per tracker; announces already refresh swarm counts
+// HTTP web seeds (BEP 19): whole pieces by range request, a few at a time.
+const size_t kMaxWebSeeds = 4;
+const double kWebSeedRetry = 15, kWebSeedMaxRetry = 600;
+const uint64_t kWebSeedSender = ~0ull;  // the "peer" key recorded for web-seeded blocks
 const int kExtMetadata = 1, kExtPex = 2;  // our extension message ids (BEP 10)
 // A full set of slow connections must still leave opportunities to find a
 // better seed. Explore gradually, after measuring established peers, and never
@@ -223,13 +229,20 @@ bool is_video_name(const std::string& path) {
 // ---------------------------------------------------------------------------
 // State
 
+struct UploadRequest {
+	uint32_t piece, begin, length;
+	bool cancelled = false, ready = false;
+	std::string frame;
+};
+
 struct Peer {
 	int fd = -1;
 	sockaddr_in addr{};
 	uint64_t key = 0;
-	enum State { Connecting, ProxyGreeting, ProxyConnect, Handshaking, Active } state = Connecting;
+	enum State { Connecting, Handshaking, Active } state = Connecting;
 	bool proxied = false;
 	uint64_t route_generation = 0;
+	net::TcpConnect connection;
 	double since = 0, last_data = 0, last_send = 0, choked_since = 0;
 	bool got_any = false;  // sent us at least one block
 	bool incoming = false;  // it connected to us: our handshake goes after theirs
@@ -238,6 +251,8 @@ struct Peer {
 	std::string out;
 	bool ext = false;
 	bool peer_choking = true, am_interested = false;
+	bool upload_interested = false;
+	std::deque<std::shared_ptr<UploadRequest>> uploads;
 	int ut_metadata = 0, ut_pex = 0;
 	int64_t metadata_size = 0;
 	int reqq = 250;
@@ -294,6 +309,12 @@ struct VerifiedPiece {
     std::string data;
 };
 
+// Swarm size reported by one tracker (announce reply or scrape).
+struct SwarmCounts {
+	int seeders = -1, leechers = -1, completed = -1;
+	bool known() const { return seeders >= 0 || leechers >= 0; }
+};
+
 struct Torrent : std::enable_shared_from_this<Torrent> {
 	std::string hex;
 	uint8_t ih[20] = {};
@@ -307,6 +328,21 @@ struct Torrent : std::enable_shared_from_this<Torrent> {
 	std::atomic<bool> idle{false};
 	std::atomic<uint64_t> discovery_generation{0};
 	std::vector<std::thread> tracker_threads;
+	std::map<std::string, SwarmCounts> swarm;  // per tracker, from announces and scrapes (trk_m)
+
+	// HTTP web seeds (BEP 19), guarded by the engine mutex. A claimed piece is
+	// fetched by one web seed and is not requested from peers meanwhile.
+	struct WebSeed {
+		std::string url;
+		double retry_at = 0, backoff = 0;
+		int failures = 0, bad_pieces = 0;
+		int64_t bytes = 0;
+	};
+	std::vector<WebSeed> web_seeds;
+	std::set<int> web_claimed;
+	std::vector<std::thread> web_threads;
+	int64_t web_bytes = 0;
+	bool multi_file = false;
 
 	// Metadata
 	bool has_meta = false;
@@ -400,6 +436,11 @@ struct DiskJob {
     double received_at = 0;
 };
 
+struct UploadJob {
+	std::shared_ptr<Torrent> torrent;
+	std::weak_ptr<UploadRequest> request;
+};
+
 // ---------------------------------------------------------------------------
 // The engine
 
@@ -411,6 +452,7 @@ struct Impl {
 	std::thread net;
     std::thread disk_worker;
     std::deque<DiskJob> disk_jobs;
+	std::deque<UploadJob> upload_jobs;
     bool disk_running = false, disk_quit = false;
     size_t disk_inflight = 0;
 	bool running = false, quit = false;
@@ -423,7 +465,7 @@ struct Impl {
 
 	// DHT
 	int dht_fd = -1;
-	int dht_control_fd = -1;
+	net::UdpSocket dht_transport;
 	bool dht_proxied = false;
 	bool dht_ok = false;
 	std::atomic<uint64_t> dht_generation{0};
@@ -435,7 +477,7 @@ struct Impl {
 
 	// Incoming connections: peers behind a router can only reach us here,
 	// once the router forwards the port (UPnP, in a tracker thread).
-	int listen_fd = -1;
+	net::TcpListener listener;
 	std::atomic<int> listen_port{0};
 	std::mutex upnp_m;
 	std::string upnp_control, upnp_service;  // to remove the mapping at exit
@@ -480,6 +522,7 @@ void send_msg(Peer* p, uint8_t id, const std::string& payload = "") {
 	p->out += payload;
 }
 
+int announce_port();
 void send_ext(Peer* p, int ext_id, const std::string& payload) {
 	std::string m;
 	m += char(ext_id);
@@ -523,6 +566,9 @@ void send_ext_handshake(Peer* p) {
 	d.d["m"] = m;
 	d.d["v"] = BValue(std::string("Stremio Plus"));
 	d.d["reqq"] = BValue(int64_t(500));
+	// BEP 10 "p": only a port that actually accepts (the provider-forwarded
+	// public port in VPN mode); never an address, and never an invented port.
+	if (impl().listen_port > 0 && announce_port() > 0) d.d["p"] = BValue(int64_t(announce_port()));
 	send_ext(p, 0, bencode(d));
 }
 
@@ -550,6 +596,8 @@ void release_all(Torrent* t, Peer* p) {
 void drop_peer(Torrent* t, Peer* p, const char* why) {
 	if (p->dead) return;
 	p->dead = true;
+	for (const auto& request : p->uploads) request->cancelled = true;
+	p->uploads.clear();
 	release_all(t, p);
 	(void)why;
 }
@@ -854,7 +902,8 @@ void pick(Torrent* t, Peer* p, double now) {
 			if (room <= 0) break;
 		}
 		int piece = t->wanted[wi];
-		if (t->have[size_t(piece)] || t->disk_pending.count(piece) || !peer_has(p, piece)) continue;
+		if (t->have[size_t(piece)] || t->disk_pending.count(piece) || t->web_claimed.count(piece) ||
+		    !peer_has(p, piece)) continue;
 		auto it = t->active.find(piece);
 		if (it == t->active.end()) {
             // Reserve a small part of the same hard byte budget for newly
@@ -1064,6 +1113,7 @@ bool parse_info(Torrent* t, const std::string& raw) {
 	if (name.empty()) name = info.get_str("name");
 	std::vector<FileInfo> files;
 	int64_t total = 0;
+	const bool multi_file = info.get("files") != nullptr;
 	if (const BValue* fl = info.get("files")) {
 		if (!fl->is_list()) return false;
 		for (auto& f : fl->l) {
@@ -1097,6 +1147,7 @@ bool parse_info(Torrent* t, const std::string& raw) {
 	t->npieces = int(np);
 	t->hashes = hashes;
 	t->files = files;
+	t->multi_file = multi_file;
 	t->have.assign(size_t(np), 0);
 	t->ever.assign(size_t(np), 0);
 	t->slot_of.assign(size_t(np), -1);
@@ -1213,7 +1264,21 @@ uint64_t block_hash(const char* p, size_t n) {
 }
 
 // Never again: the peer sent data that failed the check.
+bool web_sender(uint64_t key) { return key > kWebSeedSender - kMaxWebSeeds; }
+size_t web_seed_index(uint64_t key) { return size_t(kWebSeedSender - key); }
+
 void ban_peer(Torrent* t, uint64_t key, const char* why) {
+	if (web_sender(key)) {
+		const size_t index = web_seed_index(key);
+		if (index < t->web_seeds.size()) {
+			auto& seed = t->web_seeds[index];
+			++seed.bad_pieces;
+			seed.backoff = kWebSeedMaxRetry;
+			seed.retry_at = now_seconds() + kWebSeedMaxRetry;
+			dlog("torrent %s: web seed %zu sent bad data (%s); pausing it", t->hex.c_str(), index, why);
+		}
+		return;
+	}
 	if (!key || !t->banned.insert(key_ip(key)).second) return;
 	sockaddr_in a{};
 	a.sin_addr.s_addr = htonl(key_ip(key));
@@ -1355,21 +1420,76 @@ void process_disk_job(DiskJob job) {
     t->have[size_t(index)] = 1;
     t->ever[size_t(index)] = 1;
     t->verified_bytes += byte_count;
+	for (auto& peer : t->peers)
+		if (!peer->dead && peer->state == Peer::Active && peer->out.size() < 64u * 1024) {
+			std::string have;
+			put32(have, uint32_t(index));
+			send_msg(peer.get(), 4, have);
+		}
     release_slot();
+}
+
+void process_upload_job(const UploadJob& job) {
+	auto request = job.request.lock();
+	if (!request) return;
+	Impl& I = impl();
+	auto& t = *job.torrent;
+	std::unique_lock<std::mutex> lock(I.mu);
+	if (request->cancelled || t.stopped || I.disk_quit) return;
+	const auto finish = [&] { request->ready = true; };
+	const int piece = int(request->piece);
+	const int slot = t.slot_of[size_t(piece)];
+	if (slot < 0 || t.slot_busy[size_t(slot)] || !t.have[size_t(piece)]) {
+		finish();
+		return;
+	}
+	++t.slot_pins[size_t(slot)];
+	const uint64_t epoch = t.cache_epoch;
+	const auto cached = t.hot_piece == piece ? t.hot_verified : t.ram[size_t(slot)];
+	const int fd = t.cache && !t.cache_failed ? fileno(t.cache) : -1;
+	lock.unlock();
+	std::string frame;
+	put32(frame, request->length + 9);
+	frame += char(7);
+	put32(frame, request->piece);
+	put32(frame, request->begin);
+	const size_t header = frame.size();
+	frame.resize(header + request->length);
+	bool ok = false;
+	if (cached && uint64_t(request->begin) + request->length <= cached->data.size()) {
+		memcpy(frame.data() + header, cached->data.data() + request->begin, request->length);
+		ok = true;
+	} else if (fd >= 0) {
+		ok = positional_read(fd, int64_t(slot) * t.plen + request->begin,
+		                     reinterpret_cast<uint8_t*>(frame.data() + header), request->length);
+	}
+	lock.lock();
+	--t.slot_pins[size_t(slot)];
+	I.cv.notify_all();
+	if (ok && (cached || epoch == t.cache_epoch) && !request->cancelled && !t.stopped)
+		request->frame = std::move(frame);
+	finish();
 }
 
 void disk_loop() {
     Impl& I = impl();
     for (;;) {
         DiskJob job;
+		UploadJob upload;
         {
             std::unique_lock<std::mutex> lock(I.mu);
-            I.cv.wait(lock, [&] { return I.disk_quit || !I.disk_jobs.empty(); });
-            if (I.disk_jobs.empty()) { if (I.disk_quit) break; continue; }
-            job = std::move(I.disk_jobs.front()); I.disk_jobs.pop_front();
+            I.cv.wait(lock, [&] { return I.disk_quit || !I.disk_jobs.empty() || !I.upload_jobs.empty(); });
+			if (!I.disk_jobs.empty()) {
+				job = std::move(I.disk_jobs.front());
+				I.disk_jobs.pop_front();
+			} else if (!I.upload_jobs.empty()) {
+				upload = std::move(I.upload_jobs.front());
+				I.upload_jobs.pop_front();
+			} else if (I.disk_quit) break;
             ++I.disk_inflight;
         }
-        process_disk_job(std::move(job));
+		if (job.torrent) process_disk_job(std::move(job));
+		else process_upload_job(upload);
         {
             std::lock_guard<std::mutex> lock(I.mu);
             --I.disk_inflight;
@@ -1388,7 +1508,7 @@ void start_disk_worker_locked() {
 void wait_for_disk_idle() {
     Impl& I = impl();
     std::unique_lock<std::mutex> lock(I.mu);
-    I.cv.wait(lock, [&] { return I.disk_jobs.empty() && I.disk_inflight == 0; });
+    I.cv.wait(lock, [&] { return I.disk_jobs.empty() && I.upload_jobs.empty() && I.disk_inflight == 0; });
 }
 
 void stop_disk_worker() {
@@ -1495,6 +1615,20 @@ void on_message(Torrent* t, Peer* p, uint8_t id, const char* pl, size_t n, doubl
 		p->peer_choking = false;
 		pick(t, p, now);
 		break;
+	case 2:  // interested
+		if (!p->upload_interested) {
+			p->upload_interested = true;
+			send_msg(p, 1, {});
+		}
+		break;
+	case 3:  // not interested
+		if (p->upload_interested) {
+			p->upload_interested = false;
+			for (const auto& request : p->uploads) request->cancelled = true;
+			p->uploads.clear();
+			send_msg(p, 0, {});
+		}
+		break;
 	case 4:  // have
 		if (n >= 4) {
 			uint32_t idx = be32(pl);
@@ -1517,8 +1651,36 @@ void on_message(Torrent* t, Peer* p, uint8_t id, const char* pl, size_t n, doubl
 			update_interest(t, p);
 		}
 		break;
+	case 6:  // request
+		if (n == 12 && p->upload_interested && t->has_meta) {
+			const uint32_t piece = be32(pl), begin = be32(pl + 4), length = be32(pl + 8);
+			if (piece >= uint32_t(t->npieces) || length == 0 || length > kBlock ||
+			    uint64_t(begin) + length > uint64_t(t->piece_size(int(piece)))) break;
+			if (!t->have[piece] || p->uploads.size() >= 16 || impl().upload_jobs.size() >= 64) {
+				drop_peer(t, p, "upload unavailable");
+				break;
+			}
+			auto request = std::make_shared<UploadRequest>();
+			request->piece = piece; request->begin = begin; request->length = length;
+			p->uploads.push_back(request);
+			impl().upload_jobs.push_back({t->shared_from_this(), request});
+			impl().cv.notify_all();
+		}
+		break;
 	case 7:  // piece
 		if (n >= 8) on_block(t, p, be32(pl), be32(pl + 4), pl + 8, n - 8, now);
+		break;
+	case 8:  // cancel
+		if (n == 12) {
+			const uint32_t piece = be32(pl), begin = be32(pl + 4), length = be32(pl + 8);
+			auto request = std::find_if(p->uploads.begin(), p->uploads.end(), [&](const auto& queued) {
+				return queued->piece == piece && queued->begin == begin && queued->length == length;
+			});
+			if (request != p->uploads.end()) {
+				(*request)->cancelled = true;
+				p->uploads.erase(request);
+			}
+		}
 		break;
 	case 14:  // have all (fast extension)
 		p->has_all_early = true;
@@ -1533,7 +1695,7 @@ void on_message(Torrent* t, Peer* p, uint8_t id, const char* pl, size_t n, doubl
 		else if (uint8_t(pl[0]) == kExtMetadata) on_metadata_msg(t, p, pl + 1, n - 1, now);
 		else if (uint8_t(pl[0]) == kExtPex) on_pex(t, pl + 1, n - 1);
 		break;
-	default:  // interested, not interested, request, cancel, port, ...: we don't upload
+	default:
 		break;
 	}
 }
@@ -1553,6 +1715,13 @@ void process_input(Torrent* t, Peer* p, double now) {
 		p->last_data = now;
 		p->choked_since = now;
 		if (p->incoming) send_handshake(t, p);
+		if (t->has_meta) {
+			std::string bitfield((size_t(t->npieces) + 7) / 8, '\0');
+			bool any = false;
+			for (size_t piece = 0; piece < t->have.size(); ++piece)
+				if (t->have[piece]) { bitfield[piece / 8] |= char(0x80 >> (piece % 8)); any = true; }
+			if (any) send_msg(p, 5, bitfield);
+		}
 		if (p->ext) send_ext_handshake(p);
 		if (t->has_meta) apply_bitfields(t, p);
 	}
@@ -1614,72 +1783,35 @@ void prepare_peer_socket(int fd) {
 		     rcv, actual_result == 0 ? actual : -1, buffer_error, actual_result == 0);
 }
 
-// Only numeric proxy addresses are accepted here: resolving a proxy hostname on
-// the network thread could block it (and leak DNS outside the VPN).
-bool proxy_address(const std::string& url, sockaddr_in& address) {
-	size_t start = 0;
-	if (starts_with(url, "socks5://")) start = 9;
-	else if (starts_with(url, "socks5h://")) start = 10;
-	else return false;
-	const size_t colon = url.find(':', start);
-	if (colon == std::string::npos || colon == start || colon + 1 == url.size()) return false;
-	unsigned port = 0;
-	for (size_t i = colon + 1; i < url.size(); ++i) {
-		if (url[i] < '0' || url[i] > '9') return false;
-		port = port * 10 + unsigned(url[i] - '0');
-		if (port > 65535) return false;
-	}
-	address = {};
-	address.sin_family = AF_INET;
-	address.sin_port = htons(uint16_t(port));
-	return port && inet_pton(AF_INET, url.substr(start, colon - start).c_str(), &address.sin_addr) == 1 &&
-	       address.sin_addr.s_addr == htonl(INADDR_LOOPBACK);
-}
-
 void connected_peer(Torrent* t, Peer* p, double now) {
 	p->since = now;
-	if (p->proxied) {
-		p->state = Peer::ProxyGreeting;
-		p->out.assign("\x05\x01\x00", 3);
-	} else {
-		p->state = Peer::Handshaking;
-		send_handshake(t, p);
-	}
+	p->state = Peer::Handshaking;
+	send_handshake(t, p);
 }
 
 void connect_peer(Torrent* t, const sockaddr_in& a, double now) {
-	const uint64_t generation = vpn::routing_generation();
-	const bool use_proxy = vpn::enabled();
-	sockaddr_in target = a;
-	if (use_proxy && (!vpn::healthy() || !proxy_address(vpn::proxy_url(), target))) return;
-	if (generation != vpn::routing_generation()) return;
-	int fd = socket(AF_INET, SOCK_STREAM, 0);
-	if (fd < 0) return;
-	prepare_peer_socket(fd);
 	auto p = std::make_unique<Peer>();
 	p->max_reqs = speed_limits().floor;
-	p->fd = fd;
 	p->addr = a;
-	p->proxied = use_proxy;
-	p->route_generation = generation;
 	p->key = addr_key(a);
 	p->since = now;
+	if (!p->connection.start(a)) return;
+	p->route_generation = p->connection.route().generation;
+	p->proxied = p->connection.route().vpn;
+	p->fd = p->connection.fd();
 	t->known[p->key].connected = true;
-	if (generation != vpn::routing_generation() || use_proxy != vpn::enabled() ||
-	    (use_proxy && !vpn::healthy())) {
-		close(fd);
-		t->known[p->key].connected = false;
-		return;
-	}
-	int r = connect(fd, reinterpret_cast<const sockaddr*>(&target), sizeof(target));
-	if (r == 0) {
+	const auto status = p->connection.advance();
+	if (status == net::TcpConnect::Status::Connected) {
+		p->fd = p->connection.release();
+		if (p->fd < 0) {
+			t->known[p->key].connected = false;
+			return;
+		}
+		prepare_peer_socket(p->fd);
 		connected_peer(t, p.get(), now);
-	} else if (errno == EINPROGRESS || errno == EWOULDBLOCK || errno == EAGAIN || errno == EINTR) {
+	} else if (status == net::TcpConnect::Status::Pending) {
 		p->state = Peer::Connecting;
 	} else {
-		static int logged = 0;
-		if (logged++ < 3) dlog("torrent: connect to %s failed at once (errno %d)", addr_str(a).c_str(), errno);
-		close(fd);
 		Known& k = t->known[p->key];
 		k.connected = false;
 		k.fails++;
@@ -1691,76 +1823,57 @@ void connect_peer(Torrent* t, const sockaddr_in& a, double now) {
 
 // The port peers can reach us on (told to trackers and the DHT).
 int announce_port() {
-	if (vpn::enabled()) return 0;
 	int p = impl().listen_port;
-	return p > 0 ? p : 6881;
+	if (vpn::enabled() && !vpn::healthy()) return 0;
+	return p > 0 ? p : (vpn::enabled() ? 0 : 6881);
 }
 
 void open_listener() {
-	if (vpn::enabled()) return;
 	Impl& I = impl();
-	int fd = socket(AF_INET, SOCK_STREAM, 0);
-	if (fd < 0) {
-		dlog("torrent: no listening socket (errno %d)", errno);
+	// Outgoing-only VPN use: without a provider-forwarded port nothing listens.
+	if (vpn::enabled() && !vpn::forwarded_port()) return;
+	if (!I.listener.open(6881, 6889, 8)) {
+		dlog("torrent: can't open incoming peer transport");
 		return;
 	}
-	int one = 1;
-	setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-	sockaddr_in a{};
-	a.sin_family = AF_INET;
-	int port = 0;
-	for (int p = 6881; p <= 6889 && !port; p++) {
-		a.sin_port = htons(uint16_t(p));
-		if (bind(fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) == 0) port = p;
-	}
-	if (!port || listen(fd, 32) != 0) {
-		dlog("torrent: can't accept connections (errno %d)", errno);
-		close(fd);
-		return;
-	}
-	set_nonblocking(fd);
-	I.listen_fd = fd;
-	I.listen_port = port;
-	dlog("torrent: accepting peers on port %d", port);
+	I.listen_port = I.listener.ready() ? I.listener.port() : 0;
+	dlog("torrent: opened peer transport for port %d", I.listener.port());
 }
 
 // Peers that connected to us join the torrent being played (one at a time).
 void accept_peers(double now) {
-	if (vpn::enabled()) return;
-	const uint64_t generation = vpn::routing_generation();
 	Impl& I = impl();
-	for (int i = 0; i < 16; i++) {
-		if (vpn::enabled() || generation != vpn::routing_generation()) return;
-		if (i > 0 && !readable_now(I.listen_fd)) break;
-		sockaddr_in a{};
-		socklen_t len = sizeof(a);
-		int fd = accept(I.listen_fd, reinterpret_cast<sockaddr*>(&a), &len);
-		if (fd < 0) break;
-		if (vpn::enabled() || generation != vpn::routing_generation()) {
-			close(fd);
-			return;
+	const auto route = I.listener.route();
+	std::vector<net::TcpListener::Accepted> accepted;
+	I.listener.accept(accepted, 16);
+	I.listen_port = I.listener.ready() ? I.listener.port() : 0;
+	for (const auto& incoming : accepted) {
+		if (!route.valid()) {
+			close(incoming.fd);
+			continue;
 		}
 		Torrent* t = nullptr;
 		for (auto& x : I.torrents)
 			if (!x->stopped && !x->idle) t = x.get();
-		uint64_t key = addr_key(a);
+		uint64_t key = addr_key(incoming.remote);
 		if (!t || int(t->peers.size()) >= speed_limits().peers + 20 || t->known[key].connected) {
-			close(fd);
+			close(incoming.fd);
 			continue;
 		}
-		prepare_peer_socket(fd);
+		prepare_peer_socket(incoming.fd);
 		auto p = std::make_unique<Peer>();
 		p->max_reqs = speed_limits().floor;
-		p->fd = fd;
-		p->addr = a;
+		p->fd = incoming.fd;
+		p->addr = incoming.remote;
 		p->key = key;
 		p->since = now;
 		p->incoming = true;
-		p->route_generation = generation;
+		p->route_generation = route.generation;
+		p->proxied = route.vpn;
 		p->state = Peer::Handshaking;
 		t->known[key].connected = true;
 		static int logged = 0;
-		if (logged++ < 3) dlog("torrent: %s connected to us", addr_str(a).c_str());
+		if (logged++ < 3) dlog("torrent: %s connected to us", addr_str(incoming.remote).c_str());
 		t->peers.push_back(std::move(p));
 	}
 }
@@ -1772,14 +1885,21 @@ void on_writable(Torrent* t, Peer* p, double now) {
 		return;
 	}
 	if (p->state == Peer::Connecting) {
-		int err = 0;
-		socklen_t len = sizeof(err);
-		if (getsockopt(p->fd, SOL_SOCKET, SO_ERROR, &err, &len) != 0 || err) {
+		const auto connected = p->connection.advance();
+		if (connected == net::TcpConnect::Status::Pending) return;
+		if (connected == net::TcpConnect::Status::Failed) {
 			static int logged = 0;
-			if (logged++ < 3) dlog("torrent: connect to %s failed (error %d)", addr_str(p->addr).c_str(), err);
+			if (logged++ < 3) dlog("torrent: connect to %s failed", addr_str(p->addr).c_str());
 			drop_peer(t, p, "connect failed");
 			return;
 		}
+		const int fd = p->connection.release();
+		if (fd < 0) {
+			drop_peer(t, p, "VPN route changed");
+			return;
+		}
+		p->fd = fd;
+		prepare_peer_socket(p->fd);
 		connected_peer(t, p, now);
 	}
 	for (int i = 0; !p->out.empty(); i++) {
@@ -1797,47 +1917,6 @@ void on_writable(Torrent* t, Peer* p, double now) {
 		drop_peer(t, p, "send failed");
 		return;
 	}
-}
-
-void process_proxy_input(Torrent* t, Peer* p, double now) {
-	if (!p->out.empty()) {
-		drop_peer(t, p, "early proxy response");
-		return;
-	}
-	if (p->state == Peer::ProxyGreeting) {
-		if (p->in.size() < 2) return;
-		if (uint8_t(p->in[0]) != 5 || uint8_t(p->in[1]) != 0 || p->in.size() != 2) {
-			drop_peer(t, p, "proxy authentication failed");
-			return;
-		}
-		p->in.clear();
-		p->state = Peer::ProxyConnect;
-		p->out.assign("\x05\x01\x00\x01", 4);
-		p->out.append(reinterpret_cast<const char*>(&p->addr.sin_addr), 4);
-		p->out.append(reinterpret_cast<const char*>(&p->addr.sin_port), 2);
-		return;
-	}
-	if (p->in.size() < 4) return;
-	const auto* b = reinterpret_cast<const unsigned char*>(p->in.data());
-	if (b[0] != 5 || b[1] != 0 || b[2] != 0 || (b[3] != 1 && b[3] != 3 && b[3] != 4)) {
-		drop_peer(t, p, "proxy connect failed");
-		return;
-	}
-	size_t size = b[3] == 1 ? 10 : b[3] == 4 ? 22 : 0;
-	if (!size) {
-		if (p->in.size() < 5) return;
-		if (!b[4]) {
-			drop_peer(t, p, "invalid proxy address");
-			return;
-		}
-		size = 7 + b[4];
-	}
-	if (p->in.size() < size) return;
-	p->in.erase(0, size);
-	p->state = Peer::Handshaking;
-	p->since = now;
-	send_handshake(t, p);
-	process_input(t, p, now);
 }
 
 void on_readable(Torrent* t, Peer* p, double now) {
@@ -1859,23 +1938,25 @@ void on_readable(Torrent* t, Peer* p, double now) {
 		// A peer can send complete blocks and FIN in the same readiness
 		// batch. Admit the bytes already received before closing, otherwise
 		// every full-buffer recv preceding EOF is silently discarded.
-		if (p->state == Peer::ProxyGreeting || p->state == Peer::ProxyConnect)
-			process_proxy_input(t, p, now);
-		else process_input(t, p, now);
+		process_input(t, p, now);
 		if (!p->dead) drop_peer(t, p, n == 0 ? "closed" : "recv failed");
 		return;
 	}
-	if (p->state == Peer::ProxyGreeting || p->state == Peer::ProxyConnect)
-		process_proxy_input(t, p, now);
-	else process_input(t, p, now);
+	process_input(t, p, now);
 }
 
 void close_peer(Torrent* t, Peer* p, double now) {
+	if (p->state == Peer::Connecting) {
+		p->connection.close();
+		p->fd = -1;
+	}
 	if (p->fd >= 0) close(p->fd);
 	p->fd = -1;
 	Known& k = t->known[p->key];
 	k.connected = false;
-	if (p->recovery_retired) {
+	if (p->proxied && (p->route_generation != vpn::routing_generation() || !vpn::healthy())) {
+		k.retry_at = now;
+	} else if (p->recovery_retired) {
 		k.retry_at = now + 1;
 	} else if (p->state == Peer::Active && p->got_any) {
 		k.fails = 0;
@@ -2061,7 +2142,7 @@ void upkeep(Torrent* t, double now) {
 			if (now - p->since > kConnectTimeout) drop_peer(t, p, "connect timeout");
 			continue;
 		}
-		if (p->state == Peer::Handshaking || p->state == Peer::ProxyGreeting || p->state == Peer::ProxyConnect) {
+		if (p->state == Peer::Handshaking) {
 			connecting++;  // a handshake still owns a socket/connection-attempt slot
 			if (now - p->since > kHandshakeTimeout) drop_peer(t, p, "handshake timeout");
 			continue;
@@ -2210,109 +2291,24 @@ void upkeep(Torrent* t, double now) {
 // DHT
 
 #ifdef HAVE_DHT
-bool dht_control_exact(int fd, void* data, size_t size, bool writing) {
-	char* bytes = static_cast<char*>(data);
-	size_t offset = 0;
-	while (offset < size) {
-		ssize_t count = writing
-		    ? send(fd, bytes + offset, size - offset, MSG_NOSIGNAL)
-		    : recv(fd, bytes + offset, size - offset, 0);
-		if (count < 0 && errno == EINTR) continue;
-		if (count <= 0) return false;
-		offset += size_t(count);
-	}
-	return true;
-}
-
-bool dht_control_alive(const Impl& I) {
-	if (!I.dht_proxied || I.dht_control_fd < 0) return !I.dht_proxied;
-	pollfd control{I.dht_control_fd, POLLIN, 0};
-	if (poll(&control, 1, 0) < 0) return false;
-	return !(control.revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL));
-}
-
 bool dht_route_ok(const Impl& I) {
 	return I.dht_fd >= 0 && I.dht_generation == vpn::routing_generation() &&
-	       I.dht_proxied == vpn::enabled() && (!I.dht_proxied || (vpn::healthy() && dht_control_alive(I)));
+       I.dht_proxied == vpn::enabled() && (!I.dht_proxied || vpn::healthy()) &&
+       I.dht_transport.alive();
 }
 
 void dht_close_transport(Impl& I) {
-	if (I.dht_fd >= 0) close(I.dht_fd);
-	if (I.dht_control_fd >= 0) close(I.dht_control_fd);
-	I.dht_fd = I.dht_control_fd = -1;
+	I.dht_transport.close();
+	I.dht_fd = -1;
 	I.dht_proxied = false;
 }
 
 bool dht_open_socks_association(Impl& I) {
-	sockaddr_in proxy{};
-	if (!vpn::healthy() || !proxy_address(vpn::proxy_url(), proxy)) return false;
-	const uint64_t generation = vpn::routing_generation();
-	int control = socket(AF_INET, SOCK_STREAM, 0);
-	if (control < 0) return false;
-	timeval timeout{2, 0};
-	if (setsockopt(control, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0 ||
-	    setsockopt(control, SOL_SOCKET, SO_SNDTIMEO, &timeout, sizeof(timeout)) < 0) {
-		close(control);
-		return false;
-	}
-	if (connect(control, reinterpret_cast<sockaddr*>(&proxy), sizeof(proxy)) < 0) {
-		close(control);
-		return false;
-	}
-	const char greeting[] = {5, 1, 0};
-	char method[2]{};
-	const char request[] = {5, 3, 0, 1, 0, 0, 0, 0, 0, 0};
-	char response[10]{};
-	if (!dht_control_exact(control, const_cast<char*>(greeting), sizeof(greeting), true) ||
-	    !dht_control_exact(control, method, sizeof(method), false) ||
-	    method[0] != 5 || method[1] != 0 ||
-	    !dht_control_exact(control, const_cast<char*>(request), sizeof(request), true) ||
-	    !dht_control_exact(control, response, sizeof(response), false) ||
-	    uint8_t(response[0]) != 5 || uint8_t(response[1]) != 0 ||
-	    uint8_t(response[2]) != 0 || uint8_t(response[3]) != 1) {
-		close(control);
-		return false;
-	}
-	sockaddr_in relay{};
-	relay.sin_family = AF_INET;
-	memcpy(&relay.sin_addr.s_addr, response + 4, 4);
-	memcpy(&relay.sin_port, response + 8, 2);
-	if ((ntohl(relay.sin_addr.s_addr) >> 24) != 127 || !ntohs(relay.sin_port) ||
-	    generation != vpn::routing_generation() || !vpn::healthy()) {
-		close(control);
-		return false;
-	}
-	int fd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (fd < 0) {
-		close(control);
-		return false;
-	}
-	sockaddr_in local{};
-	local.sin_family = AF_INET;
-	local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-	if (bind(fd, reinterpret_cast<sockaddr*>(&local), sizeof(local)) < 0 ||
-	    connect(fd, reinterpret_cast<sockaddr*>(&relay), sizeof(relay)) < 0 ||
-	    generation != vpn::routing_generation() || !vpn::healthy()) {
-		close(fd);
-		close(control);
-		return false;
-	}
-	I.dht_fd = fd;
-	I.dht_control_fd = control;
+	const uint16_t port = vpn::tunnel_udp_port();
+	if (!I.dht_transport.open(port, 2000, nullptr)) return false;
+	I.dht_fd = I.dht_transport.fd();
 	I.dht_proxied = true;
-	I.dht_generation = generation;
-	return true;
-}
-
-bool dht_unframe(char* packet, size_t& size, sockaddr_in& from) {
-	if (size < 10 || packet[0] || packet[1] || packet[2] || uint8_t(packet[3]) != 1) return false;
-	from = {};
-	from.sin_family = AF_INET;
-	memcpy(&from.sin_addr.s_addr, packet + 4, 4);
-	memcpy(&from.sin_port, packet + 8, 2);
-	if (!usable(from)) return false;
-	size -= 10;
-	memmove(packet, packet + 10, size);
+I.dht_generation = vpn::routing_generation();
 	return true;
 }
 
@@ -2337,28 +2333,13 @@ void dht_start() {
 		}
 	} else {
 		I.dht_proxied = false;
-		I.dht_fd = socket(AF_INET, SOCK_DGRAM, 0);
-		if (I.dht_fd < 0) {
-			dlog("dht: no UDP socket (errno %d)", errno);
+		if (!I.dht_transport.open(uint16_t(I.listen_port), 2000, nullptr)) {
+			dlog("dht: no UDP transport");
 			return;
 		}
-		sockaddr_in any{};
-		any.sin_family = AF_INET;
-		// The same port number as the peer listener, so one router mapping
-		// covers both; any port if that's taken.
-		any.sin_port = htons(uint16_t(I.listen_port));
-		bool bound = I.listen_port && bind(I.dht_fd, reinterpret_cast<sockaddr*>(&any), sizeof(any)) == 0;
-		if (!bound) {
-			any.sin_port = 0;
-			bound = bind(I.dht_fd, reinterpret_cast<sockaddr*>(&any), sizeof(any)) == 0;
-		}
-		if (!bound) {
-			dlog("dht: bind failed (errno %d)", errno);
-			dht_close_transport(I);
-			return;
-		}
+		I.dht_fd = I.dht_transport.fd();
 	}
-	set_nonblocking(I.dht_fd);
+	I.dht_generation = vpn::routing_generation();
 	std::string saved;
 	std::string path = I.data_dir + "/dht.dat";
 	if (read_file(path, saved) && saved.size() >= 20) memcpy(I.dht_id, saved.data(), 20);
@@ -2409,21 +2390,14 @@ void dht_poll(bool readable, double now) {
 		char buf[4096];
 		for (int i = 0; i < 64; i++) {
 			if (i > 0 && !readable_now(I.dht_fd)) break;
-			sockaddr_storage from{};
-			socklen_t fl = sizeof(from);
-			ssize_t n = recvfrom(I.dht_fd, buf, sizeof(buf) - 1, 0, reinterpret_cast<sockaddr*>(&from), &fl);
+			sockaddr_in from{};
+			char* payload = nullptr;
+			ssize_t n = I.dht_transport.receive(buf, sizeof(buf) - 1, from, &payload);
 			if (n <= 0) break;
 			if (!dht_route_ok(I)) return;
-			size_t packet_size = size_t(n);
-			if (I.dht_proxied) {
-				sockaddr_in source{};
-				if (!dht_unframe(buf, packet_size, source)) continue;
-				memcpy(&from, &source, sizeof(source));
-				fl = sizeof(source);
-			}
-			buf[packet_size] = 0;  // dht_periodic wants it terminated
-			dht_periodic(buf, packet_size, reinterpret_cast<sockaddr*>(&from),
-			             I.dht_proxied ? sizeof(sockaddr_in) : int(fl), &tosleep, dht_event, nullptr);
+			payload[n] = 0;  // dht_periodic wants it terminated
+			dht_periodic(payload, size_t(n), reinterpret_cast<sockaddr*>(&from),
+			             sizeof(from), &tosleep, dht_event, nullptr);
 		}
 		I.dht_next = now + double(tosleep);
 	}
@@ -2441,7 +2415,8 @@ void dht_poll(bool readable, double now) {
 		}
 		// With the port open on the router, also tell the DHT we have it,
 		// so peers that can't be reached come to us.
-		if (dht_search(t->ih, I.mapped_port.load(), AF_INET, dht_event, nullptr) >= 0) {
+		const int port = I.dht_proxied ? announce_port() : I.mapped_port.load();
+		if (dht_search(t->ih, port, AF_INET, dht_event, nullptr) >= 0) {
 			t->next_dht = now + (t->want_peers ? 45 : 300);
 		} else {
 			t->next_dht = now + 10;
@@ -2455,38 +2430,22 @@ void dht_poll(bool readable, double now) {
 #endif
 
 bool resolve_bootstrap() {
-	const uint64_t generation = vpn::routing_generation();
-	const bool proxied = vpn::enabled();
-	if (proxied && !vpn::healthy()) return false;
+	const net::Route route = net::current_route();
+	if (!route.valid()) return false;
 	std::vector<sockaddr_in> found;
 	for (auto& h : kDhtBootstrap) {
-		if (vpn::enabled() != proxied || generation != vpn::routing_generation() ||
-		    (proxied && !vpn::healthy())) return false;
-		if (proxied) {
-			std::vector<std::string> addresses;
-			if (!vpn::resolve_ipv4(h[0], addresses)) continue;
-			if (generation != vpn::routing_generation() || !vpn::enabled() || !vpn::healthy()) return false;
-			for (const auto& address : addresses) {
-				sockaddr_in node{};
-				node.sin_family = AF_INET;
-				node.sin_port = htons(uint16_t(atoi(h[1])));
-				if (inet_pton(AF_INET, address.c_str(), &node.sin_addr) == 1 && usable(node))
-					found.push_back(node);
-			}
-			continue;
-		}
-		addrinfo hints{}, *res = nullptr;
-		hints.ai_family = AF_INET;
-		hints.ai_socktype = SOCK_DGRAM;
-		if (getaddrinfo(h[0], h[1], &hints, &res) != 0 || !res) continue;
-		for (addrinfo* r = res; r; r = r->ai_next)
-			if (r->ai_family == AF_INET) found.push_back(*reinterpret_cast<sockaddr_in*>(r->ai_addr));
-		freeaddrinfo(res);
+		if (!route.valid()) return false;
+		std::vector<sockaddr_in> addresses;
+		const unsigned long parsed = std::strtoul(h[1], nullptr, 10);
+		if (parsed == 0 || parsed > 65535 ||
+		    !net::resolve_ipv4(h[0], static_cast<uint16_t>(parsed), addresses)) continue;
+		for (const auto& node : addresses)
+			if (usable(node)) found.push_back(node);
 	}
-	if (generation != vpn::routing_generation() || proxied != vpn::enabled() ||
-	    (proxied && !vpn::healthy())) return false;
+	if (!route.valid()) return false;
 	if (found.empty()) return false;
 	std::lock_guard<std::mutex> lock(impl().boot_m);
+	if (!route.valid()) return false;
 	impl().boot.insert(impl().boot.end(), found.begin(), found.end());
 	return true;
 }
@@ -2498,8 +2457,10 @@ void net_loop() {
 	Impl& I = impl();
 	std::vector<pollfd> fds;
 	std::vector<std::pair<Torrent*, Peer*>> who;
+	size_t listener_fds = 0;
 	double next_upkeep = 0;
 	bool listener_attempted = true;
+	double listener_retry_at = 0;
 	uint64_t generation = vpn::routing_generation();
 #ifdef HAVE_DHT
 	bool dht_attempted = false;
@@ -2514,9 +2475,27 @@ void net_loop() {
 			const uint64_t current_generation = vpn::routing_generation();
 			const bool route_changed = generation != current_generation;
 			generation = current_generation;
-			if (route_changed) {
+			if (I.listener.is_open() && !I.listener.route().valid()) {
+				I.listener.close();
+				I.listen_port = 0;
 				listener_attempted = false;
-				if (I.listen_fd >= 0) close(I.listen_fd), I.listen_fd = -1;
+			}
+			if (route_changed) {
+				for (auto& t : I.torrents) {
+					t->next_dht = 0;
+					t->next_refill = 0;
+					// Drops caused by the old route (a sidecar that went away can
+					// close sockets before its health check fails) are not the
+					// peers' fault: reconnect as soon as the new route is usable.
+					for (auto& known : t->known)
+						if (!known.second.connected) known.second.retry_at = 0;
+					for (auto& seed : t->web_seeds) {
+						seed.retry_at = 0;
+						seed.backoff = 0;
+					}
+				}
+				listener_attempted = false;
+				I.listener.close();
 				I.listen_port = 0;
 				if (I.mapped_port.load()) unmap_port();
 #ifdef HAVE_DHT
@@ -2534,18 +2513,21 @@ void net_loop() {
 				dht_close_transport(I);
 #endif
 			}
-			if (vpn::enabled()) {
-				listener_attempted = false;
-				if (I.listen_fd >= 0) close(I.listen_fd), I.listen_fd = -1;
-				I.listen_port = 0;
-				if (I.mapped_port.load()) unmap_port();
-			} else {
-				if (I.listen_fd < 0 && !listener_attempted) {
-					listener_attempted = true;
-					open_listener();
-				}
+			if (vpn::enabled() && I.mapped_port.load()) unmap_port();
+			// A tunnel that recovers without a new generation (same sidecar) must
+			// also restore its tunnel-side listener: retry while it is closed.
+			if (!I.listener.is_open() && (!listener_attempted || now_seconds() >= listener_retry_at)) {
+				listener_attempted = true;
+				if (!vpn::enabled() || vpn::healthy()) open_listener();
+				listener_retry_at = now_seconds() + 5;
 			}
 #ifdef HAVE_DHT
+			if (I.dht_ok && !dht_route_ok(I)) {
+				dht_uninit();
+				I.dht_ok = false;
+				dht_close_transport(I);
+				dht_attempted = false;
+			}
 			if (!dht_attempted && now_seconds() >= dht_retry_at) {
 				dht_attempted = true;
 				dht_start();
@@ -2556,7 +2538,8 @@ void net_loop() {
 			}
 #endif
 			if (I.dht_fd >= 0) fds.push_back({I.dht_fd, POLLIN, 0});
-			if (I.listen_fd >= 0) fds.push_back({I.listen_fd, POLLIN, 0});
+			listener_fds = I.listener.poll_fd_count();
+			I.listener.add_poll_fds(fds);
 			for (auto& t : I.torrents)
 				for (auto& p : t->peers) {
 					if (p->dead || p->fd < 0) continue;
@@ -2566,7 +2549,7 @@ void net_loop() {
 						continue;
 					}
 					short ev = 0;
-					if (p->state == Peer::Connecting) ev = POLLOUT;
+					if (p->state == Peer::Connecting) ev = p->connection.events();
 					else ev = short(POLLIN | (p->out.empty() ? 0 : POLLOUT));
 					fds.push_back({p->fd, ev, 0});
 					who.push_back({t.get(), p.get()});
@@ -2580,20 +2563,26 @@ void net_loop() {
 		double now = now_seconds();
 		size_t base = 0;
 		bool dht_in = false, listen_in = false;
-		if (I.dht_fd >= 0) dht_in = n > 0 && (fds[base++].revents & POLLIN);
-		if (I.listen_fd >= 0) listen_in = n > 0 && (fds[base++].revents & POLLIN);
+		if (I.dht_fd >= 0) {
+			dht_in = n > 0 && (fds[base].revents & POLLIN);
+			++base;
+		}
+		for (size_t i = 0; i < listener_fds; ++i)
+			listen_in = listen_in || (n > 0 && (fds[base + i].revents & (POLLIN | POLLOUT | POLLERR | POLLHUP)));
+		base += listener_fds;
 #ifdef HAVE_DHT
 		dht_poll(dht_in, now);
 #else
 		(void)dht_in;
 #endif
-		if (listen_in) accept_peers(now);
+		if (listen_in || (I.listener.is_open() && I.listener.route().vpn)) accept_peers(now);
 		for (size_t i = 0; i < who.size(); i++) {
 			short re = fds[base + i].revents;
 			Torrent* t = who[i].first;
 			Peer* p = who[i].second;
 			if (!re || p->dead || t->stopped) continue;
-			if (re & POLLOUT) on_writable(t, p, now);
+			if (p->state == Peer::Connecting || (re & POLLOUT)) on_writable(t, p, now);
+			if (p->state == Peer::Connecting) continue;
 			if (!p->dead && (re & POLLIN)) on_readable(t, p, now);
 			if (!p->dead && (re & (POLLERR | POLLHUP | POLLNVAL)) && !(re & POLLIN)) drop_peer(t, p, "socket error");
 			if (!p->dead && !p->out.empty()) on_writable(t, p, now);
@@ -2614,8 +2603,15 @@ void net_loop() {
 		}
 		// Flush what upkeep and the handlers queued
 		for (auto& t : I.torrents)
-			for (auto& p : t->peers)
+			for (auto& p : t->peers) {
+				while (!p->dead && !p->uploads.empty() && p->uploads.front()->ready && p->out.size() < 64u * 1024) {
+					const auto& frame = p->uploads.front()->frame;
+					if (frame.empty()) { drop_peer(t.get(), p.get(), "upload cache unavailable"); break; }
+					p->out += frame;
+					p->uploads.pop_front();
+				}
 				if (!p->dead && p->state != Peer::Connecting && !p->out.empty()) on_writable(t.get(), p.get(), now);
+			}
 		// Remove closed peers and stopped torrents
 		for (auto& t : I.torrents) {
 			auto& v = t->peers;
@@ -2631,6 +2627,8 @@ void net_loop() {
 			if ((*it)->stopped) {
 				for (auto& th : (*it)->tracker_threads)
 					if (th.joinable()) th.join();
+				for (auto& th : (*it)->web_threads)
+					if (th.joinable()) th.join();
 				dlog("torrent %s: stopped", (*it)->hex.c_str());
 				it = I.torrents.erase(it);
 			} else {
@@ -2643,11 +2641,15 @@ void net_loop() {
 	for (auto& t : I.torrents) {
 		t->stopped = true;
 		for (auto& p : t->peers)
-			if (p->fd >= 0) close(p->fd), p->fd = -1;
+			if (p->fd >= 0) close_peer(t.get(), p.get(), now_seconds());
 		for (auto& th : t->tracker_threads)
+			if (th.joinable()) th.join();
+		for (auto& th : t->web_threads)
 			if (th.joinable()) th.join();
 	}
 	I.torrents.clear();
+	I.listener.close();
+	I.listen_port = 0;
 #ifdef HAVE_DHT
 	if (I.dht_ok) {
 		dht_save();
@@ -2673,7 +2675,13 @@ bool wait_stoppable(Torrent* t, double seconds) {
 
 int64_t bytes_left(Torrent* t) { return t->has_meta ? t->total : 1ll << 30; }
 
-bool announce_http(Torrent* t, const std::string& url, bool first, std::vector<sockaddr_in>& peers, int* interval) {
+int bounded_count(int64_t value) {
+	return value < 0 ? -1 : int(std::min<int64_t>(value, 10000000));
+}
+
+bool announce_http(Torrent* t, const std::string& url, bool first, std::vector<sockaddr_in>& peers, int* interval,
+                   SwarmCounts* swarm = nullptr) {
+	if (vpn::enabled() && (!vpn::healthy() || http_local_redirect_target(url))) return false;
 	std::string u = url + (url.find('?') == std::string::npos ? "?" : "&");
 	u += "info_hash=" + pct_encode(std::string(reinterpret_cast<const char*>(t->ih), 20));
 	u += "&peer_id=" + pct_encode(impl().peer_id);
@@ -2698,6 +2706,10 @@ bool announce_http(Torrent* t, const std::string& url, bool first, std::vector<s
 		}
 	}
 	*interval = int(d.get_int("interval", 0));
+	if (swarm) {
+		swarm->seeders = bounded_count(d.get_int("complete", -1));
+		swarm->leechers = bounded_count(d.get_int("incomplete", -1));
+	}
 	return true;
 }
 
@@ -2706,236 +2718,199 @@ bool udp_route_ok(Torrent* t, uint64_t generation, bool proxied) {
 	       proxied == vpn::enabled() && (!proxied || vpn::healthy());
 }
 
-// Each tracker owns a UDP association, including its TCP control connection.
+// One association per worker, reused across trackers, announces and scrapes.
 struct TrackerUdp {
-	int fd = -1, control = -1;
+	net::UdpSocket socket;
 	uint64_t generation = 0;
 	bool proxied = false;
-	std::string destination, pinned_source;
-	~TrackerUdp() {
-		if (fd >= 0) close(fd);
-		if (control >= 0) close(control);
-	}
-	bool control_alive() const {
-		if (!proxied) return true;
-		pollfd p{control, POLLIN, 0};
-		if (poll(&p, 1, 0) < 0) return false;
-		// The server must not send data after the association reply.
-		return !(p.revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL));
-	}
+	sockaddr_in target{};
+	// BEP 15 connection id: valid for one minute, for one tracker and route.
+	std::string connection;
+	sockaddr_in connection_target{};
+	uint64_t connection_generation = 0;
+	double connection_at = 0;
 };
 
-bool tracker_control_io(Torrent* t, TrackerUdp& udp, void* data, size_t size, bool writing) {
-	char* p = static_cast<char*>(data);
-	double deadline = now_seconds() + 4;
-	while (size && now_seconds() < deadline) {
-		if (!udp_route_ok(t, udp.generation, true)) return false;
-		pollfd pf{udp.control, short(writing ? POLLOUT : POLLIN), 0};
-		int r = poll(&pf, 1, 100);
-		if (r < 0 && errno == EINTR) continue;
-		if (r < 0 || (pf.revents & (POLLERR | POLLHUP | POLLNVAL))) return false;
-		if (!r) continue;
-		ssize_t n = writing ? send(udp.control, p, size, MSG_NOSIGNAL) : recv(udp.control, p, size, 0);
-		if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
-		if (n <= 0) return false;
-		p += n;
-		size -= size_t(n);
-	}
-	return size == 0 && udp_route_ok(t, udp.generation, true);
+// Swarm size reported by one tracker is recorded per tracker URL.
+void record_swarm(Torrent* t, const std::string& tracker, const SwarmCounts& counts) {
+	if (!counts.known()) return;
+	std::lock_guard<std::mutex> lock(t->trk_m);
+	SwarmCounts& stored = t->swarm[tracker];
+	if (counts.seeders >= 0) stored.seeders = counts.seeders;
+	if (counts.leechers >= 0) stored.leechers = counts.leechers;
+	if (counts.completed >= 0) stored.completed = counts.completed;
 }
 
-bool tracker_associate(Torrent* t, TrackerUdp& udp, const std::string& host, uint16_t port) {
-	sockaddr_in proxy{};
-	if (!udp_route_ok(t, udp.generation, true) || !proxy_address(vpn::proxy_url(), proxy)) return false;
-	udp.control = socket(AF_INET, SOCK_STREAM, 0);
-	if (udp.control < 0) return false;
-	set_nonblocking(udp.control);
-	int r = connect(udp.control, reinterpret_cast<sockaddr*>(&proxy), sizeof(proxy));
-	if (r < 0 && errno != EINPROGRESS) return false;
-	if (r < 0) {
-		double deadline = now_seconds() + 4;
-		for (;;) {
-			if (!udp_route_ok(t, udp.generation, true) || now_seconds() >= deadline) return false;
-			pollfd pf{udp.control, POLLOUT, 0};
-			r = poll(&pf, 1, 100);
-			if (r < 0 && errno == EINTR) continue;
-			if (r < 0 || (pf.revents & (POLLERR | POLLHUP | POLLNVAL))) return false;
-			if (r > 0) break;
-		}
-		int error = 0;
-		socklen_t len = sizeof(error);
-		if (getsockopt(udp.control, SOL_SOCKET, SO_ERROR, &error, &len) || error) return false;
-	}
-	char greeting[] = {5, 1, 0}, reply[4];
-	if (!tracker_control_io(t, udp, greeting, sizeof(greeting), true) ||
-	    !tracker_control_io(t, udp, reply, 2, false) || reply[0] != 5 || reply[1] != 0) return false;
-	char request[] = {5, 3, 0, 1, 0, 0, 0, 0, 0, 0};
-	if (!tracker_control_io(t, udp, request, sizeof(request), true) ||
-	    !tracker_control_io(t, udp, reply, 4, false) || reply[0] != 5 || reply[1] != 0 ||
-	    reply[2] != 0) return false;
-	sockaddr_in to{};
-	to.sin_family = AF_INET;
-	if (reply[3] == 1) {
-		char relay[6];
-		if (!tracker_control_io(t, udp, relay, sizeof(relay), false)) return false;
-		memcpy(&to.sin_addr, relay, 4);
-		memcpy(&to.sin_port, relay + 4, 2);
-	} else if (reply[3] == 3) {
-		unsigned char length;
-		if (!tracker_control_io(t, udp, &length, 1, false) || !length) return false;
-		std::string name(size_t(length), '\0');
-		if (!tracker_control_io(t, udp, &name[0], name.size(), false) ||
-		    !tracker_control_io(t, udp, &to.sin_port, 2, false)) return false;
-		if (name.find('\0') != std::string::npos) return false;
-		if (name == "localhost") to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-		else if (inet_pton(AF_INET, name.c_str(), &to.sin_addr) != 1) return false;
-	} else return false;
-	if (to.sin_addr.s_addr == htonl(INADDR_ANY)) to.sin_addr = proxy.sin_addr;
-	if (to.sin_addr.s_addr != htonl(INADDR_LOOPBACK) || !to.sin_port) return false;
-	in_addr ip{};
-	if (inet_pton(AF_INET, host.c_str(), &ip) == 1) {
-		udp.destination.assign(1, char(1));
-		udp.destination.append(reinterpret_cast<const char*>(&ip), 4);
-	} else {
-		if (host.empty() || host.size() > 255 || host.find('\0') != std::string::npos) return false;
-		udp.destination.assign(1, char(3));
-		udp.destination += char(host.size());
-		udp.destination += host;
-	}
-	udp.destination += char(port >> 8);
-	udp.destination += char(port);
-	udp.fd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (udp.fd < 0 || !udp_route_ok(t, udp.generation, true) || !udp.control_alive()) return false;
-	return connect(udp.fd, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == 0;
+// BEP 48: only announce URLs whose last path element starts with "announce"
+// have a scrape URL ("announce" replaced by "scrape", the rest unchanged).
+std::string scrape_url(const std::string& announce) {
+	const size_t query = announce.find('?');
+	const std::string base = announce.substr(0, query);
+	const std::string rest = query == std::string::npos ? std::string() : announce.substr(query);
+	const size_t scheme = base.find("://");
+	const size_t slash = base.rfind('/');
+	if (scheme == std::string::npos || slash == std::string::npos || slash <= scheme + 2 ||
+	    base.compare(slash + 1, 8, "announce") != 0) return {};
+	return base.substr(0, slash + 1) + "scrape" + base.substr(slash + 9) + rest;
 }
 
-bool tracker_unframe(TrackerUdp& udp, const char* data, size_t size, std::string& payload, uint32_t tid) {
-	if (size < 4 || data[0] || data[1] || data[2]) return false;
-	size_t address_size;
-	if (uint8_t(data[3]) == 1) address_size = 7;
-	else if (uint8_t(data[3]) == 3 && size >= 5 && uint8_t(data[4])) address_size = 4 + uint8_t(data[4]);
-	else if (uint8_t(data[3]) == 4) address_size = 19;
-	else return false;
-	if (size < 3 + address_size + 8) return false;
-	std::string source(data + 3, address_size);
-	if (source.substr(source.size() - 2) != udp.destination.substr(udp.destination.size() - 2)) return false;
-	if (!udp.pinned_source.empty()) {
-		if (source != udp.pinned_source) return false;
-	} else if (uint8_t(udp.destination[0]) == 1 || uint8_t(source[0]) == 3) {
-		if (source != udp.destination) return false;
-	}
-	const char* body = data + 3 + address_size;
-	if (be32(body + 4) != tid) return false;
-	// A relay may resolve a domain to IPv4. Pin the first transaction-matched
-	// source, so the subsequent announce must come from the same endpoint.
-	udp.pinned_source = source;
-	payload.assign(body, size - 3 - address_size);
-	return true;
+bool scrape_http(Torrent* t, const std::string& url, SwarmCounts& out) {
+	if (vpn::enabled() && (!vpn::healthy() || http_local_redirect_target(url))) return false;
+	std::string u = scrape_url(url);
+	if (u.empty()) return false;
+	u += (u.find('?') == std::string::npos ? "?" : "&");
+	u += "info_hash=" + pct_encode(std::string(reinterpret_cast<const char*>(t->ih), 20));
+	HttpResponse r = http_get(u, 15, &t->stopped, {}, 256u * 1024);
+	if (!r.ok()) return false;
+	BValue d;
+	if (!bdecode(r.body, d) || !d.is_dict() || d.get("failure reason")) return false;
+	const BValue* files = d.get("files");
+	const BValue* entry = files ? files->get(std::string(reinterpret_cast<const char*>(t->ih), 20)) : nullptr;
+	if (!entry || !entry->is_dict()) return false;
+	out.seeders = bounded_count(entry->get_int("complete", -1));
+	out.leechers = bounded_count(entry->get_int("incomplete", -1));
+	out.completed = bounded_count(entry->get_int("downloaded", -1));
+	return out.known();
 }
 
 bool udp_exchange(Torrent* t, TrackerUdp& udp, const std::string& req, std::string& resp, uint32_t tid) {
 	for (int attempt = 0; attempt < 2; attempt++) {
-		if (!udp_route_ok(t, udp.generation, udp.proxied) || !udp.control_alive()) return false;
-		std::string packet = udp.proxied ? std::string(3, '\0') + udp.destination + req : req;
-		if (send(udp.fd, packet.data(), packet.size(), 0) != ssize_t(packet.size())) return false;
+		if (!udp_route_ok(t, udp.generation, udp.proxied) || !udp.socket.alive() ||
+		    !udp.socket.send_to(udp.target, req.data(), req.size())) return false;
 		double until = now_seconds() + 4 + attempt * 4;
 		while (now_seconds() < until) {
-			if (!udp_route_ok(t, udp.generation, udp.proxied) || !udp.control_alive()) return false;
-			pollfd pf{udp.fd, POLLIN, 0};
-			if (poll(&pf, 1, 100) <= 0) continue;
+			if (!udp_route_ok(t, udp.generation, udp.proxied) || !udp.socket.alive()) return false;
+			pollfd pf{udp.socket.fd(), POLLIN, 0};
+			const int ready = poll(&pf, 1, 100);
+			if (ready < 0 && errno != EINTR) return false;
+			if (ready <= 0 || !(pf.revents & POLLIN)) continue;
 			char buf[65536];
-			ssize_t n = recv(udp.fd, buf, sizeof(buf), 0);
+			sockaddr_in from{};
+			char* payload = nullptr;
+			ssize_t n = udp.socket.receive(buf, sizeof(buf), from, &payload);
 			if (n < 8) continue;
-			if (!udp_route_ok(t, udp.generation, udp.proxied) || !udp.control_alive()) return false;
-			if (udp.proxied) {
-				if (tracker_unframe(udp, buf, size_t(n), resp, tid)) return true;
-				continue;
-			}
-			if (be32(buf + 4) != tid) continue;
-			resp.assign(buf, size_t(n));
+			if (!udp_route_ok(t, udp.generation, udp.proxied) || !udp.socket.alive()) return false;
+			if (from.sin_addr.s_addr != udp.target.sin_addr.s_addr || from.sin_port != udp.target.sin_port ||
+			    be32(payload + 4) != tid) continue;
+			resp.assign(payload, size_t(n));
 			return true;
 		}
 	}
 	return false;
 }
 
-bool announce_udp(Torrent* t, const std::string& url, bool first, std::vector<sockaddr_in>& peers, int* interval) {
-	TrackerUdp udp;
-	// Routing mode is fixed during App::init before torrent workers start.
-	// The settings toggle is restart-required; shutdown joins these workers
-	// before stopping the sidecar, so direct mode cannot flip mid-announce.
-	udp.generation = vpn::routing_generation();
-	udp.proxied = vpn::enabled();
-	if (!udp_route_ok(t, udp.generation, udp.proxied)) return false;
-	// udp://host:port[/announce]
+// Resolves udp://host:port[/path] through the current route's resolver and
+// keeps the worker's single association open on that route.
+bool udp_tracker_target(Torrent* t, TrackerUdp& udp, const std::string& url) {
+	const auto route = net::current_route();
+	if (!route.valid() || t->stopped || !starts_with(url, "udp://")) return false;
 	std::string rest = url.substr(6);
 	size_t slash = rest.find('/');
 	if (slash != std::string::npos) rest = rest.substr(0, slash);
 	size_t colon = rest.rfind(':');
 	if (colon == std::string::npos) return false;
 	std::string host = rest.substr(0, colon), port = rest.substr(colon + 1);
-	bool connected = false;
-	if (udp.proxied) {
-		unsigned value = 0;
-		if (port.empty()) return false;
-		for (char c : port) {
-			if (c < '0' || c > '9') return false;
-			unsigned digit = unsigned(c - '0');
-			if (value > (65535u - digit) / 10u) return false;
-			value = value * 10 + digit;
-		}
-		if (!value) return false;
-		connected = tracker_associate(t, udp, host, uint16_t(value));
-	} else {
-		addrinfo hints{}, *res = nullptr;
-		hints.ai_family = AF_INET;
-		hints.ai_socktype = SOCK_DGRAM;
-		if (getaddrinfo(host.c_str(), port.c_str(), &hints, &res) != 0 || !res) return false;
-		sockaddr_in to = *reinterpret_cast<sockaddr_in*>(res->ai_addr);
-		freeaddrinfo(res);
-		if (!udp_route_ok(t, udp.generation, false)) return false;
-		udp.fd = socket(AF_INET, SOCK_DGRAM, 0);
-		if (udp.fd >= 0 && udp_route_ok(t, udp.generation, false))
-			connected = connect(udp.fd, reinterpret_cast<sockaddr*>(&to), sizeof(to)) == 0;
+	unsigned value = 0;
+	if (port.empty()) return false;
+	for (char c : port) {
+		if (c < '0' || c > '9') return false;
+		const unsigned digit = unsigned(c - '0');
+		if (value > (65535u - digit) / 10u) return false;
+		value = value * 10 + digit;
 	}
-	bool ok = false;
-	if (connected) {
-		uint32_t tid;
-		random_bytes(&tid, 4);
-		std::string req;
-		put64(req, 0x41727101980ull);
-		put32(req, 0);  // connect
-		put32(req, tid);
-		std::string resp;
-		if (udp_exchange(t, udp, req, resp, tid) && resp.size() >= 16 && be32(resp.data()) == 0) {
-			std::string conn = resp.substr(8, 8);
-			random_bytes(&tid, 4);
-			uint32_t key;
-			random_bytes(&key, 4);
-			req.clear();
-			req += conn;
-			put32(req, 1);  // announce
-			put32(req, tid);
-			req.append(reinterpret_cast<const char*>(t->ih), 20);
-			req += impl().peer_id;
-			put64(req, 0);                       // downloaded
-			put64(req, uint64_t(bytes_left(t)));  // left
-			put64(req, 0);                       // uploaded
-			put32(req, first ? 2 : 0);           // event: started / none
-			put32(req, 0);                       // ip
-			put32(req, key);
-			put32(req, 200);  // num want
-			int port = announce_port();
-			req += char(port >> 8), req += char(port & 0xff);
-			if (udp_exchange(t, udp, req, resp, tid) && resp.size() >= 20 && be32(resp.data()) == 1 &&
-			    udp_route_ok(t, udp.generation, udp.proxied) && udp.control_alive()) {
-				*interval = int(be32(resp.data() + 8));
-				parse_compact(resp.substr(20), peers);
-				ok = true;
-			}
-		}
+	if (!value) return false;
+	std::vector<sockaddr_in> addresses;
+	if (!net::resolve_ipv4(host, static_cast<uint16_t>(value), addresses) || addresses.empty()) return false;
+	if (!route.valid()) return false;
+	udp.target = addresses.front();
+	if (udp.socket.alive() && udp.socket.route().generation != route.generation) udp.socket.close();
+	if (!udp.socket.alive() && !udp.socket.open(0, 4000, &t->stopped)) return false;
+	udp.generation = route.generation;
+	udp.proxied = route.vpn;
+	return udp_route_ok(t, udp.generation, udp.proxied);
+}
+
+// BEP 15 connect, reusing a connection id for up to a minute.
+bool udp_tracker_connection(Torrent* t, TrackerUdp& udp, std::string& connection) {
+	const double now = now_seconds();
+	if (udp.connection.size() == 8 && now - udp.connection_at < 55 &&
+	    udp.connection_generation == udp.generation &&
+	    udp.connection_target.sin_addr.s_addr == udp.target.sin_addr.s_addr &&
+	    udp.connection_target.sin_port == udp.target.sin_port) {
+		connection = udp.connection;
+		return true;
 	}
-	return ok;
+	udp.connection.clear();
+	uint32_t tid;
+	random_bytes(&tid, 4);
+	std::string req;
+	put64(req, 0x41727101980ull);
+	put32(req, 0);  // connect
+	put32(req, tid);
+	std::string resp;
+	if (!udp_exchange(t, udp, req, resp, tid) || resp.size() < 16 || be32(resp.data()) != 0) return false;
+	udp.connection = resp.substr(8, 8);
+	udp.connection_target = udp.target;
+	udp.connection_generation = udp.generation;
+	udp.connection_at = now;
+	connection = udp.connection;
+	return true;
+}
+
+bool announce_udp(Torrent* t, TrackerUdp& udp, const std::string& url, bool first,
+                  std::vector<sockaddr_in>& peers, int* interval, SwarmCounts* swarm = nullptr) {
+	std::string conn, resp;
+	if (!udp_tracker_target(t, udp, url) || !udp_tracker_connection(t, udp, conn)) return false;
+	uint32_t tid, key;
+	random_bytes(&tid, 4);
+	random_bytes(&key, 4);
+	std::string req = conn;
+	put32(req, 1);  // announce
+	put32(req, tid);
+	req.append(reinterpret_cast<const char*>(t->ih), 20);
+	req += impl().peer_id;
+	put64(req, 0);                       // downloaded
+	put64(req, uint64_t(bytes_left(t)));  // left
+	put64(req, 0);                       // uploaded
+	put32(req, first ? 2 : 0);           // event: started / none
+	put32(req, 0);                       // ip: the tracker uses the packet's (tunnel) source
+	put32(req, key);
+	put32(req, 200);  // num want
+	int port = announce_port();
+	req += char(port >> 8), req += char(port & 0xff);
+	if (!udp_exchange(t, udp, req, resp, tid) || resp.size() < 20 || be32(resp.data()) != 1 ||
+	    !udp_route_ok(t, udp.generation, udp.proxied) || !udp.socket.alive()) {
+		udp.connection.clear();  // an expired id is a likely cause; reconnect next time
+		return false;
+	}
+	*interval = int(be32(resp.data() + 8));
+	if (swarm) {
+		swarm->leechers = bounded_count(int64_t(be32(resp.data() + 12)));
+		swarm->seeders = bounded_count(int64_t(be32(resp.data() + 16)));
+	}
+	parse_compact(resp.substr(20), peers);
+	return true;
+}
+
+// BEP 15 scrape over the same association and connection id.
+bool scrape_udp(Torrent* t, TrackerUdp& udp, const std::string& url, SwarmCounts& out) {
+	std::string conn, resp;
+	if (!udp_tracker_target(t, udp, url) || !udp_tracker_connection(t, udp, conn)) return false;
+	uint32_t tid;
+	random_bytes(&tid, 4);
+	std::string req = conn;
+	put32(req, 2);  // scrape
+	put32(req, tid);
+	req.append(reinterpret_cast<const char*>(t->ih), 20);
+	if (!udp_exchange(t, udp, req, resp, tid) || resp.size() < 20 || be32(resp.data()) != 2 ||
+	    !udp_route_ok(t, udp.generation, udp.proxied) || !udp.socket.alive()) {
+		udp.connection.clear();
+		return false;
+	}
+	out.seeders = bounded_count(int64_t(be32(resp.data() + 8)));
+	out.completed = bounded_count(int64_t(be32(resp.data() + 12)));
+	out.leechers = bounded_count(int64_t(be32(resp.data() + 16)));
+	return true;
 }
 
 // Asks the router (UPnP) to forward our port to the PS5, once per run, so
@@ -3003,6 +2978,8 @@ void tracker_worker(std::shared_ptr<Torrent> t, int worker) {
 	// (so the trackers get a port that works), the DHT's first nodes.
 	if (!vpn::enabled() && worker == 0 && !impl().map_started.exchange(true)) map_port();
 	int round = 0;
+	TrackerUdp udp;
+	std::map<std::string, double> last_scrape;
 	double next_bootstrap_retry = 0;
 	uint64_t bootstrap_generation = vpn::routing_generation();
 	while (!tp->stopped) {
@@ -3010,7 +2987,16 @@ void tracker_worker(std::shared_ptr<Torrent> t, int worker) {
 		if (bootstrap_generation != current_generation) {
 			bootstrap_generation = current_generation;
 			next_bootstrap_retry = 0;
+			udp.socket.close();
+			last_scrape.clear();
+			round = 0;
 		}
+		if (vpn::enabled() && !vpn::healthy()) {
+			udp.socket.close();
+			if (!wait_stoppable(tp, 1)) break;
+			continue;
+		}
+		const int previously_announced_port = announce_port();
 		if (worker == kTrackerThreads - 1 && !impl().boot_started.load() &&
 		    now_seconds() >= next_bootstrap_retry && (!vpn::enabled() || vpn::healthy()) &&
 		    !impl().boot_started.exchange(true)) {
@@ -3031,13 +3017,30 @@ void tracker_worker(std::shared_ptr<Torrent> t, int worker) {
 				if (vpn::enabled() && !vpn::healthy()) continue;
 				std::vector<sockaddr_in> peers;
 				int interval = 0;
+				SwarmCounts counts;
 				uint64_t route = vpn::routing_generation();
-				bool ok = starts_with(list[i], "udp://") ? announce_udp(tp, list[i], round == 0, peers, &interval)
-				                                         : announce_http(tp, list[i], round == 0, peers, &interval);
-				if (ok && route == vpn::routing_generation() && (!vpn::enabled() || vpn::healthy())) {
+				const bool udp_tracker = starts_with(list[i], "udp://");
+				bool ok = udp_tracker
+				    ? announce_udp(tp, udp, list[i], round == 0, peers, &interval, &counts)
+				    : announce_http(tp, list[i], round == 0, peers, &interval, &counts);
+				const auto route_still_ok = [&] {
+					return route == vpn::routing_generation() && (!vpn::enabled() || vpn::healthy());
+				};
+				if (ok && route_still_ok()) {
 					std::lock_guard<std::mutex> lock(tp->trk_m);
 					tp->tracker_peers.insert(tp->tracker_peers.end(), peers.begin(), peers.end());
 					if (interval > 0 && (min_interval == 0 || interval < min_interval)) min_interval = interval;
+				}
+				if (ok && route_still_ok()) record_swarm(tp, list[i], counts);
+				// Scrape (BEP 48 / BEP 15) on the same route as the announce, at
+				// most every ten minutes per tracker.
+				double& scraped = last_scrape[list[i]];
+				if (ok && route_still_ok() && now_seconds() - scraped >= kScrapeInterval) {
+					scraped = now_seconds();
+					SwarmCounts scrape;
+					const bool answered = udp_tracker ? scrape_udp(tp, udp, list[i], scrape)
+					                                  : scrape_http(tp, list[i], scrape);
+					if (answered && route_still_ok()) record_swarm(tp, list[i], scrape);
 				}
 				if (round == 0)
 					dlog("tracker %s: %s, %zu peers", list[i].c_str(), ok ? "ok" : "no answer", peers.size());
@@ -3048,12 +3051,198 @@ void tracker_worker(std::shared_ptr<Torrent> t, int worker) {
 		// asks (5 to 30 minutes).
 		double start = now_seconds();
 		while (!tp->stopped) {
+			if (bootstrap_generation != vpn::routing_generation() ||
+			    (vpn::enabled() && (!vpn::healthy() || previously_announced_port != announce_port()))) break;
 			double waited = now_seconds() - start;
 			double wait = tp->want_peers ? 60 : std::max(300, std::min(min_interval, 1800));
 			if (waited >= wait) break;
 			if (waited >= kStallRecoveryDelay && tp->discovery_generation.load() != discovery) break;
 			if (!wait_stoppable(tp, 1)) break;
 		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// HTTP web seeds (BEP 19), their own threads: HTTP blocks
+
+// The engine mutex may be held while joining this thread (see net_loop), so
+// never block on it: give up as soon as the torrent stops.
+bool lock_unless_stopped(Torrent* t, std::unique_lock<std::mutex>& lock) {
+	while (!lock.try_lock()) {
+		if (t->stopped) return false;
+		usleep(1000);
+	}
+	if (!t->stopped) return true;
+	lock.unlock();
+	return false;
+}
+
+// BEP 19: a single-file torrent's URL names the file itself unless it ends
+// in '/'; otherwise the torrent name and file path are appended.
+std::string web_seed_file_url(const std::string& base, const Torrent* t, const FileInfo& file) {
+	if (!t->multi_file && !base.empty() && base.back() != '/') return base;
+	std::string url = base;
+	if (url.empty() || url.back() != '/') url += '/';
+	size_t start = 0;
+	for (;;) {
+		const size_t slash = file.path.find('/', start);
+		url += pct_encode(file.path.substr(start, slash == std::string::npos ? std::string::npos : slash - start));
+		if (slash == std::string::npos) break;
+		url += '/';
+		start = slash + 1;
+	}
+	return url;
+}
+
+bool parse_content_range(const std::string& value, int64_t& first, int64_t& last) {
+	long long a = 0, b = 0;
+	char total[32] = "";
+	if (sscanf(value.c_str(), "bytes %lld-%lld/%31s", &a, &b, total) != 3) return false;
+	first = a;
+	last = b;
+	return a >= 0 && b >= a;
+}
+
+// One byte range of one file: exactly the requested bytes or failure.
+bool fetch_web_range(Torrent* t, const std::string& url, int64_t offset, int64_t length, int64_t file_size,
+                     std::string& out) {
+	if (!http_valid_url(url) || (vpn::enabled() && (!vpn::healthy() || http_local_redirect_target(url))))
+		return false;
+	const std::string range = "Range: bytes=" + std::to_string(offset) + "-" + std::to_string(offset + length - 1);
+	// Bounded by the piece size; a slow seed must not hold a piece for long.
+	const long timeout = long(std::min<int64_t>(120, 15 + length / (256 * 1024)));
+	HttpResponse r = http_get(url, timeout, &t->stopped, {range}, size_t(length));
+	if (!r.error.empty() || int64_t(r.body.size()) != length) return false;
+	int64_t first = -1, last = -1;
+	if (r.status == 206) {
+		if (!parse_content_range(r.content_range, first, last) || first != offset || last != offset + length - 1)
+			return false;
+	} else if (r.status != 200 || offset != 0 || length != file_size) {
+		return false;  // a whole-file reply only matches a whole-file range
+	}
+	if (out.empty()) out = std::move(r.body);
+	else out += r.body;
+	return true;
+}
+
+bool web_route_ok(Torrent* t, uint64_t generation, bool proxied) {
+	return !t->stopped && generation == vpn::routing_generation() && proxied == vpn::enabled() &&
+	       (!proxied || vpn::healthy());
+}
+
+// Whether a connected, unchoking peer can send this piece now.
+bool peer_can_serve(Torrent* t, int piece) {
+	for (const auto& p : t->peers)
+		if (!p->dead && p->state == Peer::Active && !p->peer_choking && peer_has(p.get(), piece)) return true;
+	return false;
+}
+
+void web_seed_worker(std::shared_ptr<Torrent> t, size_t index) {
+	Impl& I = impl();
+	Torrent* tp = t.get();
+	while (!tp->stopped) {
+		std::unique_lock<std::mutex> lock(I.mu, std::defer_lock);
+		if (!lock_unless_stopped(tp, lock)) return;
+		const double now = now_seconds();
+		const bool route_usable = !vpn::enabled() || vpn::healthy();
+		if (index >= tp->web_seeds.size() || !tp->has_meta || tp->idle || tp->wanted_dirty || !route_usable ||
+		    now < tp->web_seeds[index].retry_at) {
+			lock.unlock();
+			usleep(200 * 1000);
+			continue;
+		}
+		// The next wanted piece no one is assembling. The reader's urgent head
+		// stays with unchoking peers that have it; otherwise a web seed takes it.
+		int piece = -1;
+		const size_t urgent = std::min(tp->wanted.size(), std::max<size_t>(2, tp->urgent_wanted));
+		for (size_t wi = 0; wi < tp->wanted.size() && piece < 0; wi++) {
+			const int w = tp->wanted[wi];
+			if (tp->have[size_t(w)] || tp->disk_pending.count(w) || tp->web_claimed.count(w)) continue;
+			auto it = tp->active.find(w);
+			if (it != tp->active.end()) {
+				const Piece& pc = it->second;
+				bool untouched = pc.got_count == 0;
+				for (uint8_t asked : pc.asked) untouched = untouched && asked == 0;
+				if (!untouched) continue;
+			}
+			if (wi < urgent && peer_can_serve(tp, w)) continue;
+			const int64_t bytes = tp->piece_size(w);
+			if (it != tp->active.end()) tp->active.erase(it);  // returns its reservation first
+			if (!make_payload_room_locked(tp, bytes, wi < urgent)) break;
+			piece = w;
+		}
+		if (piece < 0) {
+			lock.unlock();
+			usleep(200 * 1000);
+			continue;
+		}
+		const int64_t bytes = tp->piece_size(piece);
+		std::shared_ptr<PayloadReservation> memory;
+		try {
+			memory = std::make_shared<PayloadReservation>(bytes);
+		} catch (const std::bad_alloc&) {
+			lock.unlock();
+			usleep(200 * 1000);
+			continue;
+		}
+		tp->web_claimed.insert(piece);
+		struct Segment { std::string url; int64_t offset, length, file_size; };
+		std::vector<Segment> segments;
+		const int64_t begin = int64_t(piece) * tp->plen, end = begin + bytes;
+		for (const FileInfo& f : tp->files) {
+			const int64_t from = std::max(begin, f.offset), to = std::min(end, f.offset + f.size);
+			if (from < to) segments.push_back({web_seed_file_url(tp->web_seeds[index].url, tp, f),
+			                                   from - f.offset, to - from, f.size});
+		}
+		const uint64_t generation = vpn::routing_generation();
+		const bool proxied = vpn::enabled();
+		lock.unlock();
+
+		std::string data;
+		bool ok = !segments.empty();
+		for (const auto& segment : segments) {
+			if (!ok || !web_route_ok(tp, generation, proxied)) { ok = false; break; }
+			ok = fetch_web_range(tp, segment.url, segment.offset, segment.length, segment.file_size, data);
+		}
+		ok = ok && int64_t(data.size()) == bytes;
+
+		if (!lock_unless_stopped(tp, lock)) return;
+		tp->web_claimed.erase(piece);
+		auto& seed = tp->web_seeds[index];
+		const double done = now_seconds();
+		if (ok && web_route_ok(tp, generation, proxied) && !tp->have[size_t(piece)] &&
+		    !tp->disk_pending.count(piece) && !tp->active.count(piece)) {
+			const int nb = tp->blocks(piece);
+			DiskJob job;
+			job.torrent = t;
+			job.index = piece;
+			job.received_at = done;
+			job.piece.memory = std::move(memory);
+			job.piece.data = std::move(data);
+			job.piece.got.assign(size_t(nb), 1);
+			job.piece.asked.assign(size_t(nb), 0);
+			job.piece.asked_at.assign(size_t(nb), 0);
+			job.piece.from.assign(size_t(nb), kWebSeedSender - index);
+			job.piece.got_count = nb;
+			tp->bytes_window += bytes;
+			tp->unique_window += bytes;
+			tp->last_payload = done;
+			tp->web_bytes += bytes;
+			seed.bytes += bytes;
+			seed.backoff = 0;
+			seed.failures = 0;
+			tp->disk_pending.insert(piece);
+			tp->disk_pending_bytes += bytes;
+			I.disk_jobs.push_back(std::move(job));
+		} else if (!ok && !tp->stopped) {
+			++seed.failures;
+			seed.backoff = std::min(kWebSeedMaxRetry, std::max(kWebSeedRetry, seed.backoff * 2));
+			seed.retry_at = done + seed.backoff;
+			if (seed.failures <= 3)
+				dlog("torrent %s: web seed %zu failed piece %d; retry in %.0f s", tp->hex.c_str(), index, piece,
+				     seed.backoff);
+		}
+		I.cv.notify_all();
 	}
 }
 
@@ -3071,7 +3260,7 @@ void ensure_running() {
 	std::string pid(id);
 	for (int i = 0; i < 12; i++) pid += al[r[i] % 36];
 	I.peer_id = pid;
-	if (I.listen_fd < 0) open_listener();
+	if (!I.listener.is_open()) open_listener();
 	I.net = std::thread(net_loop);
 }
 
@@ -3130,8 +3319,15 @@ void Engine::shutdown() {
 void Engine::start(const std::string& hex_in, const std::vector<std::string>& trackers_in) {
 	Impl& I = impl();
 	std::string hex = lower(hex_in);
-	std::vector<std::string> trackers;
+	std::vector<std::string> trackers, web_seeds;
 	for (auto x : trackers_in) {
+		if (starts_with(x, "webseed:")) {
+			x = x.substr(8);
+			if (http_valid_url(x) && web_seeds.size() < kMaxWebSeeds &&
+			    std::find(web_seeds.begin(), web_seeds.end(), x) == web_seeds.end())
+				web_seeds.push_back(x);
+			continue;
+		}
 		if (starts_with(x, "tracker:")) x = x.substr(8);
 		if (starts_with(x, "dht:")) continue;
 		if ((starts_with(x, "udp://") || starts_with(x, "http://") || starts_with(x, "https://")) &&
@@ -3144,9 +3340,18 @@ void Engine::start(const std::string& hex_in, const std::vector<std::string>& tr
 	std::lock_guard<std::mutex> lock(I.mu);
 	ensure_running();
 	if (auto t = find_locked(hex)) {
-		std::lock_guard<std::mutex> tl(t->trk_m);
-		for (auto& x : trackers)
-			if (std::find(t->trackers.begin(), t->trackers.end(), x) == t->trackers.end()) t->trackers.push_back(x);
+		{
+			std::lock_guard<std::mutex> tl(t->trk_m);
+			for (auto& x : trackers)
+				if (std::find(t->trackers.begin(), t->trackers.end(), x) == t->trackers.end()) t->trackers.push_back(x);
+		}
+		for (auto& url : web_seeds) {
+			bool known = false;
+			for (const auto& seed : t->web_seeds) known = known || seed.url == url;
+			if (known || t->web_seeds.size() >= kMaxWebSeeds) continue;
+			t->web_seeds.push_back({url});
+			t->web_threads.emplace_back(web_seed_worker, t, t->web_seeds.size() - 1);
+		}
 		t->started = now_seconds();  // fresh grace period before pausing
 		return;
 	}
@@ -3176,6 +3381,11 @@ void Engine::start(const std::string& hex_in, const std::vector<std::string>& tr
 	     limits.peers, limits.floor, limits.requests, (long long)(limits.active_bytes >> 20));
 	I.torrents.push_back(t);
 	for (int w = 0; w < kTrackerThreads; w++) t->tracker_threads.emplace_back(tracker_worker, t, w);
+	for (auto& url : web_seeds) {
+		t->web_seeds.push_back({url});
+		t->web_threads.emplace_back(web_seed_worker, t, t->web_seeds.size() - 1);
+	}
+	if (!web_seeds.empty()) dlog("torrent %s: %zu web seeds", hex.c_str(), web_seeds.size());
 }
 
 bool Engine::wait_metadata(const std::string& hex, std::vector<FileInfo>& files, const std::atomic<bool>* cancel,
@@ -3236,7 +3446,19 @@ Stats Engine::stats(const std::string& hex) {
 			if (t->has_meta && t->npieces > 0 && p->has_count == t->npieces) ++s.seeders;
 		}
 	s.known_peers = int(t->known.size());
-	s.incoming = impl().mapped_port.load() > 0;
+	// Direct: the router mapped our port. VPN: a provider-forwarded port is
+	// configured and its tunnel-side listener is ready. Neither proves public
+	// reachability; only an external probe can.
+	s.incoming = vpn::enabled() ? announce_port() > 0 : impl().mapped_port.load() > 0;
+	s.web_seeds = int(t->web_seeds.size());
+	s.web_seed_bytes = t->web_bytes;
+	{
+		std::lock_guard<std::mutex> tl(t->trk_m);
+		for (const auto& entry : t->swarm) {
+			s.swarm_seeders = std::max(s.swarm_seeders, entry.second.seeders);
+			s.swarm_leechers = std::max(s.swarm_leechers, entry.second.leechers);
+		}
+	}
 	s.download_rate = t->rate;
 	if (t->has_meta && t->file >= 0) {
 		const FileInfo& f = t->files[size_t(t->file)];
@@ -3405,29 +3627,19 @@ int dht_sendto(int sockfd, const void* buf, int len, int flags, const struct soc
 	bt::Impl& state = bt::impl();
 	if (len < 0 || !to || tolen < int(sizeof(sockaddr_in)) ||
 	    state.dht_generation != vpn::routing_generation() || state.dht_proxied != vpn::enabled() ||
-	    (state.dht_proxied && (!vpn::healthy() || !bt::dht_control_alive(state)))) {
+	    (state.dht_proxied && !vpn::healthy()) || !state.dht_transport.alive()) {
 		errno = EACCES;
 		return -1;
 	}
-	if (state.dht_proxied) {
-		const auto* target = reinterpret_cast<const sockaddr_in*>(to);
-		if (!buf || sockfd != state.dht_fd || to->sa_family != AF_INET || !bt::usable(*target) ||
-		    size_t(len) > 65507u - 10u) {
-			errno = EACCES;
-			return -1;
-		}
-		std::string packet("\0\0\0\x01", 4);
-		packet.append(reinterpret_cast<const char*>(&target->sin_addr.s_addr), 4);
-		packet.append(reinterpret_cast<const char*>(&target->sin_port), 2);
-		packet.append(static_cast<const char*>(buf), size_t(len));
-		const int result = int(send(sockfd, packet.data(), packet.size(), flags));
-		if (result < 0 || size_t(result) != packet.size() || !bt::dht_route_ok(state)) {
-			if (result >= 0) errno = EACCES;
-			return -1;
-		}
-		return len;
+	if (!buf || sockfd != state.dht_fd || to->sa_family != AF_INET ||
+	    !bt::usable(*reinterpret_cast<const sockaddr_in*>(to)) ||
+	    !state.dht_transport.send_to(*reinterpret_cast<const sockaddr_in*>(to), buf, size_t(len)) ||
+	    !bt::dht_route_ok(state)) {
+		errno = EACCES;
+		return -1;
 	}
-	return int(sendto(sockfd, buf, size_t(len), flags, to, socklen_t(tolen)));
+	(void)flags;
+	return len;
 }
 int dht_blacklisted(const struct sockaddr* sa, int salen) {
 	(void)sa;

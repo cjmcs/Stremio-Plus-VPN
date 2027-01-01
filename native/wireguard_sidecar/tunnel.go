@@ -11,9 +11,9 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/cjmcs/stremio-plus-vpn/native/wireguard_sidecar/internal/netstack"
 	"golang.zx2c4.com/wireguard/conn"
 	"golang.zx2c4.com/wireguard/device"
-	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
 const (
@@ -65,6 +65,8 @@ type healthStatus struct {
 	Connections    int64  `json:"connections"`
 	ProxyListen    string `json:"proxy_listen"`
 	InboundPort    uint16 `json:"inbound_port"`
+	TunnelTCPPort  uint16 `json:"tunnel_tcp_port"`
+	TunnelUDPPort  uint16 `json:"tunnel_udp_port"`
 	InboundAddress string `json:"inbound_address,omitempty"`
 }
 

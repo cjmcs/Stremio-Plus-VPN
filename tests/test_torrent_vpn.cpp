@@ -11,6 +11,7 @@ std::atomic<bool> enabled{true}, healthy{true};
 std::string url;
 std::atomic<uint64_t> generation{0};
 std::atomic<int> http_calls{0};
+std::string last_http_url;
 std::atomic<int> resolver_calls{0};
 std::atomic<bool> resolver_available{true};
 #ifdef HAVE_UPNP
@@ -57,6 +58,14 @@ std::string read_exact(int fd, size_t count) {
 
 enum class RelayTest { Success, RouteChange, Unhealthy, ControlClosed, BadRelay };
 
+void authenticate(int client) {
+	require(read_exact(client, 3) == net::socks_greeting(), "authenticated greeting");
+	write_bytes(client, std::string("\x05\x02", 2));
+	require(read_exact(client, 20) == std::string("\x01\x07stremio\x0atest-token", 20),
+	        "SOCKS credentials");
+	write_bytes(client, std::string("\x01\x00", 2));
+}
+
 void test_udp_relay(RelayTest mode) {
 	sockaddr_in proxy{}, relay{};
 	int listener = loopback_socket(SOCK_STREAM, proxy);
@@ -71,10 +80,8 @@ void test_udp_relay(RelayTest mode) {
 			require(client >= 0, "relay accept");
 			timeval timeout{3, 0};
 			setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-			require(read_exact(client, 3) == std::string("\x05\x01\x00", 3), "UDP greeting");
-			write_bytes(client, std::string("\x05", 1));
-			write_bytes(client, std::string("\x00", 1));
-			require(read_exact(client, 10) == std::string("\x05\x03\x00\x01\0\0\0\0\0\0", 10),
+			authenticate(client);
+			require(read_exact(client, 10).substr(0, 8) == std::string("\x05\x03\x00\x01\x7f\0\0\x01", 8),
 			        "UDP associate request");
 			std::string response("\x05\x00\x00\x01", 4);
 			uint32_t ip = mode == RelayTest::BadRelay ? htonl(0xc0000201) : relay.sin_addr.s_addr;
@@ -93,11 +100,9 @@ void test_udp_relay(RelayTest mode) {
 			ssize_t n = recvfrom(datagram, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&from), &len);
 			require(n > 0, "relay receives connect datagram");
 			std::string frame(buf, size_t(n));
-			std::string header("\0\0\0\x03\x17", 5);
-			header += "tracker.invalid.example";
-			header += std::string("\x1a\xe1", 2);
+			const std::string header("\0\0\0\x01\x08\x08\x08\x08\x1a\xe1", 10);
 			require(frame.size() == header.size() + 16 && frame.substr(0, header.size()) == header,
-			        "tracker hostname stays in SOCKS frame");
+			        "tracker uses the tunnel DNS result");
 			if (mode == RelayTest::RouteChange) {
 				++generation;
 			} else if (mode == RelayTest::Unhealthy) {
@@ -106,7 +111,7 @@ void test_udp_relay(RelayTest mode) {
 				close(client);
 				client = -1;
 			} else {
-				std::string source("\0\0\0\x01\x01\x02\x03\x04\x1a\xe1", 10);
+				const std::string& source = header;
 				std::string connect;
 				bt::put32(connect, 0);
 				connect += frame.substr(header.size() + 12, 4);
@@ -149,9 +154,11 @@ void test_udp_relay(RelayTest mode) {
 		if (client >= 0) close(client);
 	});
 	bt::Torrent torrent;
+	bt::TrackerUdp udp;
 	std::vector<sockaddr_in> peers;
 	int interval = 0;
-	bool ok = bt::announce_udp(&torrent, "udp://tracker.invalid.example:6881/announce", true, peers, &interval);
+	bool ok = bt::announce_udp(&torrent, udp, "udp://tracker.invalid.example:6881/announce", true, peers, &interval);
+	udp.socket.close();
 	server.join();
 	close(listener);
 	close(datagram);
@@ -176,15 +183,28 @@ void test_direct_udp() {
 			char buf[1024];
 			sockaddr_in from{};
 			socklen_t len = sizeof(from);
-			for (int action = 0; action < 2; ++action) {
+			uint16_t source = 0;
+			// connect, announce, announce (connection id reused), scrape
+			const int actions[] = {0, 1, 1, 2};
+			const ssize_t sizes[] = {16, 98, 98, 36};
+			for (int exchange = 0; exchange < 4; ++exchange) {
+				const int action = actions[exchange];
 				ssize_t n = recvfrom(fd, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&from), &len);
-				require(n == (action ? 98 : 16), "direct tracker request");
+				require(n == sizes[exchange], "direct tracker request");
+				require(bt::be32(buf + 8) == uint32_t(action), "direct tracker action");
+				if (action) require(bt::be32(buf) == 0 && bt::be32(buf + 4) == 1234,
+				                    "connection id reused for a minute (BEP 15)");
+				if (exchange == 0) source = from.sin_port;
+				require(source == from.sin_port, "UDP tracker keeps the source port across announces");
 				std::string response;
 				bt::put32(response, uint32_t(action));
 				response.append(buf + 12, 4);
-				if (!action) bt::put64(response, 1234);
-				else {
-					bt::put32(response, 90); bt::put32(response, 0); bt::put32(response, 0);
+				if (action == 0) bt::put64(response, 1234);
+				else if (action == 1) {
+					bt::put32(response, 90); bt::put32(response, 4); bt::put32(response, 5);
+				} else {
+					require(std::string(buf + 16, 20) == std::string(20, 'S'), "scrape names the info hash");
+					bt::put32(response, 7); bt::put32(response, 11); bt::put32(response, 3);
 				}
 				require(sendto(fd, response.data(), response.size(), 0, reinterpret_cast<sockaddr*>(&from), len) ==
 				        ssize_t(response.size()), "direct tracker response");
@@ -192,32 +212,84 @@ void test_direct_udp() {
 		} catch (const std::exception& e) { error = e.what(); }
 	});
 	bt::Torrent torrent;
+	memset(torrent.ih, 'S', sizeof(torrent.ih));
+	bt::TrackerUdp udp;
 	std::vector<sockaddr_in> peers;
 	int interval = 0;
-	bool ok = bt::announce_udp(&torrent, "udp://127.0.0.1:" + std::to_string(ntohs(address.sin_port)),
-	                           true, peers, &interval);
+	bt::SwarmCounts announced, scraped;
+	const std::string tracker = "udp://127.0.0.1:" + std::to_string(ntohs(address.sin_port));
+	const bool ok = bt::announce_udp(&torrent, udp, tracker, true, peers, &interval, &announced) &&
+	                bt::announce_udp(&torrent, udp, tracker, false, peers, &interval) &&
+	                bt::scrape_udp(&torrent, udp, tracker, scraped);
 	server.join();
 	close(fd);
 	enabled = true;
 	require(error.empty(), error.c_str());
 	require(ok && interval == 90, "direct tracker remains available");
+	require(announced.leechers == 4 && announced.seeders == 5, "UDP announce reports swarm size");
+	require(scraped.seeders == 7 && scraped.completed == 11 && scraped.leechers == 3, "UDP scrape result");
+}
+
+void test_upload_verified_cache() {
+	auto torrent = std::make_shared<bt::Torrent>();
+	torrent->has_meta = true;
+	torrent->npieces = torrent->nslots = 2;
+	torrent->plen = 8;
+	torrent->total = 16;
+	torrent->have = {1, 0};
+	torrent->slot_of = {0, -1};
+	bt::ensure_slot_state(torrent.get());
+	torrent->ram[0] = std::make_shared<bt::VerifiedPiece>();
+	torrent->ram[0]->data = "verified";
+	bt::Peer peer;
+	auto message = [&](uint8_t id, const std::string& payload) {
+		bt::on_message(torrent.get(), &peer, id, payload.data(), payload.size(), now_seconds());
+	};
+	auto request = [](uint32_t piece, uint32_t begin, uint32_t length) {
+		std::string payload;
+		bt::put32(payload, piece); bt::put32(payload, begin); bt::put32(payload, length);
+		return payload;
+	};
+	const auto valid = request(0, 2, 4);
+	message(6, valid);
+	require(peer.uploads.empty(), "upload request while choked is ignored");
+	message(2, {});
+	require(peer.out == std::string("\0\0\0\1\1", 5), "interested peer receives unchoke");
+	message(6, request(0, 7, 2));
+	require(peer.uploads.empty(), "out-of-range upload rejected");
+	message(6, valid);
+	message(8, valid);
+	require(peer.uploads.empty(), "cancel removes queued upload");
+	message(6, valid);
+	require(peer.uploads.size() == 1, "upload queued for the disk worker");
+	auto& jobs = bt::impl().upload_jobs;
+	while (!jobs.empty()) {
+		bt::process_upload_job(jobs.front());
+		jobs.pop_front();
+	}
+	const auto& completed = peer.uploads.front();
+	require(completed->ready && completed->frame == std::string("\0\0\0\x0d\x07", 5) + valid.substr(0, 8) + "rifi",
+	        "upload contains only the requested verified bytes");
+	message(6, request(1, 0, 4));
+	require(peer.dead && peer.uploads.empty(), "uncached piece cannot be uploaded");
 }
 
 void test_udp_frames() {
-	bt::TrackerUdp udp;
-	udp.destination = std::string("\x01\x01\x02\x03\x04\x1a\xe1", 7);
-	std::string payload, frame("\0\0\0\x01\x01\x02\x03\x04\x1a\xe1", 10);
+	sockaddr_in from{};
+	size_t header = 0;
+	std::string frame("\0\0\0\x01\x01\x02\x03\x04\x1a\xe1", 10);
 	bt::put32(frame, 0);
 	bt::put32(frame, 123);
-	require(bt::tracker_unframe(udp, frame.data(), frame.size(), payload, 123), "valid IPv4 frame");
-	for (size_t n = 0; n < frame.size(); ++n)
-		require(!bt::tracker_unframe(udp, frame.data(), n, payload, 123), "reject truncated frame");
+	require(net::parse_udp_frame(frame.data(), frame.size(), from, header) &&
+	        header == 10 && ntohs(from.sin_port) == 6881, "valid IPv4 frame");
+	for (size_t n = 0; n < header; ++n)
+		require(!net::parse_udp_frame(frame.data(), n, from, header), "reject truncated frame");
 	std::string bad = frame;
 	bad[3] = 9;
-	require(!bt::tracker_unframe(udp, bad.data(), bad.size(), payload, 123), "reject invalid address type");
+	require(!net::parse_udp_frame(bad.data(), bad.size(), from, header), "reject invalid address type");
 	bad = frame;
-	bad[7] = 5;
-	require(!bt::tracker_unframe(udp, bad.data(), bad.size(), payload, 123), "reject wrong IPv4 source");
+	bad[8] = bad[9] = 0;
+	require(!net::parse_udp_frame(bad.data(), bad.size(), from, header), "reject zero port");
 }
 
 void test_udp_invalid_ports() {
@@ -226,11 +298,12 @@ void test_udp_invalid_ports() {
 	require(listen(listener, 1) == 0, "port test listener");
 	url = "socks5h://127.0.0.1:" + std::to_string(ntohs(proxy.sin_port));
 	bt::Torrent torrent;
+	bt::TrackerUdp udp;
 	std::vector<sockaddr_in> peers;
 	int interval = 0;
 	for (const std::string& port : {std::string("65536"), std::string("4295032831"),
 	                               std::string(4096, '9'), std::string("0"), std::string("12x")}) {
-		require(!bt::announce_udp(&torrent, "udp://tracker.invalid.example:" + port, true, peers, &interval),
+		require(!bt::announce_udp(&torrent, udp, "udp://tracker.invalid.example:" + port, true, peers, &interval),
 		        "invalid tracker port rejected");
 	}
 	pollfd pf{listener, POLLIN, 0};
@@ -274,12 +347,12 @@ void test_dht_udp_association() {
 	inbound += "response";
 	size_t inbound_size = inbound.size();
 	sockaddr_in source{};
-	require(bt::dht_unframe(inbound.data(), inbound_size, source) && inbound_size == 8 &&
-	        inbound.substr(0, inbound_size) == "response" && source.sin_addr.s_addr == htonl(0x08080808) &&
+	require(net::parse_udp_frame(inbound.data(), inbound.size(), source, inbound_size) && inbound_size == 10 &&
+	        inbound.substr(inbound_size) == "response" && source.sin_addr.s_addr == htonl(0x08080808) &&
 	        ntohs(source.sin_port) == 6881, "DHT incoming SOCKS datagram restores source and payload");
 	std::string malformed("\0\x01\0\x01\x08\x08\x08\x08\x1a\xe1response", 18);
 	inbound_size = malformed.size();
-	require(!bt::dht_unframe(malformed.data(), inbound_size, source), "DHT rejects malformed SOCKS framing");
+	require(!net::parse_udp_frame(malformed.data(), malformed.size(), source, inbound_size), "DHT rejects malformed SOCKS framing");
 
 	sockaddr_in proxy{}, relay{};
 	int listener = loopback_socket(SOCK_STREAM, proxy);
@@ -298,9 +371,8 @@ void test_dht_udp_association() {
 			require(client >= 0, "DHT proxy accept");
 			timeval timeout{3, 0};
 			setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-			require(read_exact(client, 3) == std::string("\x05\x01\x00", 3), "DHT UDP greeting");
-			write_bytes(client, std::string("\x05\x00", 2));
-			require(read_exact(client, 10) == std::string("\x05\x03\x00\x01\0\0\0\0\0\0", 10),
+			authenticate(client);
+			require(read_exact(client, 10).substr(0, 8) == std::string("\x05\x03\x00\x01\x7f\0\0\x01", 8),
 			        "DHT UDP ASSOCIATE request");
 			std::string response("\x05\x00\x00\x01", 4);
 			response.append(reinterpret_cast<const char*>(&relay.sin_addr.s_addr), 4);
@@ -314,9 +386,18 @@ void test_dht_udp_association() {
 			require(count == 14, "DHT proxy receives a SOCKS UDP datagram");
 			std::string expected("\0\0\0\x01\x08\x08\x08\x08\x1a\xe1ping", 14);
 			require(std::string(packet, size_t(count)) == expected, "DHT datagram stays inside SOCKS UDP framing");
+			const std::string query = expected.substr(0, 10) + "d1:ad2:id20:abcdefghijklmnopqrste1:q4:ping1:t2:xy1:y1:qe";
+			require(sendto(datagram, query.data(), query.size(), 0, reinterpret_cast<sockaddr*>(&from), from_len) ==
+			        ssize_t(query.size()), "unsolicited DHT query delivered to relay");
+			datagram_seen = true;
+			count = recvfrom(datagram, packet, sizeof(packet), 0, nullptr, nullptr);
+			require(count > 10 && std::string(packet, 10) == expected.substr(0, 10),
+			        "DHT reply returns to original sender");
+			BValue message;
+			require(bdecode(packet + 10, size_t(count - 10), message) &&
+			        message.get_str("y") == "r" && message.get_str("t") == "xy", "DHT answers the incoming ping");
 			proxy_control = client;
 			client = -1;
-			datagram_seen = true;
 		} catch (const std::exception& e) {
 			error = e.what();
 		}
@@ -325,7 +406,7 @@ void test_dht_udp_association() {
 
 	auto& state = bt::impl();
 	bt::dht_start();
-	if (!state.dht_ok || !state.dht_proxied || state.dht_fd < 0 || state.dht_control_fd < 0) {
+	if (!state.dht_ok || !state.dht_proxied || !state.dht_transport.alive()) {
 		server.join();
 		close(listener);
 		close(datagram);
@@ -338,6 +419,7 @@ void test_dht_udp_association() {
 	const int sent = dht_sendto(state.dht_fd, "ping", 4, 0, reinterpret_cast<sockaddr*>(&target), sizeof(target));
 	for (int i = 0; i < 300 && !datagram_seen; ++i)
 		std::this_thread::sleep_for(std::chrono::milliseconds(5));
+	bt::dht_poll(true, now_seconds());
 	server.join();
 	close(listener);
 	close(datagram);
@@ -361,11 +443,18 @@ void test_dht_udp_association() {
 #endif
 }
 
-HttpResponse http_get(const std::string&, long, const std::atomic<bool>*,
+HttpResponse http_get(const std::string& target, long, const std::atomic<bool>*,
                       const std::vector<std::string>&, size_t) {
 	++http_calls;
-	return {};
+	last_http_url = target;
+	HttpResponse response;
+	if (target.find("/scrape") != std::string::npos) {
+		response.status = 200;
+		response.body = "d5:filesd20:" + std::string(20, 'S') + "d8:completei9e10:downloadedi12e10:incompletei2eeee";
+	}
+	return response;
 }
+bool http_local_redirect_target(const std::string& url) { return url.find("127.0.0.1") != std::string::npos; }
 
 #ifdef HAVE_UPNP
 extern "C" UPNPDev* __wrap_upnpDiscover(int, const char*, const char*, int, int, unsigned char, int*) {
@@ -378,6 +467,13 @@ namespace vpn {
 bool enabled() { return ::enabled; }
 bool healthy() { return ::healthy; }
 std::string proxy_url() { return url; }
+bool proxy_credentials(std::string& user, std::string& password) {
+	user = "stremio";
+	password = "test-token";
+	return ::healthy;
+}
+uint16_t forwarded_port() { return 0; }
+uint16_t tunnel_udp_port() { return 0; }
 uint64_t routing_generation() { return generation; }
 bool resolve_ipv4(const std::string& hostname, std::vector<std::string>& addresses) {
 	++resolver_calls;
@@ -391,46 +487,9 @@ bool resolve_ipv4(const std::string& hostname, std::vector<std::string>& address
 int main() {
 	try {
 		int sockets[2];
-		require(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "socketpair");
-		bt::set_nonblocking(sockets[0]);
-		bt::Torrent torrent;
 		bt::impl().peer_id = std::string(20, 'P');
-		bt::Peer peer;
-		peer.fd = sockets[0];
-		peer.proxied = true;
-		peer.addr.sin_family = AF_INET;
-		peer.addr.sin_addr.s_addr = htonl(0x01020304);
-		peer.addr.sin_port = htons(6881);
-		bt::connected_peer(&torrent, &peer, now_seconds());
-		bt::on_writable(&torrent, &peer, now_seconds());
-		require(receive(sockets[1], 3) == std::string("\x05\x01\x00", 3), "greeting");
-		write_bytes(sockets[1], std::string("\x05", 1));
-		bt::on_readable(&torrent, &peer, now_seconds());
-		require(peer.state == bt::Peer::ProxyGreeting && peer.out.empty(), "fragmented greeting");
-		write_bytes(sockets[1], std::string("\x00", 1));
-		bt::on_readable(&torrent, &peer, now_seconds());
-		bt::on_writable(&torrent, &peer, now_seconds());
-		require(receive(sockets[1], 10) == std::string("\x05\x01\x00\x01\x01\x02\x03\x04\x1a\xe1", 10),
-		        "SOCKS CONNECT target");
-		write_bytes(sockets[1], std::string("\x05\x00\x00\x03\x03", 5));
-		bt::on_readable(&torrent, &peer, now_seconds());
-		require(peer.state == bt::Peer::ProxyConnect && peer.out.empty(), "fragmented CONNECT response");
-		write_bytes(sockets[1], std::string("abc\x00\x50", 5));
-		bt::on_readable(&torrent, &peer, now_seconds());
-		require(peer.state == bt::Peer::Handshaking && peer.out.size() == 68, "handshake waits for SOCKS success");
-		healthy = false;
-		bt::on_writable(&torrent, &peer, now_seconds());
-		require(peer.dead, "unhealthy VPN drops existing peer");
-		close(sockets[0]); close(sockets[1]);
-
-		sockaddr_in address{};
-		require(bt::proxy_address("socks5h://127.0.0.1:1080", address), "valid proxy");
-		require(!bt::proxy_address("socks5h://localhost:1080", address), "no blocking proxy DNS");
-		require(!bt::proxy_address("socks5h://192.0.2.1:1080", address), "proxy must be local");
-		require(!bt::proxy_address("socks5h://127.0.0.2:1080", address), "proxy must use sidecar address");
-		require(!bt::proxy_address("http://127.0.0.1:1080", address), "wrong proxy protocol");
-		healthy = true;
 		test_vpn_bootstrap_resolution();
+		healthy = false;
 		bt::Torrent blocked;
 		sockaddr_in target{}; target.sin_family = AF_INET; target.sin_port = htons(6881);
 		target.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
@@ -438,13 +497,40 @@ int main() {
 		require(blocked.peers.empty(), "unhealthy VPN cannot connect directly");
 		std::vector<sockaddr_in> peers;
 		int interval = 0;
-		require(!bt::announce_udp(&blocked, "udp://127.0.0.1:9", true, peers, &interval),
+		bt::TrackerUdp udp;
+		require(!bt::announce_udp(&blocked, udp, "udp://127.0.0.1:9", true, peers, &interval),
 		        "unhealthy VPN blocks UDP trackers");
 		bt::announce_http(&blocked, "http://127.0.0.1:9", true, peers, &interval);
+		require(http_calls == 0, "unhealthy VPN blocks HTTP trackers");
+		healthy = true;
+		bt::announce_http(&blocked, "http://127.0.0.1:9", true, peers, &interval);
+		require(http_calls == 0, "VPN rejects local tracker URLs");
+		bt::announce_http(&blocked, "https://tracker.invalid.example/announce", true, peers, &interval);
 		require(http_calls == 1, "HTTP trackers use the shared HTTP transport");
+		require(bt::scrape_url("https://t.example/x/announce.php?passkey=k") == "https://t.example/x/scrape.php?passkey=k" &&
+		        bt::scrape_url("https://t.example/announce") == "https://t.example/scrape" &&
+		        bt::scrape_url("https://t.example/a/b") == "" && bt::scrape_url("https://t.example/") == "",
+		        "BEP 48 scrape URL derivation");
+		memset(blocked.ih, 'S', sizeof(blocked.ih));
+		bt::SwarmCounts scraped;
+		require(bt::scrape_http(&blocked, "https://tracker.invalid.example/announce", scraped) && http_calls == 2 &&
+		        scraped.seeders == 9 && scraped.leechers == 2 && scraped.completed == 12 &&
+		        last_http_url.rfind("https://tracker.invalid.example/scrape?info_hash=SSSS", 0) == 0,
+		        "HTTP scrape uses the shared HTTP transport");
+		require(!bt::scrape_http(&blocked, "https://tracker.invalid.example/a", scraped) && http_calls == 2,
+		        "tracker without a scrape URL is not scraped");
+		require(!bt::scrape_http(&blocked, "http://127.0.0.1:9/announce", scraped) && http_calls == 2,
+		        "VPN rejects local scrape URLs");
+		healthy = false;
+		require(!bt::scrape_http(&blocked, "https://tracker.invalid.example/announce", scraped) && http_calls == 2,
+		        "unhealthy VPN blocks scrapes");
+		healthy = true;
+		memset(blocked.ih, 0, sizeof(blocked.ih));
+		healthy = false;
 		require(bt::announce_port() == 0, "VPN does not announce a direct port");
 		bt::open_listener();
-		require(bt::impl().listen_fd < 0, "VPN does not open listener");
+		require(!bt::impl().listener.is_open(), "unhealthy VPN does not open listener");
+		healthy = true;
 #ifdef HAVE_DHT
 		test_dht_udp_association();
 #endif
@@ -466,6 +552,7 @@ int main() {
 		test_udp_relay(RelayTest::ControlClosed);
 		test_udp_relay(RelayTest::BadRelay);
 		test_direct_udp();
+		test_upload_verified_cache();
 		test_udp_frames();
 		test_udp_invalid_ports();
 		const int listener = socket(AF_INET, SOCK_STREAM, 0);
@@ -482,45 +569,31 @@ int main() {
 		const int accepted = accept(listener, nullptr, nullptr);
 		require(accepted >= 0, "proxy received peer connection");
 		bt::on_writable(&blocked, blocked.peers[0].get(), now_seconds());
-		require(receive(accepted, 3) == std::string("\x05\x01\x00", 3), "proxy receives greeting first");
-		close(accepted); close(listener); close(blocked.peers[0]->fd);
-		blocked.peers.clear();
-
-		require(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "second socketpair");
-		bt::set_nonblocking(sockets[0]);
-		bt::Peer rejected;
-		rejected.fd = sockets[0]; rejected.proxied = true;
-		rejected.route_generation = generation;
-		bt::connected_peer(&torrent, &rejected, now_seconds());
-		bt::on_writable(&torrent, &rejected, now_seconds());
-		receive(sockets[1], 3);
-		write_bytes(sockets[1], std::string("\x05\xff", 2));
-		bt::on_readable(&torrent, &rejected, now_seconds());
-		require(rejected.dead && rejected.out.empty(), "rejected authentication fails closed");
-		close(sockets[0]); close(sockets[1]);
-
-		require(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "third socketpair");
-		bt::set_nonblocking(sockets[0]);
-		bt::Peer refused;
-		refused.fd = sockets[0]; refused.proxied = true;
-		refused.route_generation = generation;
-		bt::connected_peer(&torrent, &refused, now_seconds());
-		bt::on_writable(&torrent, &refused, now_seconds());
-		receive(sockets[1], 3);
-		write_bytes(sockets[1], std::string("\x05\x00", 2));
-		bt::on_readable(&torrent, &refused, now_seconds());
-		bt::on_writable(&torrent, &refused, now_seconds());
-		receive(sockets[1], 10);
-		write_bytes(sockets[1], std::string("\x05\x05\x00\x01", 4));
-		bt::on_readable(&torrent, &refused, now_seconds());
-		require(refused.dead && refused.out.empty(), "refused CONNECT fails closed");
-		close(sockets[0]); close(sockets[1]);
+		authenticate(accepted);
+		require(read_exact(accepted, 10) == std::string("\x05\x01\x00\x01\x01\x02\x03\x04\x1a\xe1", 10),
+		        "SOCKS CONNECT target");
+		auto* peer = blocked.peers[0].get();
+		write_bytes(accepted, std::string("\x05\x00\x00", 3));
+		bt::on_writable(&blocked, peer, now_seconds());
+		require(peer->state == bt::Peer::Connecting && peer->out.empty(), "wait for fragmented SOCKS reply");
+		write_bytes(accepted, std::string("\x01\0\0\0\0\0\0", 7));
+		pollfd ready{peer->fd, POLLIN, 0};
+		require(poll(&ready, 1, 2000) > 0, "SOCKS reply ready");
+		bt::on_writable(&blocked, peer, now_seconds());
+		while (peer->state == bt::Peer::Connecting && poll(&ready, 1, 2000) > 0)
+			bt::on_writable(&blocked, peer, now_seconds());
+		require(peer->state == bt::Peer::Handshaking, "BitTorrent handshake follows SOCKS success");
+		require(read_exact(accepted, 68).size() == 68, "BitTorrent handshake sent");
+		healthy = false;
+		bt::on_writable(&blocked, peer, now_seconds());
+		require(peer->dead, "unhealthy VPN drops existing peer");
+		bt::close_peer(&blocked, peer, now_seconds());
+		close(accepted); close(listener);
 
 		enabled = false;
 		auto& impl = bt::impl();
-		impl.listen_fd = socket(AF_INET, SOCK_STREAM, 0);
-		require(impl.listen_fd >= 0, "direct listener");
-		impl.listen_port = 6881;
+		bt::open_listener();
+		require(impl.listener.is_open(), "direct listener");
 		require(socketpair(AF_UNIX, SOCK_STREAM, 0, sockets) == 0, "direct peer socketpair");
 		bt::set_nonblocking(sockets[0]);
 		auto live = std::make_shared<bt::Torrent>();
@@ -536,7 +609,7 @@ int main() {
 		for (int i = 0; i < 100 && !closed; ++i) {
 			std::this_thread::sleep_for(std::chrono::milliseconds(10));
 			std::lock_guard<std::mutex> lock(impl.mu);
-			closed = impl.listen_fd < 0 && live->peers.empty();
+			closed = !impl.listener.is_open() && live->peers.empty();
 		}
 		{
 			std::lock_guard<std::mutex> lock(impl.mu);
@@ -549,7 +622,7 @@ int main() {
 		bt::Peer stale;
 		stale.route_generation = generation;
 		generation += 2;
-		bt::on_writable(&torrent, &stale, now_seconds());
+		bt::on_writable(&blocked, &stale, now_seconds());
 		require(stale.dead, "rapid route changes invalidate old peers");
 		std::cout << "PASS: SOCKS5 negotiation and VPN fail-closed routing\n";
 		return 0;

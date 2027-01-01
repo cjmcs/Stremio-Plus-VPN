@@ -54,7 +54,7 @@ def main():
             str(root / "tests/test_torrent_download_integration.cpp"),
             str(root / "src/torrent/bencode.cpp"), str(root / "src/download_transfer.cpp"),
             str(root / "src/growing_file_stream.cpp"),
-            str(root / "src/netstream.cpp"), str(root / "src/http.cpp"), str(root / "src/util.cpp"),
+            str(root / "src/netstream.cpp"), str(root / "src/http.cpp"), str(root / "src/net_transport.cpp"), str(root / "src/util.cpp"),
             "-Wl,--wrap=socket", "-Wl,--wrap=connect", "-Wl,--wrap=getaddrinfo", "-Wl,--wrap=fsync",
             *flags, "-o", str(executable),
         ], check=True, timeout=180)

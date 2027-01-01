@@ -237,9 +237,12 @@ Set `PS5_GO_ROOT` to the patched Go 1.27.1 toolchain used by
 `native/wireguard_probe` to also build and package `wireguard-sidecar.elf`
 beside `eboot.bin`. Without it the build prints a skip message and the VPN
 sidecar is not packaged. The Go runtime is not linked into the title.
+With it, the build also creates the standalone `wireguard-diagnostic.elf`
+in the native build directory; that payload is not packaged with the title.
 Install a local WireGuard configuration at `/data/Stremio/wg.conf`; never
-include it in the application package. See `native/wireguard_sidecar/README.md`
-for configuration requirements and limitations.
+include it in the application package. See the
+[sidecar guide](native/wireguard_sidecar/README.md) for configuration and
+the firmware 13.60 console validation procedure.
 
 For the PS5 VPN/VLC dependency checkpoint, including verified source mirrors
 for archives whose official hosts are unreachable and the patched Go setup, see

@@ -23,7 +23,7 @@ with tempfile.TemporaryDirectory(prefix="stremio-disk-worker-") as temporary:
         "-Wno-deprecated-declarations", "-Wno-unused-function", "-pthread", "-fsanitize=address,undefined",
         "-fno-omit-frame-pointer", "-I" + str(root / "src"), "-I" + str(root / "third_party"),
         str(root / "tests/test_torrent_disk_worker.cpp"), str(root / "src/torrent/bencode.cpp"),
-        str(root / "src/http.cpp"), str(root / "src/util.cpp"), "-Wl,--wrap=socket", "-Wl,--wrap=connect",
+        str(root / "src/http.cpp"), str(root / "src/net_transport.cpp"), str(root / "src/util.cpp"), "-Wl,--wrap=socket", "-Wl,--wrap=connect",
         "-Wl,--wrap=getaddrinfo", "-Wl,--wrap=pread", "-Wl,--wrap=pwrite", *flags, "-o", str(binary)
     ], check=True, timeout=180)
     environment = dict(os.environ)
