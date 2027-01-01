@@ -16,7 +16,6 @@ bool FfmpegPlayer::pack_yuv(const YuvPicture& pic, Frame& f) {
     if (size_t(std::abs(pic.y_stride)) < y_row || size_t(std::abs(pic.c_stride)) < c_row) return false;
     f.layout = pic.interleaved ? Frame::Layout::Nv12 : Frame::Layout::Planar420;
     f.w = pic.width; f.h = pic.height; f.wide = pic.wide; f.shift = pic.shift;
-    f.colors = colors_; f.full_range = full_range_; f.hlg = hlg_;
     f.offsets[0] = 0;
     f.offsets[1] = y_row * pic.height;
     f.offsets[2] = f.offsets[1] + c_row * ch;

@@ -98,6 +98,27 @@ with tempfile.TemporaryDirectory(prefix='stremio-player-') as temporary:
         '-color_primaries', 'bt2020', '-color_trc', 'smpte2084', '-colorspace', 'bt2020nc', '-color_range', 'tv',
         '-an', str(fixtures / 'main10.mkv'),
     ])
+    if not uses_vlc:
+        for name, transfer, color_trc in [('hlg', 18, 'arib-std-b67'),
+                                          ('untagged', 2, 'unknown'),
+                                          ('sdr', 14, 'bt2020-10')]:
+            ffmpeg([
+                '-i', str(fixtures / 'main10.mkv'), '-map', '0:v', '-c:v', 'copy',
+                '-bsf:v', f'hevc_metadata=transfer_characteristics={transfer}',
+                '-color_trc', color_trc, '-t', '1', str(fixtures / f'main10-{name}.mkv'),
+            ])
+        (fixtures / 'transfer-switch.txt').write_text("file 'main10-sdr.mkv'\nfile 'main10-hlg.mkv'\n")
+        ffmpeg([
+            '-f', 'concat', '-i', str(fixtures / 'transfer-switch.txt'), '-map', '0:v', '-c:v', 'copy',
+            str(fixtures / 'transfer-switch.mkv'),
+        ])
+        ffmpeg([
+            '-f', 'lavfi', '-i', 'color=c=0x5c80a0:size=3840x2160:rate=8:duration=1',
+            '-vf', 'format=yuv420p10le', '-c:v', 'libaom-av1', '-cpu-used', '8',
+            '-threads', '2', '-b:v', '0', '-crf', '40', '-an',
+            '-color_primaries', 'bt2020', '-color_trc', 'smpte2084', '-colorspace', 'bt2020nc', '-color_range', 'tv',
+            str(fixtures / 'av1-main10.mkv'),
+        ])
     ffmpeg([
         '-i', str(fixtures / 'multi.mkv'), '-map', '0:v:0', '-map', '0:a:0', '-c', 'copy',
         '-hls_time', '1', '-hls_list_size', '0', '-hls_segment_filename', str(fixtures / 'segment-%02d.ts'),

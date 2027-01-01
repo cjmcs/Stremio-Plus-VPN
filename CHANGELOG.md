@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 0.7.00-rc.2 - 2027-01-01
+
+- The experimental FFmpeg player recognizes HDR transfer metadata from
+  decoded frames, compatible Dolby Vision HDR base layers, and 10-bit
+  sources that signal HDR without a transfer tag. 4K HDR10 and HLG use the
+  shared HDR output path; explicitly tagged SDR does not switch to HDR.
+- The built-in player uses the bundled dav1d software decoder for AV1,
+  including 4K 10-bit sources.
+
+Install this prerelease manually. The PS5 title ID and native version
+remain `PPSA74126` and `00.700.000`. Console HDR output and sustained 4K
+playback have not been verified.
+
 ## 0.7.00-rc.1 - 2027-01-01
 
 First 0.7.00 release candidate, with features adapted from

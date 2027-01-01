@@ -185,10 +185,10 @@ void local_av(const std::string& folder) {
     std::cout << "PASS H264, Italian/English tracks, embedded text subtitles, pause, seek, EOF restart, retained frames and audio release; no network buffering for local files\n";
 }
 
-void main10(const std::string& folder) {
+void main10(const std::string& folder, const char* name = "main10") {
     Player player;
     Player::Options options;
-    options.url = folder + "/main10.mkv";
+    options.url = folder + "/" + name + ".mkv";
     player.open(options);
     Pump pump{player};
     pump.forbid_network_buffering = true;
@@ -196,8 +196,8 @@ void main10(const std::string& folder) {
     require(pump.frame.w == 3840 && pump.frame.h == 2160, "Main10 was downscaled instead of preserving 4K");
     require(pump.frame.wide && pump.frame.layout == Player::VideoFrame::Layout::Planar420,
             "Main10 did not retain its wide YUV source planes");
-    require(pump.frame.shift == 0 && pump.frame.colors == YuvColors::Hdr10 && !pump.frame.full_range && !pump.frame.hlg,
-            "Main10 alignment, PQ or limited-range metadata was lost");
+    require(pump.frame.shift == 0 && pump.frame.colors == YuvColors::Hdr10 && !pump.frame.hlg &&
+            !pump.frame.full_range, "Main10 alignment, PQ or limited-range metadata was lost");
     // VLC may lend padded coded planes; validate the visible rows that the
     // renderer uploads rather than requiring a tightly packed allocation.
     const auto& frame = pump.frame;
@@ -219,8 +219,25 @@ void main10(const std::string& folder) {
             "Host test unexpectedly bypassed the software decoder");
     pump.until([&] { return player.state() == Player::State::Ended; }, 6, "Main10 EOF was not reached");
     player.close();
-    std::cout << "PASS 4K HEVC Main10 software decode, source resolution, visible plane geometry and PQ metadata\n";
+    std::cout << "PASS " << name << ": 4K 10-bit software decode, visible plane geometry and PQ metadata\n";
 }
+
+#ifndef STREMIO_USE_LIBVLC
+void transfer_switch(const std::string& folder) {
+    Player player;
+    Player::Options options;
+    options.url = folder + "/transfer-switch.mkv";
+    player.open(options);
+    Pump pump{player};
+    pump.until([&] { return pump.frames > 0; }, 8, "SDR-to-HLG fixture did not start");
+    require(!pump.frame.hlg && pump.frame.colors != YuvColors::Hdr10,
+            "Explicit BT.2020 SDR triggered HDR");
+    pump.until([&] { return pump.frame.hlg; }, 8, "HLG frame transfer did not override the initial SDR tags");
+    require(pump.frame.w == 3840 && pump.frame.h == 2160 && pump.frame.wide,
+            "HLG frame lost its 4K 10-bit source planes");
+    std::cout << "PASS BT.2020 SDR stays SDR; the next 4K sequence is recognized as HLG\n";
+}
+#endif
 
 double prefix_video_time(const std::string& path, int64_t prefix) {
     AVFormatContext* format = nullptr;
@@ -501,6 +518,9 @@ int main(int argc, char** argv) {
 #ifdef STREMIO_USE_LIBVLC
         {"fallback-resume", [&] { fallback_resume(folder); }},
 #else
+        {"main10-untagged", [&] { main10(folder, "main10-untagged"); }},
+        {"transfer-switch", [&] { transfer_switch(folder); }},
+        {"av1-main10", [&] { main10(folder, "av1-main10"); }},
         {"short-audio", [&] { short_audio(folder); }},
 #endif
     };

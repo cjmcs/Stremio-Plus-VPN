@@ -4,7 +4,9 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/channel_layout.h>
+#include <libavutil/dovi_meta.h>
 #include <libavutil/opt.h>
+#include <libavutil/pixdesc.h>
 #include <libavutil/time.h>
 #include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
@@ -13,6 +15,7 @@ extern "C" {
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <span>
 #include <sys/stat.h>
 
 #include "http.h"
@@ -252,7 +255,9 @@ double FfmpegPlayer::to_sec(int64_t ts, double tb) const {
 
 bool FfmpegPlayer::open_stream_codec(int stream, AVCodecContext** out) {
 	AVStream* st = fmt_->streams[stream];
-	const AVCodec* codec = avcodec_find_decoder(st->codecpar->codec_id);
+	const auto id = st->codecpar->codec_id;
+	const AVCodec* codec = id == AV_CODEC_ID_AV1 ? avcodec_find_decoder_by_name("libdav1d") : nullptr;
+	if (!codec) codec = avcodec_find_decoder(id);
 	if (!codec) {
 		dlog("player: no decoder for %s", avcodec_get_name(st->codecpar->codec_id));
 		return false;
@@ -280,6 +285,79 @@ static bool is_text_subtitle(const AVCodecParameters* par) {
 	const AVCodecDescriptor* d = avcodec_descriptor_get(par->codec_id);
 	return d && (d->props & AV_CODEC_PROP_TEXT_SUB);
 }
+
+static std::span<const uint8_t> video_stream_side_data(const AVStream& stream, AVPacketSideDataType type) {
+#if LIBAVCODEC_VERSION_INT >= AV_VERSION_INT(60, 30, 100)
+	const auto& p = *stream.codecpar;
+	if (const auto* data = av_packet_side_data_get(p.coded_side_data, p.nb_coded_side_data, type))
+		return {data->data, data->size};
+	return {};
+#else
+	size_t size = 0;
+	const auto* data = av_stream_get_side_data(&stream, type, &size);
+	return {data, size};
+#endif
+}
+
+struct FfmpegPlayer::VideoColor {
+	AVColorTransferCharacteristic transfer = AVCOL_TRC_UNSPECIFIED, base_transfer = AVCOL_TRC_UNSPECIFIED;
+	AVColorSpace matrix = AVCOL_SPC_UNSPECIFIED;
+	AVColorPrimaries primaries = AVCOL_PRI_UNSPECIFIED;
+	AVColorRange range = AVCOL_RANGE_UNSPECIFIED;
+	AVPixelFormat format = AV_PIX_FMT_NONE;
+	int height = 0;
+	bool deep = false, mastering = false, dolby_vision = false;
+
+	explicit VideoColor(const AVStream* stream) {
+		if (!stream) return;
+		const auto& p = *stream->codecpar;
+		transfer = p.color_trc;
+		matrix = p.color_space;
+		primaries = p.color_primaries;
+		range = p.color_range;
+		format = AVPixelFormat(p.format);
+		height = p.height;
+		deep = p.bits_per_raw_sample >= 10 || (p.codec_id == AV_CODEC_ID_HEVC && p.profile == AV_PROFILE_HEVC_MAIN_10);
+		mastering = !video_stream_side_data(*stream, AV_PKT_DATA_MASTERING_DISPLAY_METADATA).empty();
+		const auto dovi_data = video_stream_side_data(*stream, AV_PKT_DATA_DOVI_CONF);
+		dolby_vision = !dovi_data.empty();
+		AVDOVIDecoderConfigurationRecord dovi{};
+		if (dovi_data.size() < sizeof(dovi)) return;
+		std::memcpy(&dovi, dovi_data.data(), sizeof(dovi));
+		// Match the displayable base layer, not the Dolby Vision enhancement layer.
+		if (dovi.bl_present_flag && ((dovi.dv_profile == 7 && dovi.dv_bl_signal_compatibility_id == 6) ||
+		                            (dovi.dv_profile == 8 && dovi.dv_bl_signal_compatibility_id == 1)))
+			base_transfer = AVCOL_TRC_SMPTE2084;
+		else if (dovi.bl_present_flag && dovi.dv_profile == 8 && dovi.dv_bl_signal_compatibility_id == 4)
+			base_transfer = AVCOL_TRC_ARIB_STD_B67;
+	}
+
+	void apply(Frame& out, const AVFrame* frame = nullptr) const {
+		auto trc = frame && frame->color_trc != AVCOL_TRC_UNSPECIFIED ? frame->color_trc : transfer;
+		const auto space = frame && frame->colorspace != AVCOL_SPC_UNSPECIFIED ? frame->colorspace : matrix;
+		const auto pri = frame && frame->color_primaries != AVCOL_PRI_UNSPECIFIED ? frame->color_primaries : primaries;
+		const auto levels = frame && frame->color_range != AVCOL_RANGE_UNSPECIFIED ? frame->color_range : range;
+		const auto pixel_format = frame ? AVPixelFormat(frame->format) : format;
+		if (dolby_vision) {
+			trc = base_transfer; // Don't send an incompatible base layer as PQ/HLG.
+		} else if (trc == AVCOL_TRC_UNSPECIFIED) {
+			const auto* desc = av_pix_fmt_desc_get(pixel_format);
+			const bool ten_bit = desc ? desc->nb_components && desc->comp[0].depth >= 10 : deep;
+			const bool wide = pri == AVCOL_PRI_BT2020 || space == AVCOL_SPC_BT2020_NCL;
+			if (ten_bit && (wide || mastering ||
+			    (frame && av_frame_get_side_data(frame, AV_FRAME_DATA_MASTERING_DISPLAY_METADATA)))) {
+				// Some 10-bit sources omit the PQ tag; never infer HDR over explicit SDR.
+				trc = AVCOL_TRC_SMPTE2084;
+			}
+		}
+		const bool sd = space == AVCOL_SPC_BT470BG || space == AVCOL_SPC_SMPTE170M ||
+			(space == AVCOL_SPC_UNSPECIFIED && (frame ? frame->height : height) < 720);
+		out.hlg = trc == AVCOL_TRC_ARIB_STD_B67;
+		out.colors = trc == AVCOL_TRC_SMPTE2084 ? YuvColors::Hdr10 : sd ? YuvColors::Bt601 : YuvColors::Bt709;
+		out.full_range = levels == AVCOL_RANGE_JPEG ||
+			(levels == AVCOL_RANGE_UNSPECIFIED && pixel_format == AV_PIX_FMT_YUVJ420P);
+	}
+};
 
 // ---------------------------------------------------------------------------
 // Demuxer
@@ -438,19 +516,18 @@ void FfmpegPlayer::demux_run() {
 		return;
 	}
 
-	// Colours, from the stream's tags: HDR10 (PQ) gets tone mapped; SD
-	// pictures use BT.601, everything else BT.709.
+	// VideoDec2 returns planes without color tags; retain the stream defaults.
+	const VideoColor video_color(vs >= 0 ? fmt_->streams[vs] : nullptr);
 	if (vs >= 0) {
-		const AVCodecParameters* p = fmt_->streams[vs]->codecpar;
-		bool sd_space = p->color_space == AVCOL_SPC_BT470BG || p->color_space == AVCOL_SPC_SMPTE170M;
-		full_range_ = p->color_range == AVCOL_RANGE_JPEG;
-		hlg_ = p->color_trc == AVCOL_TRC_ARIB_STD_B67;
-		colors_ = p->color_trc == AVCOL_TRC_SMPTE2084 ? YuvColors::Hdr10
-		          : (sd_space || (p->color_space == AVCOL_SPC_UNSPECIFIED && p->height < 720)) ? YuvColors::Bt601
-		                                                                                       : YuvColors::Bt709;
+		Frame color;
+		video_color.apply(color);
+		full_range_ = color.full_range;
+		hlg_ = color.hlg;
+		colors_ = color.colors;
 		dlog("player: colours %s (transfer %d, matrix %d, primaries %d)",
-		     colors_ == YuvColors::Hdr10 ? "HDR10, tone mapped" : colors_ == YuvColors::Bt601 ? "BT.601" : "BT.709",
-		     int(p->color_trc), int(p->color_space), int(p->color_primaries));
+		     hlg_ ? "HLG" : colors_ == YuvColors::Hdr10 ? "HDR10" :
+		     colors_ == YuvColors::Bt601 ? "BT.601" : "BT.709",
+		     int(video_color.transfer), int(video_color.matrix), int(video_color.primaries));
 	}
 	// Video: the hardware decoder when it takes the stream; FFmpeg's software
 	// decoder otherwise (and if the hardware one fails later).
@@ -523,7 +600,7 @@ void FfmpegPlayer::demux_run() {
 	state_ = State::Playing;
 	apply_run_state();
 
-	if (vs >= 0) video_ = std::thread([this] { video_thread(); });
+	if (vs >= 0) video_ = std::thread([this, video_color] { video_thread(video_color); });
 	if (as >= 0 && dev_) audio_ = std::thread([this] { audio_thread(); });
 
 	AVPacket* pkt = av_packet_alloc();
@@ -792,7 +869,7 @@ void FfmpegPlayer::handle_subtitle_packet(AVPacket* pkt) {
 // ---------------------------------------------------------------------------
 // Video
 
-void FfmpegPlayer::video_thread() {
+void FfmpegPlayer::video_thread(const VideoColor& color) {
 	if (hw_ && video_thread_hw()) return;
 	AVPacket* pkt = nullptr;
 	AVFrame* frame = av_frame_alloc();
@@ -841,6 +918,7 @@ void FfmpegPlayer::video_thread() {
 			double pts = to_sec(frame->best_effort_timestamp, tb);
 			double sar = frame->sample_aspect_ratio.num > 0 ? av_q2d(frame->sample_aspect_ratio) : 1.0;
 			bool ok = emit_frame(pts, serial, [&](Frame& f) {
+				color.apply(f, frame);
                 if (frame->format == AV_PIX_FMT_NV12 || frame->format == AV_PIX_FMT_P010LE) {
                     YuvPicture yp;
                     yp.y = frame->data[0]; yp.u = frame->data[1];
@@ -851,7 +929,8 @@ void FfmpegPlayer::video_thread() {
                 }
 				// 4:2:0 HDR (and plain 4:2:0) through the same conversion as
 				// hardware pictures; anything else through swscale.
-				if (frame->format == AV_PIX_FMT_YUV420P10LE || frame->format == AV_PIX_FMT_YUV420P) {
+				if (frame->format == AV_PIX_FMT_YUV420P10LE || frame->format == AV_PIX_FMT_YUV420P ||
+				    frame->format == AV_PIX_FMT_YUVJ420P) {
 					YuvPicture yp;
 					yp.y = frame->data[0];
 					yp.u = frame->data[1];

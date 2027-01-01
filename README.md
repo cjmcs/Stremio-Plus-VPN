@@ -1,15 +1,16 @@
 # Stremio Plus
 
-> **Current prerelease: 0.7.00-rc.1.** [Installation and upgrades](#getting-started) · [Release notes](CHANGELOG.md#0700-rc1---2027-01-01) · [Build instructions](BUILDING.md)
+> **Current prerelease: 0.7.00-rc.2.** [Installation and upgrades](#getting-started) · [Release notes](CHANGELOG.md#0700-rc2---2027-01-01) · [Build instructions](BUILDING.md)
 
 A native Stremio app for PlayStation 5, built around the way you watch on a TV.
 Browse your catalogs, pick a stream, save something for later, and keep your
 library together in an interface designed for the DualSense.
 
-This release adds a choice of video player, in-app updates for stable
+The 0.7.00 prereleases add a choice of video player, in-app updates for stable
 releases, local profiles, TorBox, VPN-only Usenet, intro skipping and
-next-episode prompts at the credits. It also adds Hebrew, Thai and CJK text
-support. Validation of the new features on a PS5 is still pending.
+next-episode prompts at the credits, plus Hebrew, Thai and CJK text support.
+RC 2 improves 4K HDR support in the built-in player. Validation on a PS5
+is still pending.
 
 ![Stremio Plus home screen](docs/images/home.jpg)
 
@@ -68,8 +69,13 @@ other supported formats.
 The app follows the PS5's output resolution, with 1080p, 1440p, and 4K options.
 **Settings → Playback → Video player** switches to the experimental
 [built-in FFmpeg player](BUILDING.md#native-ps5-build), adapted from
-Sp9nky's PS5 port, for the next video. Use VLC for Dolby Vision handling and
-HDMI audio passthrough.
+Sp9nky's PS5 port, for the next video. The built-in player preserves
+4K HEVC Main10 video and uses the same HDR10 output path as VLC for HDR10,
+HLG and supported Dolby Vision HDR base layers. Enable **Settings → Video &
+Display → HDR output** and set the PS5's HDR setting to **On When Supported**.
+AV1 (dav1d) and tiled HEVC decode in software and may stutter at 4K. Use VLC for
+Dolby Vision Profile 5 playback and HDMI audio passthrough. Neither player
+outputs native Dolby Vision over HDMI.
 
 **Audio to your receiver.** Settings → Audio passthrough sends Dolby
 Digital, Dolby Digital Plus, DTS core and 48 kHz Dolby TrueHD (including source Atmos data) to the
@@ -155,7 +161,7 @@ Downloads and Discover have changed since these screenshots were taken.
 You need a PS5 with a working native homebrew loader, a Stremio account, and
 the add-ons you want to use configured on that account. Download the native
 `PPSA74126.ffpfsc` image or `PPSA74126.zip` folder archive from the
-[0.7.00-rc.1 prerelease](https://github.com/cjmcs/Stremio-Plus-VPN/releases/tag/v0.7.00-rc.1),
+[0.7.00-rc.2 prerelease](https://github.com/cjmcs/Stremio-Plus-VPN/releases/tag/v0.7.00-rc.2),
 then install the format supported by your loader. Firmware 13.60 VPN
 validation is still pending. Build instructions are in [BUILDING.md](BUILDING.md).
 The application's title ID is `PPSA74126`.
@@ -194,7 +200,7 @@ either in Settings. Signing out returns to the sign-in screen.
 
 ### Updating an existing installation
 
-Install `0.7.00-rc.1` manually: **Settings → Application → Check for updates**
+Install `0.7.00-rc.2` manually: **Settings → Application → Check for updates**
 only offers newer stable releases, not release candidates. When a newer
 stable release is available, the updater downloads the folder ZIP or
 `.ffpfsc` image matching your installation under `homebrew` on internal,
@@ -504,7 +510,7 @@ and attribution are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 ### Corresponding source
 
-The [0.7.00-rc.1 source tag](https://github.com/cjmcs/Stremio-Plus-VPN/tree/v0.7.00-rc.1)
+The [0.7.00-rc.2 source tag](https://github.com/cjmcs/Stremio-Plus-VPN/tree/v0.7.00-rc.2)
 contains the corresponding application source, including modified playback
 components, retained VLC patches, dependency recipes, assets and build scripts.
 [BUILDING.md](BUILDING.md) explains how to reproduce the native packages.

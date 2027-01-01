@@ -276,8 +276,8 @@ void App::settings_refresh() {
           "Send Dolby Digital, Dolby Digital Plus, DTS and Dolby TrueHD (Atmos included) to the HDMI receiver as the original bitstream. PCM when the receiver does not list the format. Applies to the next video."));
     toggle(AudioPassthrough, settings_.audio_passthrough);
     row(PlayerEngine, "player_engine", t("Lettore video", "Video player"),
-        t("VLC è il lettore predefinito. Il lettore integrato (FFmpeg) è sperimentale: prova a usarlo se un video non parte o va a scatti. Audio passthrough e Dolby Vision richiedono VLC. Si applica al prossimo video.",
-          "VLC is the default player. The built-in player (FFmpeg) is experimental: try it if a video does not start or stutters. Audio passthrough and Dolby Vision need VLC. Applies to the next video."));
+        t("VLC è il lettore predefinito. Il lettore integrato (FFmpeg) è sperimentale e supporta HDR10 e HLG. Usa VLC per il passthrough audio e Dolby Vision profilo 5. Si applica al prossimo video.",
+          "VLC is the default player. The experimental built-in player (FFmpeg) supports HDR10 and HLG. Use VLC for audio passthrough and Dolby Vision Profile 5. Applies to the next video."));
     choice(PlayerEngine, {"VLC", t("Integrato (sperimentale)", "Built-in (experimental)")},
            Player::resolve_engine(settings_.builtin_player ? Player::Engine::Builtin : Player::Engine::Vlc) ==
                Player::Engine::Builtin ? 1 : 0);

@@ -183,8 +183,10 @@ experimental built-in FFmpeg/SDL player. Users choose one in **Settings →
 Playback → Video player**; the choice applies to the next video. Only the
 selected engine is constructed, and switching releases the other engine's
 decoders and audio output first. The built-in player uses the same pinned
-FFmpeg archives, torrent and HTTP routing, and GPU renderer. It outputs PCM
-and does not include VLC-specific decoding, Dolby Vision or audio passthrough.
+FFmpeg archives, torrent and HTTP routing, and GPU renderer. It supports 4K
+HDR10 and HLG, compatible Dolby Vision base layers, and AV1 software decoding
+through dav1d. It outputs PCM; Dolby Vision Profile 5 and audio passthrough
+remain VLC-only.
 On the console it borrows VLC's compute queue and decoder memory answers,
 made before the filesystem grant, for PS5 hardware decoding of H.264 and HEVC.
 

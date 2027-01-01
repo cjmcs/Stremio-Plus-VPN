@@ -136,7 +136,7 @@ build_ffmpeg() {
         --disable-avdevice --disable-devices --disable-avfilter --disable-filters \
         --disable-network --disable-iconv --disable-bzlib --disable-lzma \
         --disable-encoders --disable-muxers --disable-hwaccels \
-        --enable-zlib \
+        --enable-zlib --enable-libdav1d \
         --extra-cflags="-I$prefix/include" --extra-ldflags="-L$prefix/lib" \
         ${ffmpeg_cross:-} &&
         make -j"$jobs" &&
@@ -376,7 +376,7 @@ build_iconv() {
         install -m 644 include/iconv.h.inst "$prefix/include/iconv.h")
 }
 
-all=(nasm compat zlib ffmpeg dav1d ebml matroska dvbpsi freetype fribidi harfbuzz nettle libxml2 ass iconv)
+all=(nasm compat zlib dav1d ffmpeg ebml matroska dvbpsi freetype fribidi harfbuzz nettle libxml2 ass iconv)
 recipes=("$@")
 [[ ${#recipes[@]} -gt 0 ]] || recipes=("${all[@]}")
 for r in "${recipes[@]}"; do

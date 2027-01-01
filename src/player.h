@@ -186,11 +186,12 @@ private:
 		bool eof_ = false, abort_ = false;
 	};
 	using Frame = VideoFrame;
+	struct VideoColor;
 
 	static int interrupt_cb(void* opaque);
 	void demux_thread();
 	void demux_run();
-	void video_thread();
+	void video_thread(const VideoColor& color);
 	bool video_thread_hw();  // false: the hardware decoder gave up, carry on in software
 	bool emit_frame(double pts, int serial, const std::function<void(Frame&)>& fill, int src_w, int src_h,
 	                double sar);
