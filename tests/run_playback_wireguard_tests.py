@@ -88,14 +88,9 @@ def host_application(build: Path, vlc_root: Path):
     if not (vlc_root / 'static-host-vpn/link.rsp').is_file():
         raise SystemExit(f'Missing controlled host VLC registry in {vlc_root}. '
                          'See "Test the VLC backend on Linux" in BUILDING.md.')
-    if not (build / 'CMakeFiles/stremio.dir/link.txt').is_file():
-        subprocess.run(['cmake', '-S', str(ROOT), '-B', str(build), '-G', 'Unix Makefiles',
-                        '-DSTREMIO_USE_LIBVLC=ON', '-DSTREMIO_VLC_VPN_RESTRICTED=ON',
-                        f'-DSTREMIO_VLC_ROOT={vlc_root}'], check=True)
+    subprocess.run(['cmake', '-S', str(ROOT), '-B', str(build), '-G', 'Unix Makefiles',
+                    '-DSTREMIO_USE_LIBVLC=ON', f'-DSTREMIO_VLC_ROOT={vlc_root}'], check=True)
     subprocess.run(['cmake', '--build', str(build), '--parallel', os.environ.get('BUILD_JOBS', '2')], check=True)
-    flags = (build / 'CMakeFiles/stremio.dir/flags.make').read_text()
-    if 'STREMIO_VLC_VPN_RESTRICTED' not in flags:
-        raise SystemExit('The host application was not built with the controlled VLC registry.')
 
 
 def main():

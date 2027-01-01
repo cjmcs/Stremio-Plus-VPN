@@ -143,7 +143,7 @@ umask 077
 The controlled diagnostic server is a test fixture, not a production
 dependency. Use freely distributable media. Socket wrappers and the
 controlled VLC registry are defense in depth, not proof of title-wide
-isolation. Release builds always link the controlled VLC registry. The full
+isolation. The same VLC registry is used with VPN on or off. The full
 release procedure is [docs/VPN-HARDWARE-VALIDATION.md](../../docs/VPN-HARDWARE-VALIDATION.md).
 
 ## Application networking and playback

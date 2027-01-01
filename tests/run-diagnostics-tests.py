@@ -80,9 +80,9 @@ with tempfile.TemporaryDirectory(prefix='stremio-receipt-identity-') as folder:
     (static / 'link.rsp').write_text(str(work / 'build-vlc-ps5/modules/.libs/libfixture_plugin.a') + '\n')
     (work / 'src/ffmpeg-8.1.2/ffbuild').mkdir(parents=True)
     (work / 'src/ffmpeg-8.1.2/ffbuild/config.mak').write_text('# FFmpeg build fixture\n')
-    environment = dict(os.environ, STREMIO_VLC_ROOT=str(work))
-    environment.pop('STREMIO_VLC_VPN_RESTRICTED', None)
-    subprocess.run(['python3', str(root / 'tools/vlc-build-receipt.py'), '--vpn-restricted',
+    # Older build environments must not redirect verification to legacy VLC artifacts.
+    environment = dict(os.environ, STREMIO_VLC_ROOT=str(work), STREMIO_VLC_VPN_RESTRICTED='0')
+    subprocess.run(['python3', str(root / 'tools/vlc-build-receipt.py'),
                     str(work), 'ps5', str(vendor)],
                    capture_output=True, text=True, check=True)
     playback_receipt = work / 'build-receipt-ps5-vpn.json'

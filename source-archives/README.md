@@ -11,7 +11,7 @@ BUILD_JOBS=4 ./build.sh ps5
 
 | Location | Contents |
 | --- | --- |
-| `*.tar.*` | The 18 media source archives pinned by `vendor/vlc-ps5/sources.sha256` (VLC, FFmpeg, dav1d and the rest). |
+| `*.tar.*` | The 16 media source archives pinned by `vendor/vlc-ps5/sources.sha256`, plus the historical GMP and GnuTLS archives. |
 | `toolchain/` | PS5 Payload SDK v0.42, PacBrew ports v0.40.2, the OpenGL SDK 1.0.0 repack and zlib 1.3.2. |
 | `git/` | Shallow Git snapshots of the native boilerplate and MkPFS at the pinned revisions. |
 | `wheels/` | Python wheels for installing MkPFS (Linux x86_64, CPython 3.12). |

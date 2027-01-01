@@ -43,8 +43,10 @@ PY
 )
 if [[ ! -s $WORK/dependencies-$TARGET.sha256 ]] || \
         [[ $(cat "$WORK/dependencies-$TARGET.sha256") != "$DEP_HASH" ]] || \
-        [[ ! -s $PREFIX/lib/libavcodec.a || ! -s $PREFIX/lib/libgnutls.a ]]; then
+        [[ ! -s $PREFIX/lib/libavcodec.a || ! -s $PREFIX/lib/libnettle.a ]]; then
     bash "$VENDOR/deps/build-deps.sh"
+    # Do not include libraries left by the former VLC TLS build in new receipts.
+    rm -f -- "$PREFIX"/lib/lib{gmp,gnutls,hogweed}.{a,la} "$PREFIX"/lib/pkgconfig/{gmp,gnutls,hogweed}.pc
     printf '%s\n' "$DEP_HASH" > "$WORK/dependencies-$TARGET.sha256"
 fi
 
@@ -70,24 +72,9 @@ bash "$VENDOR/configure-vlc.sh" > "$WORK/logs/$TARGET-vlc.log" 2>&1 || {
     tail -60 "$WORK/logs/$TARGET-vlc.log" >&2
     exit 1
 }
-APP_MODULES="vlc_entry__stremiohttp vlc_entry__stremiosub"
-STATIC_SUFFIX=$TARGET
-PLUGIN_LIST="$VENDOR/plugins.txt"
-RECEIPT_PROFILE=()
-if [[ ${STREMIO_VLC_VPN_RESTRICTED:-1} == 1 ]]; then
-    STATIC_SUFFIX="$TARGET-vpn"
-    PLUGIN_LIST="$VENDOR/plugins-vpn.txt"
-    RECEIPT_PROFILE=(--vpn-restricted)
-fi
 if [[ $TARGET == ps5 ]]; then
-    if [[ ${STREMIO_VLC_VPN_RESTRICTED:-1} != 1 ]]; then
-        APP_MODULES+=" vlc_entry__ps5http"
-    fi
-    APP_MODULES+=" vlc_entry__ps5vdec vlc_entry__stremiovp9 vlc_entry__stremiops5audio"
     export NM="$PS5_PAYLOAD_SDK/bin/prospero-nm"
 fi
-export APP_MODULES
-VLC_PLUGIN_LIST="$PLUGIN_LIST" bash "$VENDOR/gen-static-modules.sh" "$WORK/static-$STATIC_SUFFIX"
-python3 "$STREMIO_ROOT/tools/vlc-build-receipt.py" "${RECEIPT_PROFILE[@]}" \
-    "$WORK" "$TARGET" "$VENDOR"
+bash "$VENDOR/gen-static-modules.sh"
+python3 "$STREMIO_ROOT/tools/vlc-build-receipt.py" "$WORK" "$TARGET" "$VENDOR"
 echo "Static VLC 3.0.24 is ready for $TARGET."

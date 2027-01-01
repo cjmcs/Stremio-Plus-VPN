@@ -31,7 +31,8 @@ The official hosts for most archives did not resolve in the build sandbox
 `download.savannah.gnu.org`). Every URL below was downloaded there and matched
 the pinned SHA-256. Mirrors are third-party and may disappear; always verify
 against the pin. Distribution `orig` tarballs are saved under the upstream
-filename.
+filename. This table records the original dependency checkpoint: GMP and
+GnuTLS are retained as historical archives, not used by current VLC builds.
 
 | Cache filename (`.deps/vlc/dl/`) | Verified source |
 | --- | --- |

@@ -55,8 +55,8 @@ dependencies. Every library keeps its own license:
 | [libass](https://github.com/libass/libass) | ISC |
 | [HarfBuzz](https://github.com/harfbuzz/harfbuzz) | MIT-style, with retained component notices |
 | [UTF8-CPP](https://github.com/nemtrif/utfcpp) 3.2.5, HarfBuzz's pinned header dependency | Boost Software License 1.0 |
-| [GnuTLS](https://www.gnutls.org/) library | LGPL-2.1-or-later; retained component notices |
-| [Nettle](https://www.lysator.liu.se/~nisse/nettle/), [GMP](https://gmplib.org/) | LGPL-3.0-or-later / GPL-2.0-or-later dual licensing |
+| [Nettle](https://www.lysator.liu.se/~nisse/nettle/) for HLS AES-128 | LGPL-3.0-or-later / GPL-2.0-or-later dual licensing |
+| [GnuTLS](https://www.gnutls.org/) and [GMP](https://gmplib.org/) source archives (historical; not built or linked by VLC) | LGPL-2.1-or-later (GnuTLS); LGPL-3.0-or-later / GPL-2.0-or-later (GMP) |
 | [libxml2](https://gitlab.gnome.org/GNOME/libxml2) | MIT |
 | [libcurl](https://curl.se/) | curl license (MIT/X derivative) |
 | [OpenSSL](https://www.openssl.org/) | Apache-2.0 |

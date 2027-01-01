@@ -148,9 +148,10 @@ completed entries, together with a revised Discover layout.
 You need a PS5 with a working native homebrew loader, a Stremio account, and
 the add-ons you want to use configured on that account. Download the native
 `PPSA74126.ffpfsc` image or folder archive from the
-[latest release](https://github.com/LoZazaMastro/Stremio-Plus/releases/latest),
-then install the format supported by your loader. Build instructions are in
-[BUILDING.md](BUILDING.md). The application's title ID is `PPSA74126`.
+[WireGuard prerelease](https://github.com/cjmcs/Stremio-Plus-VPN/releases/tag/v0.6.00-rc.1),
+then install the format supported by your loader. Firmware 13.60 VPN
+validation is still pending. Build instructions are in [BUILDING.md](BUILDING.md).
+The application's title ID is `PPSA74126`.
 
 App settings, the download directory registry, and streaming caches live in
 **`/data/Stremio/appdata`**. Logs stay in **`/data/Stremio`**. The app prepares

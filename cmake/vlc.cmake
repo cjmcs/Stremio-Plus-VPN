@@ -5,14 +5,9 @@ if(PS5)
 else()
     set(STREMIO_VLC_TARGET host)
 endif()
-if(STREMIO_VLC_VPN_RESTRICTED)
-    set(STREMIO_VLC_PROFILE "${STREMIO_VLC_TARGET}-vpn")
-else()
-    set(STREMIO_VLC_PROFILE "${STREMIO_VLC_TARGET}")
-endif()
 set(STREMIO_VLC_BUILD "${STREMIO_VLC_ROOT}/build-vlc-${STREMIO_VLC_TARGET}")
 set(STREMIO_VLC_PREFIX "${STREMIO_VLC_ROOT}/prefix-${STREMIO_VLC_TARGET}")
-set(STREMIO_VLC_STATIC "${STREMIO_VLC_ROOT}/static-${STREMIO_VLC_PROFILE}")
+set(STREMIO_VLC_STATIC "${STREMIO_VLC_ROOT}/static-${STREMIO_VLC_TARGET}-vpn")
 foreach(required
     "${STREMIO_VLC_BUILD}/config.h"
     "${STREMIO_VLC_BUILD}/src/.libs/libvlccore.a"

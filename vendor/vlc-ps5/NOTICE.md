@@ -41,8 +41,10 @@ a different profile, pipeline depth, DPB policy or compute queue. Existing
 allocation ownership and failure handling remain in place. The upstream
 temporary flexible-memory diagnostic is not imported.
 
-Original PS5 decoder and HTTP modules, compatibility shims, build recipes,
-and VLC/dependency patches are retained in this directory. Their original
+The original PS5 decoder, compatibility shims, build recipes and
+VLC/dependency patches are retained in this directory. The original PS5
+HTTP module was removed; its callback layout informed the Stremio HTTP
+bridge in `src/player_vlc_http.cpp`. The retained files' original
 copyright headers and file-specific license notices remain in place.
 The PS5 project uses GPL v3; several compatibility files expressly use
 GPL-2.0-or-later. VideoLAN library portions and modules retain their own

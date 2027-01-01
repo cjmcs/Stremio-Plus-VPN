@@ -24,8 +24,10 @@ VideoLAN's unmodified VLC 3.0.24 source archive is pinned to SHA-256:
 
 ## Components and changes
 
-Original PS5 decoder and HTTP modules, compatibility shims, build recipes,
-and VLC/dependency patches are retained in this directory. Their original
+The original PS5 decoder, compatibility shims, build recipes and
+VLC/dependency patches are retained in the source delivery. The original PS5
+HTTP module was removed; its callback layout informed the Stremio HTTP
+bridge in `src/player_vlc_http.cpp`. The retained files' original
 copyright headers and file-specific license notices remain in place.
 The PS5 project uses GPL v3; several compatibility files expressly use
 GPL-2.0-or-later. VideoLAN library portions and modules retain their own

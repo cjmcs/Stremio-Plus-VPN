@@ -64,15 +64,6 @@ bool regular_local_file(std::string path) {
 
 size_t align_plane(size_t value) { return (value + kPlaneAlignment - 1) & ~(kPlaneAlignment - 1); }
 
-// Only the restricted registry (vendor/vlc-ps5/plugins-vpn.txt) lacks VLC's own
-// network access modules, so every network open goes through stremiohttp and
-// the shared transport. Other builds keep VLC fail-closed in VPN mode.
-#ifdef STREMIO_VLC_VPN_RESTRICTED
-constexpr bool kVlcVpnRestricted = true;
-#else
-constexpr bool kVlcVpnRestricted = false;
-#endif
-
 struct InputOwner {
     Player::Options options;
     HttpMediaSession http;
@@ -88,10 +79,6 @@ struct InputOwner {
     }
     std::string failure() { std::lock_guard lock(error_mutex); return error; }
     bool routing_allowed() {
-        if (vpn::enabled() && !kVlcVpnRestricted) {
-            report("VLC playback under VPN needs the restricted VLC build: this build has direct network modules.", true);
-            return false;
-        }
         if (local_only) return true;
         if (vpn::enabled() && !vpn::healthy()) {
             report("VPN disconnected. VLC playback has been stopped.", true);
@@ -885,9 +872,6 @@ struct Player::Vlc {
 
     bool start_media(double start) {
         if (stop_requested) return false;
-        // VLC has no verified per-instance network allowlist. File, torrent,
-        // and disguised manifests can also create independent plugin inputs.
-        if (vpn::enabled() && !kVlcVpnRestricted) { fail("VLC playback under VPN needs the restricted VLC build."); return false; }
         if (!input.routing_allowed()) { fail(input.failure()); return false; }
 #ifdef PLATFORM_PS5
         if (native_audio_shutdown_failed) {
@@ -1050,7 +1034,6 @@ struct Player::Vlc {
     }
 
     void run() {
-        if (vpn::enabled() && !kVlcVpnRestricted) { fail("VLC playback under VPN needs the restricted VLC build."); return; }
         if (!input.routing_allowed()) { fail(input.failure()); return; }
         const char* arguments[] = {
             "--ignore-config", "--no-video-title-show", "--no-sub-autodetect-file", "--stats",

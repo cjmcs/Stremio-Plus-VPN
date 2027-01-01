@@ -98,6 +98,10 @@ destinations are refused in VPN mode (they are never sent directly).
 
 ## Network coverage
 
+Both VPN modes use the same VLC registry. HTTP(S) uses the application's
+media bridge, routed directly only when VPN is explicitly disabled. Local
+playback does not use this bridge to fetch remote resources.
+
 | Traffic | Path in VPN mode |
 | --- | --- |
 | Account, sync, catalogues, search, metadata, add-ons, stream lists | libcurl via the sidecar SOCKS5 (`socks5h`, names resolved in the tunnel) |

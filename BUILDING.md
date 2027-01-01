@@ -182,7 +182,7 @@ The native target requires `STREMIO_USE_LIBVLC=ON`; there is no player-engine
 selector in the PS5 application. The decoder, application and VLC modules all
 use the same FFmpeg 8.1.2 headers and static archives to avoid mixing ABIs.
 
-The default PS5 build uses the controlled VLC registry in both VPN modes.
+The PS5 build uses the controlled VLC registry in both VPN modes.
 It omits VLC's direct HTTP(S), FTP, UDP/RTP and PS5 HTTP access modules.
 Progressive HTTP(S) and VLC's supported HLS/DASH inputs use the `stremiohttp`
 bridge. Native torrent and growing-file playback still use media callbacks;
@@ -262,9 +262,9 @@ function. The title report is `build/native/network-imports.json`. The two
 storage helpers and the sidecar's C launcher also get
 `build/native/<payload>-network-imports.json` reports and must not import
 network I/O or new shared libraries. This does not inspect the embedded Go
-runtime's syscalls or Sony module internals. Release
-builds always use the controlled VLC registry; `STREMIO_VLC_VPN_RESTRICTED=0`
-is rejected. See the [sidecar guide](native/wireguard_sidecar/README.md) and
+runtime's syscalls or Sony module internals. The build compares the linked
+VLC modules to the controlled registry and rejects direct network modules.
+See the [sidecar guide](native/wireguard_sidecar/README.md) and
 [docs/VPN-HARDWARE-VALIDATION.md](docs/VPN-HARDWARE-VALIDATION.md) for the
 firmware 13.60 console validation procedure.
 
@@ -307,9 +307,11 @@ python3 tests/run_vlc_output_tests.py
 python3 tests/run_playback_wireguard_tests.py   # VLC playback through the WireGuard sidecar
 ```
 
-The host profile uses the same controlled registry (`static-host-vpn`) as
-the console build. HLS AES-128 uses Nettle (VLC patch 0029), because VLC is
-built without libgcrypt. The setup builds NASM from its pinned source archive. These tests exercise
+Host and PS5 VLC builds use the same controlled plugin list. The
+`static-host-vpn` and `static-ps5-vpn` directories are build caches, not runtime
+VPN settings. VLC uses the app's HTTP(S) bridge in direct and VPN modes; its
+own TLS stack is not built. HLS AES-128 still uses Nettle (VLC patch 0029).
+The setup builds NASM from its pinned source archive. These tests exercise
 libVLC demuxing, decoding, media callbacks, and application output with local
 fixtures. The PS5 hardware decoder and display modules remain console tests.
 
@@ -345,7 +347,7 @@ manifest and runtime checksum still have to pass. See
 for the exact URLs, source archive identities and checks performed locally.
 The VLC engine is built by `tools/setup-vlc.sh`, using the retained recipes
 and patches in `vendor/vlc-ps5/`. That directory's `sources.json` and
-`sources.sha256` pin its media and TLS dependency archives. Downloads are
+`sources.sha256` pin its media dependency archives. Downloads are
 stored in `.deps/vlc/dl`. To build with previously downloaded sources, place
 the exact pinned archives there before running setup; they pass the same
 checksum checks. Changes to the dependency recipes invalidate their build

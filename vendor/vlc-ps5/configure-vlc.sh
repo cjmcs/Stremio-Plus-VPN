@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Configure and build libvlc 3.0.24 with every plugin linked in statically.
+# Configure and build libvlc 3.0.24 for the controlled static registry.
 #
 #   TARGET=host ps5/configure-vlc.sh   (World 1)
 #   TARGET=ps5  ps5/configure-vlc.sh   (World 3)
@@ -67,7 +67,7 @@ off=(
     nls dbus qt skins2 ncurses lirc lua vlm addonmanagermodules sout vlc
     update-check notify secret kwallet avahi udev mtp microdns
     # access / network
-    live555 smbclient dsm sftp nfs v4l2 vcd
+    live555 smbclient dsm sftp nfs v4l2 vcd gnutls
     libcddb screen vnc freerdp srt librist decklink linsys dc1394 dv1394 libgcrypt
     # demux / codecs covered by FFmpeg, or not wanted yet
     gme sid ogg shout mod mpc mad mpg123 faad aom vpx a52 dca flac libmpeg2
@@ -88,7 +88,7 @@ cd "$build"
 "$vlc/configure" "${cross[@]}" --prefix="$prefix" \
     --enable-static --disable-shared --disable-rpath \
     --enable-avcodec --enable-avformat --enable-swscale --enable-dav1d \
-    --enable-matroska --enable-gnutls --disable-smb2 --disable-upnp --enable-libxml2 --enable-libass --disable-dvdread --disable-dvdnav --disable-bluray --disable-archive --enable-freetype --enable-fribidi --enable-harfbuzz --enable-dvbpsi \
+    --enable-matroska --disable-smb2 --disable-upnp --enable-libxml2 --enable-libass --disable-dvdread --disable-dvdnav --disable-bluray --disable-archive --enable-freetype --enable-fribidi --enable-harfbuzz --enable-dvbpsi \
     CFLAGS="$cflags -I$prefix/include" CXXFLAGS="$cflags -I$prefix/include" \
     LDFLAGS="-L$prefix/lib" \
     "${args[@]}"

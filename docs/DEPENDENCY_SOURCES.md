@@ -40,7 +40,7 @@ The original copyright notices and complete license texts are retained in
 ## VLC and media dependencies
 
 [The source manifest](../vendor/vlc-ps5/sources.json) gives the versions,
-download URLs, licenses and SHA-256 values for all 18 source archives used by
+download URLs, licenses and SHA-256 values for the 16 source archives used by
 the VLC build. [The checksum list](../vendor/vlc-ps5/sources.sha256) can be
 used directly with `sha256sum --check` after downloading them into
 `.deps/vlc/dl/`.

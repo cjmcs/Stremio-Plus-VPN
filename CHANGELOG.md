@@ -2,8 +2,14 @@
 
 ## Unreleased
 
-Built-in WireGuard VPN for Stremio Plus (pending console hardware validation;
-see [docs/VPN.md](docs/VPN.md)).
+## 0.6.00-rc.1 - 2027-01-01
+
+First WireGuard VPN prerelease for Stremio Plus, targeting jailbroken PS5
+firmware 13.60. The native package builds and Linux host tests passed.
+[Console packet capture, performance, and stability validation](docs/VPN-HARDWARE-VALIDATION.md)
+remain pending. This is application-level protection, not a firmware firewall
+or a guarantee against leaks. See the [VPN guide](docs/VPN.md) for setup and
+limitations.
 
 - Settings → VPN: import, replace, check and remove a WireGuard configuration
   from a USB drive or `/data/Stremio/import/`; stored atomically with mode
@@ -17,8 +23,10 @@ see [docs/VPN.md](docs/VPN.md)).
   and remote playback and never falls back to direct networking. Mode
   changes need a restart.
 - VLC playback works in VPN mode through the app's routed HTTP bridge
-  (progressive, HLS, DASH, subtitles); release builds always link the
-  controlled VLC registry.
+  (progressive, HLS, DASH, subtitles). Removed the unrestricted VLC build,
+  its Sony HTTP module and unused GnuTLS/GMP build dependencies. Direct
+  playback uses the same bridge with VPN off; local playback stays available
+  without the tunnel.
 - Native torrents (peers, HTTP/UDP trackers, DHT, web seeds, uploads and
   incoming TCP/UDP with provider port forwarding) use the tunnel.
 - Socket guard extended to `bind`, `listen`, `accept`, `send`, the libkernel
@@ -33,6 +41,9 @@ see [docs/VPN.md](docs/VPN.md)).
   every package.
 - Removed the superseded WireGuard and network probe prototypes.
 - Added license notices for the sidecar's Go, WireGuard and gVisor components.
+- The GitHub prerelease includes the installable PS5 image, the loose title
+  archive, matching native ELF and diagnostic files, the build receipt, and
+  SHA-256 checksums. The installed title version remains `00.600.000`.
 
 ## 0.6.00 - 2026-11-03
 

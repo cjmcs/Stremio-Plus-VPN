@@ -227,56 +227,18 @@ build_harfbuzz() {
     ninja -C "$src/build-harfbuzz-$target" install
 }
 
-# HTTPS (Batch 6): GnuTLS on nettle on GMP, as VLC 3.0.24's contrib builds them.
-# On the PS5 all three in plain C: their x86 assembly keeps constant tables in
-# the code section and reads them, and code is execute-only on the console
-# (run 14: SYSTEM_XO_VIOLATION, the app killed with no report).
-# Plain C GMP (no assembly): it only does the handshake's big-number maths.
-# Its temporaries on the heap, not the stack (VLC's threads aren't big).
-build_gmp() {
-    local v=6.3.0
-    fetch "https://ftp.gnu.org/gnu/gmp/gmp-$v.tar.xz"
-    unpack "gmp-$v.tar.xz" "gmp-$v"
-    (cd "$src/gmp-$v" && CFLAGS="$cflags -std=gnu99" ./configure --prefix="$prefix" \
-        ${host_triple:+--host=$host_triple --build=x86_64-pc-linux-gnu} \
-        --enable-static --disable-shared --disable-assembly --with-pic         --enable-alloca=malloc-reentrant &&
-        make -j"$jobs" && make install)
-}
-
+# Nettle decrypts HLS AES-128 segments; libcurl handles HTTPS. Use plain C on
+# PS5 because the x86 assembly reads tables from execute-only code sections.
 build_nettle() {
     local v=3.10.2
     fetch "https://ftp.gnu.org/gnu/nettle/nettle-$v.tar.gz"
     unpack "nettle-$v.tar.gz" "nettle-$v"
     (cd "$src/nettle-$v" && ./configure --prefix="$prefix" --libdir="$prefix/lib" \
         ${host_triple:+--host=$host_triple --build=x86_64-pc-linux-gnu} \
-        --enable-static --disable-shared --disable-documentation --disable-openssl \
+        --enable-static --disable-shared --disable-documentation --disable-openssl --disable-public-key \
         $( [[ $target == ps5 ]] && echo --disable-assembler --disable-fat ) \
         --enable-pic CPPFLAGS="-I$prefix/include" LDFLAGS="-L$prefix/lib" &&
         make -j"$jobs" SUBDIRS= && make SUBDIRS= install)
-}
-
-# Certificates are checked against Mozilla's list, shipped with the app
-# (certs/cacert.pem in the app folder, /app0 on the console).
-build_gnutls() {
-    local v=3.8.13 store=/etc/ssl/certs/ca-certificates.crt
-    [[ $target == ps5 ]] && store=/app0/certs/cacert.pem
-    fetch "https://www.gnupg.org/ftp/gcrypt/gnutls/v3.8/gnutls-$v.tar.xz"
-    unpack "gnutls-$v.tar.xz" "gnutls-$v"
-    (cd "$src/gnutls-$v" && ./configure --prefix="$prefix" --libdir="$prefix/lib" \
-        ${host_triple:+--host=$host_triple --build=x86_64-pc-linux-gnu} \
-        --enable-static --disable-shared --with-pic \
-        --with-default-trust-store-file="$store" --with-default-trust-store-dir=no \
-        --without-p11-kit --disable-cxx --disable-srp-authentication \
-        --disable-anon-authentication --disable-openssl-compatibility --disable-guile \
-        --disable-nls --without-libintl-prefix --disable-doc --disable-tools \
-        --disable-tests --disable-manpages --with-included-libtasn1 \
-        --with-included-unistring --without-idn --without-zlib --without-brotli \
-        --without-zstd --without-tpm --without-tpm2 --disable-libdane \
-        --without-leancrypto --disable-ktls \
-        $( [[ $target == ps5 ]] && echo --disable-hardware-acceleration ) \
-        CPPFLAGS="-I$prefix/include" LDFLAGS="-L$prefix/lib" &&
-        make -j"$jobs" -C gl && make -j"$jobs" -C lib &&
-        make -C gl install && make -C lib install)
 }
 
 # SMB shares (Batch 6): libsmb2 for VLC's smb2 module, no Kerberos.
@@ -414,7 +376,7 @@ build_iconv() {
         install -m 644 include/iconv.h.inst "$prefix/include/iconv.h")
 }
 
-all=(nasm compat zlib ffmpeg dav1d ebml matroska dvbpsi freetype fribidi harfbuzz gmp nettle gnutls libxml2 ass iconv)
+all=(nasm compat zlib ffmpeg dav1d ebml matroska dvbpsi freetype fribidi harfbuzz nettle libxml2 ass iconv)
 recipes=("$@")
 [[ ${#recipes[@]} -gt 0 ]] || recipes=("${all[@]}")
 for r in "${recipes[@]}"; do

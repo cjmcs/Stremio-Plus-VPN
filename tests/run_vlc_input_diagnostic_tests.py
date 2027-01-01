@@ -8,7 +8,7 @@ import subprocess
 
 root = Path(__file__).resolve().parents[1]
 source = (root / 'src/player_vlc.cpp').read_text()
-types = source[source.index('#ifdef STREMIO_VLC_VPN_RESTRICTED'):source.index('int open_input(InputOwner*')]
+types = source[source.index('struct InputOwner {'):source.index('int open_input(InputOwner*')]
 opener = source[source.index('int open_input(InputOwner*'):source.index('void vlc_log(')]
 http_open = source[source.index('extern "C" int stremio_vlc_http_open('):
                    source.index('extern "C" ssize_t stremio_vlc_input_read(')]
@@ -18,7 +18,6 @@ start = source.index('    bool start_media(double start) {')
 start_end = source.index('    void clear_output()', start)
 start_media = source[start:start_end]
 start_guard = start_media[:start_media.index('#ifdef PLATFORM_PS5')]
-assert 'if (vpn::enabled() && !kVlcVpnRestricted)' in start_guard
 run = source[source.index('    void run() {'):]
 assert run.index('if (!input.routing_allowed())') < run.index('instance = libvlc_new')
 assert start_media.index('if (!input.routing_allowed())') < min(
@@ -152,11 +151,7 @@ static int read_packet(void* opaque, unsigned char*, int size) {
  if (enable_during_read) vpn::active = true;
  return result;
 }
-int restricted_main();
-int main() {
-#ifdef STREMIO_VLC_VPN_RESTRICTED
- return restricted_main();
-#endif
+static void check_direct_inputs() {
  unsigned char data[4]{};
  InputOwner owner;
  AVIOContext context{&owner, read_packet};
@@ -191,46 +186,15 @@ int main() {
   check(line.find("private.example") == std::string::npos && line.find("https://") == std::string::npos,
         "input location never enters diagnostics");
  cancel_during_read = false;
- vpn::active = true;
- for (const char* url : {"https://media.example/movie.mkv", "http://media.example/master.m3u8",
-                        "file:///media/disguised.mkv", "torrent://hash", "ftp://media.example/movie",
-                        "http://127.0.0.1/movie"}) {
-  MediaSelection selection;
-  selection.input.options.url = url;
-  check(!selection.start_media(0) && selection.selected == 0 && selection.failed,
-        "VPN rejects every input before any VLC media selection, including disguised manifests");
-  void* opened = reinterpret_cast<void*>(1);
-  int64_t size = 99;
-  check(stremio_vlc_http_open(&selection.input, url, &opened, &size) == -1 &&
-        opened == nullptr && size == -1 && source_opens == 0,
-        "VPN top-level and nested opens reject before any transport runs");
- }
- MediaSelection growing;
- growing.input.options.growing_download = std::make_shared<Download>();
- check(!growing.start_media(0) && growing.selected == 0, "VPN rejects growing inputs before media creation");
- void* custom = nullptr; int64_t custom_size = 0;
- check(open_input(&growing.input, "file:///media/growing.mkv", true, &custom, &custom_size) == -1 &&
-       source_opens == 0, "VPN growing callback cannot open disguised local manifest");
- InputOwner denied;
- Input denied_input; denied_input.owner = &denied; denied_input.io = &context;
- unsigned prior = calls;
- check(stremio_vlc_input_read(&denied_input, data, 4) == -1 && calls == prior && denied.fatal,
-       "VPN callback bypasses source read");
- vpn::ready = false;
- check(stremio_vlc_input_read(&denied_input, data, 4) == -1 &&
-       denied.failure().find("restricted VLC build") != std::string::npos, "unrestricted callback stays blocked");
- MediaSelection disconnected;
- check(!disconnected.start_media(0) && disconnected.selected == 0 &&
-       disconnected.failed, "unrestricted VLC stays blocked when the VPN is disconnected");
- vpn::active = false; vpn::ready = true;
  MediaSelection stale_selection;
  ++vpn::generation;
  check(!stale_selection.start_media(0) && stale_selection.selected == 0 &&
        stale_selection.input.failure().find("routing changed") != std::string::npos,
-       "a VPN transition blocks media selection even when VPN is off again");
+       "a stale routing generation blocks media selection even when VPN is off");
  InputOwner stale;
  ++vpn::generation;
  Input stale_input; stale_input.owner = &stale; stale_input.io = &context;
+ unsigned prior = calls;
  check(stremio_vlc_input_read(&stale_input, data, 4) == -1 && calls == prior && stale.fatal,
        "callback rejects stale routing generation before I/O");
  InputOwner racing;
@@ -283,16 +247,14 @@ int main() {
  vpn::active = false;
  MediaSelection normal;
  check(normal.start_media(0) && normal.selected == 1, "VPN-off media selection remains available");
- printf("{\"result\":\"PASS\",\"checks\":%u}\n", checks);
- return 0;
 }
-int restricted_main() {
+static void check_protected_inputs() {
  vpn::active = true; vpn::ready = true; allow_open = true;
  InputOwner owner;
  owner.options.headers = {"Authorization: test", "Range: bytes=0-1"};
  void* opened = nullptr; int64_t size = -1;
  check(stremio_vlc_http_open(&owner, "https://media.example/movie", &opened, &size) == 0 && opened,
-       "restricted build routes nested HTTP opens through the shared transport under VPN");
+       "nested HTTP opens use the shared transport under VPN");
  check(request_headers == std::vector<std::string>{"Range: bytes=0-1"},
        "cross-origin media opens do not forward add-on credentials");
  stremio_vlc_input_close(opened);
@@ -305,12 +267,22 @@ int restricted_main() {
         "unapproved media references never open a transport");
  }
  MediaSelection healthy;
- check(healthy.start_media(0) && healthy.selected == 1, "restricted build allows VPN media selection");
+ check(healthy.start_media(0) && healthy.selected == 1, "healthy VPN allows media selection");
  vpn::ready = false;
  MediaSelection down;
- check(!down.start_media(0) && down.selected == 0 &&
-       down.input.failure().find("disconnected") != std::string::npos,
-       "restricted build still fails closed when the VPN is down");
+ check(!down.start_media(0) && down.selected == 0 && down.failed &&
+       down.input.failure().find("disconnected") != std::string::npos, "VPN outage blocks remote media creation");
+ opened = reinterpret_cast<void*>(1); size = 99;
+ check(stremio_vlc_http_open(&owner, owner.options.url.c_str(), &opened, &size) == -1 &&
+       !opened && size == -1 && source_opens == before, "VPN outage blocks HTTP before touching transport");
+ InputOwner growing;
+ growing.options.growing_download = std::make_shared<Download>();
+ check(open_input(&growing, "file:///media/growing.mkv", true, &opened, &size) == -1 &&
+       !opened && source_opens == before, "VPN outage blocks growing callbacks");
+ Input input; input.owner = &owner; input.io = &mock_io;
+ unsigned char data[4]{};
+ check(stremio_vlc_input_read(&input, data, sizeof(data)) == -1 && owner.fatal,
+       "VPN outage blocks an existing input callback");
  MediaSelection offline;
  offline.input.local_only = true;
  offline.input.options.url = "file:///media/complete.mkv";
@@ -324,7 +296,12 @@ int restricted_main() {
  ++vpn::generation;
  opened = nullptr;
  check(stremio_vlc_http_open(&stale, "https://media.example/movie", &opened, &size) == -1 && !opened,
-       "restricted build rejects stale routing generations");
+       "reconnection rejects stale routing generations");
+}
+int main() {
+ check_direct_inputs();
+ check_protected_inputs();
+ printf("{\"result\":\"PASS\",\"checks\":%u}\n", checks);
  return 0;
 }
 '''
@@ -346,15 +323,9 @@ struct MediaSelection {
 '''
 harness.write_text(prefix + types + opener + http_open + callback + selection + suffix)
 binary = folder / 'test'
-restricted = folder / 'test-restricted'
-for output, defines in ((binary, []), (restricted, ['-DSTREMIO_VLC_VPN_RESTRICTED=1'])):
-    subprocess.run([os.environ.get('HOST_CXX', 'clang++-18'), '-std=c++20', '-O1', '-g',
-                    '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-pthread', *defines,
-                    str(harness), '-o', str(output)], check=True)
-restricted_run = subprocess.run([str(restricted)], capture_output=True, text=True, timeout=10,
-                                env=dict(os.environ, ASAN_OPTIONS='detect_leaks=0', UBSAN_OPTIONS='halt_on_error=1'))
-if restricted_run.returncode: print(restricted_run.stdout, restricted_run.stderr)
-restricted_run.check_returncode()
+subprocess.run([os.environ.get('HOST_CXX', 'clang++-18'), '-std=c++20', '-O1', '-g',
+                '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-pthread',
+                str(harness), '-o', str(binary)], check=True)
 run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10,
                      env=dict(os.environ, ASAN_OPTIONS='detect_leaks=0', UBSAN_OPTIONS='halt_on_error=1'))
 print(run.stdout, end='')
@@ -362,6 +333,6 @@ if run.returncode: print(run.stderr)
 run.check_returncode()
 report = json.loads(run.stdout)
 report.update(scope='Production InputOwner/Input/open/read/seek callbacks and pre-media startup gate, with mocked source I/O',
-              limits='VLC VPN playback is available only in the restricted VLC build; no real VLC plugins or PS5 network stack exercised.',
+              limits='No real VLC plugins or PS5 network stack exercised.',
               sourceSha256=hashlib.sha256((root / 'src/player_vlc.cpp').read_bytes()).hexdigest())
 (folder / 'result.json').write_text(json.dumps(report, indent=2) + '\n')

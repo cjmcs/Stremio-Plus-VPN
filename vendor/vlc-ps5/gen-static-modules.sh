@@ -10,8 +10,8 @@ target=${TARGET:-host}
 work=${VLC_PS5_WORK:?Set VLC_PS5_WORK to the repository-local build directory}
 build=$work/build-vlc-$target
 prefix=$work/prefix-$target
-plugin_list=${VLC_PLUGIN_LIST:-$here/plugins.txt}
-out=${1:-$work/static-$target}
+plugin_list=$here/plugins-vpn.txt
+out=$work/static-$target-vpn
 mods=$build/modules
 mkdir -p "$out"
 
@@ -29,7 +29,11 @@ fi
 # The entry point's name is the module's MODULE_NAME, which is not always the file
 # name (libpacketizer_h264_plugin.a defines vlc_entry__h264), so read it from the archive.
 nm=${NM:-nm}
-entries=()
+# Plugins built with the app itself come first.
+entries=(vlc_entry__stremiohttp vlc_entry__stremiosub)
+if [[ $target == ps5 ]]; then
+    entries+=(vlc_entry__ps5vdec vlc_entry__stremiovp9 vlc_entry__stremiops5audio)
+fi
 for p in "${plugins[@]}"; do
     entry=$("$nm" -g --defined-only "$mods/.libs/lib${p}_plugin.a" |
         grep -oE 'vlc_entry__[A-Za-z0-9_]+$' | sort -u)
@@ -39,9 +43,6 @@ for p in "${plugins[@]}"; do
     fi
     entries+=("$entry")
 done
-# Plugins built with the app itself (APP_MODULES="vlc_entry__x ..."), first.
-read -r -a app_modules <<<"${APP_MODULES:-}"
-entries=("${app_modules[@]}" "${entries[@]}")
 duplicates=$(printf '%s\n' "${entries[@]}" | sort | uniq -d)
 if [[ -n $duplicates ]]; then
     echo "Duplicate static VLC module entries: $duplicates" >&2

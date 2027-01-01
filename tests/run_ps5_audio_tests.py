@@ -12,10 +12,9 @@ ROOT = Path(__file__).resolve().parents[1]
 
 def main():
     work = Path(os.environ.get('STREMIO_VLC_HOST_ROOT', ROOT / '.deps/vlc-host'))
-    profile = 'host-vpn' if os.environ.get('STREMIO_VLC_VPN_RESTRICTED', '1') == '1' else 'host'
-    link = work / f'static-{profile}/link.rsp'
+    link = work / 'static-host-vpn/link.rsp'
     if not link.is_file():
-        sys.exit(f'Missing host VLC profile: {link}. See "Test the VLC backend on Linux" in BUILDING.md.')
+        sys.exit(f'Missing host VLC registry: {link}. See "Test the VLC backend on Linux" in BUILDING.md.')
     subprocess.run([sys.executable, str(ROOT / 'tests/run_truehd_tests.py')], check=True)
     source = work / 'src/vlc-3.0.24'
     build = work / 'build-vlc-host'

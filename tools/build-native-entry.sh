@@ -14,19 +14,12 @@ BP=$BOILERPLATE_DIR
 GL=$PS5_OPENGL_PREFIX
 VLC_ROOT=${STREMIO_VLC_ROOT:-"$ROOT/.deps/vlc"}
 VLC_PREFIX="$VLC_ROOT/prefix-ps5"
-# Release builds always use the restricted VLC registry: it has no VLC network
-# access modules, so all media I/O goes through the app's routed transport.
-if [[ ${STREMIO_VLC_VPN_RESTRICTED:-1} != 1 ]]; then
-    echo "STREMIO_VLC_VPN_RESTRICTED=0 is not supported: the unrestricted VLC registry links direct network modules" >&2
-    exit 2
-fi
-VLC_PROFILE=ps5-vpn
-VLC_RECEIPT_PROFILE=(--vpn-restricted)
+VLC_STATIC="$VLC_ROOT/static-ps5-vpn"
 TOOL="$BP/build/host/ps5-native-tool"
 B="$BUILD_DIR/native"
 OUT=$OUT_DIR
 [[ -x $TOOL && -f $BP/runtime/libc.prx ]] || { echo "Run ./build.sh deps first" >&2; exit 2; }
-[[ -s $VLC_ROOT/static-$VLC_PROFILE/link.rsp ]] || {
+[[ -s $VLC_STATIC/link.rsp ]] || {
     echo "Run tools/setup-vlc.sh before building the VLC title" >&2; exit 2;
 }
 export STREMIO_VLC_ROOT="$VLC_ROOT"
@@ -35,14 +28,12 @@ PKG_CONFIG_WRAPPER="$B/tools/stremio-app-pkg-config"
 printf '#!/usr/bin/env bash\nexec bash %q "$@"\n' "$ROOT/tools/vlc-pkg-config.sh" > "$PKG_CONFIG_WRAPPER"
 chmod 0755 "$PKG_CONFIG_WRAPPER"
 python3 "$ROOT/tools/validate-app-metadata.py" "$APP_FILES/sce_sys/param.json"
-python3 "$ROOT/tools/vlc-build-receipt.py" --verify "${VLC_RECEIPT_PROFILE[@]}" \
-    "$VLC_ROOT" ps5 "$ROOT/vendor/vlc-ps5"
-sha256sum "$VLC_ROOT/build-receipt-$VLC_PROFILE.json" > "$B/vlc-dependencies.sha256"
+python3 "$ROOT/tools/vlc-build-receipt.py" --verify "$VLC_ROOT" ps5 "$ROOT/vendor/vlc-ps5"
+sha256sum "$VLC_ROOT/build-receipt-ps5-vpn.json" > "$B/vlc-dependencies.sha256"
 python3 "$ROOT/tools/build-receipt.py" --fingerprint "$ROOT" > "$B/source-tree.sha256"
 
 "$SDK/bin/prospero-cmake" -S "$ROOT" -B "$B/cmake" -DCMAKE_BUILD_TYPE=Release \
     -DPS5_NATIVE=ON -DPS5_OPENGL_PREFIX="$GL" -DSTREMIO_USE_LIBVLC=ON \
-    -DSTREMIO_VLC_VPN_RESTRICTED=ON \
     -DSTREMIO_VLC_ROOT="$VLC_ROOT" -DPKG_CONFIG_EXECUTABLE="$PKG_CONFIG_WRAPPER"
 # pipefail is deliberate: a compiler error can never package an older archive.
 cmake --build "$B/cmake" --parallel "$BUILD_JOBS" 2>&1 | tee "$B/compile.log"
@@ -79,7 +70,7 @@ while IFS= read -r item; do
             ;;
         *) VLC_INPUTS+=("$item") ;;
     esac
-done < "$VLC_ROOT/static-$VLC_PROFILE/link.rsp"
+done < "$VLC_STATIC/link.rsp"
 VLC_INPUTS+=("$VLC_PREFIX/lib/libps5compat.a")
 BUILTINS="$(clang-18 --print-resource-dir)/lib/linux/libclang_rt.builtins-x86_64.a"
 [[ -s $BUILTINS ]] || { echo "Missing clang builtins; install libclang-rt-18-dev" >&2; exit 2; }
@@ -115,7 +106,7 @@ done
     sed -nE 's/.* (vlc_entry__[A-Za-z0-9_]+)$/\1/p' | LC_ALL=C sort -u > "$B/vlc-linked-entries.txt"
 {
     echo vlc_entry__core
-    sed -nE 's/^    (vlc_entry__[A-Za-z0-9_]+),$/\1/p' "$VLC_ROOT/static-$VLC_PROFILE/static_modules.c"
+    sed -nE 's/^    (vlc_entry__[A-Za-z0-9_]+),$/\1/p' "$VLC_STATIC/static_modules.c"
 } | LC_ALL=C sort -u > "$B/vlc-expected-entries.txt"
 diff -u "$B/vlc-expected-entries.txt" "$B/vlc-linked-entries.txt"
 if grep -Ex 'vlc_entry__(http|https|ps5http|ftp|udp|rtp|gnutls|smb|smb2|sftp|upnp)' "$B/vlc-linked-entries.txt"; then
@@ -131,8 +122,7 @@ if [[ ${STREMIO_NATIVE_LINK_ONLY:-0} == 1 ]]; then
     echo "Native VLC link and startup imports verified: $B/pie.elf"
     exit 0
 fi
-python3 "$ROOT/tools/vlc-build-receipt.py" --verify "${VLC_RECEIPT_PROFILE[@]}" \
-    "$VLC_ROOT" ps5 "$ROOT/vendor/vlc-ps5"
+python3 "$ROOT/tools/vlc-build-receipt.py" --verify "$VLC_ROOT" ps5 "$ROOT/vendor/vlc-ps5"
 sha256sum --check --strict "$B/vlc-dependencies.sha256"
 "$TOOL" link --in "$B/pie.elf" --out "$B/eboot.elf" --stub-dir "$SDK/target/lib" \
     --stub "$GL/lib/libSceAgc.so" --stub "$GL/lib/libSceAgcDriver.so" \
@@ -164,8 +154,7 @@ done
 APP=$(mktemp -d "$OUT/.$TITLE.assemble.XXXXXX")
 trap 'rm -rf -- "$APP"' EXIT
 mkdir -p "$APP/sce_sys" "$APP/sce_module"
-python3 "$ROOT/tools/vlc-build-receipt.py" --verify "${VLC_RECEIPT_PROFILE[@]}" \
-    "$VLC_ROOT" ps5 "$ROOT/vendor/vlc-ps5"
+python3 "$ROOT/tools/vlc-build-receipt.py" --verify "$VLC_ROOT" ps5 "$ROOT/vendor/vlc-ps5"
 sha256sum --check --strict "$B/vlc-dependencies.sha256"
 "$TOOL" self --sign --in "$B/eboot.elf" --out "$APP/eboot.bin" --magic 0x1D3D154F
 (cd "$BP/runtime" && sha256sum --check --strict libc.prx.sha256)

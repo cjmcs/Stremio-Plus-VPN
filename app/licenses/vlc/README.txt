@@ -14,12 +14,7 @@ libmatroska.txt: libmatroska-1.7.2/LICENSE.LGPL
 libdvbpsi.txt: libdvbpsi-1.3.3/COPYING
 HarfBuzz.txt: harfbuzz-10.4.0/COPYING
 HarfBuzz-ms-use.txt: harfbuzz-10.4.0/src/ms-use/COPYING
-GMP-GPL.txt: gmp-6.3.0/COPYING
-GMP-LGPL-3.0.txt: gmp-6.3.0/COPYING.LESSERv3
-GMP-README.txt: gmp-6.3.0/README
 Nettle-LGPL-3.0.txt: nettle-3.10.2/COPYING.LESSERv3
-GnuTLS-LGPL-2.1.txt: gnutls-3.8.13/COPYING.LESSERv2
-GnuTLS-GPL.txt: gnutls-3.8.13/COPYING
 libxml2.txt: libxml2-2.15.3/Copyright
 libass.txt: libass-0.17.5/COPYING
 utf8cpp.txt: build-ebml-ps5/_deps/utf8cpp-src/LICENSE
@@ -31,3 +26,6 @@ VLC-PS5-NOTICE.md: Stremio Plus integration and source identity
 Other dependency texts, including FreeType, FriBidi, iconv and zlib,
 are retained in the parent licenses folder. The complete source delivery
 also retains their original component notices.
+
+The GMP and GnuTLS notices are retained for the historical source archives;
+these libraries are no longer built or linked by the VLC integration.
