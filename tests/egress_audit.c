@@ -89,9 +89,19 @@ static int system_lookup(const char* node) {
 	return strcmp(node, "localhost") != 0 && inet_pton(AF_INET, node, &v4) != 1 && inet_pton(AF_INET6, node, &v6) != 1;
 }
 
+// The host distribution's libcurl initialises OpenLDAP in curl_version(),
+// which canonicalises this machine's own name. The PS5 libcurl has no LDAP.
+// The lookup is still refused, so it sends nothing, but it is not external.
+static int own_hostname(const char* node) {
+	char name[256] = "";
+	if (!node || gethostname(name, sizeof(name) - 1) != 0) return 0;
+	return strcmp(node, name) == 0;
+}
+
 int getaddrinfo(const char* node, const char* service, const struct addrinfo* hints, struct addrinfo** result) {
 	static int (*real)(const char*, const char*, const struct addrinfo*, struct addrinfo**);
 	if (!real) real = (int (*)(const char*, const char*, const struct addrinfo*, struct addrinfo**))dlsym(RTLD_NEXT, "getaddrinfo");
+	if (own_hostname(node)) return EAI_NONAME;
 	if (system_lookup(node)) {
 		record("getaddrinfo", node);
 		return EAI_FAIL;

@@ -75,7 +75,8 @@ constexpr bool kVlcVpnRestricted = false;
 
 struct InputOwner {
     Player::Options options;
-    const uint64_t route_generation = vpn::routing_generation();
+    HttpMediaSession http;
+    bool local_only = false;
     std::atomic<bool> abort{false}, playing{false}, fatal{false};
     std::atomic<const char*> cancel_reason{"none"};
     std::mutex error_mutex;
@@ -91,11 +92,12 @@ struct InputOwner {
             report("VLC playback under VPN needs the restricted VLC build: this build has direct network modules.", true);
             return false;
         }
+        if (local_only) return true;
         if (vpn::enabled() && !vpn::healthy()) {
             report("VPN disconnected. VLC playback has been stopped.", true);
             return false;
         }
-        if (route_generation != vpn::routing_generation()) {
+        if (!http.routing.valid()) {
             report("VPN routing changed. Reopen playback.", true);
             return false;
         }
@@ -148,10 +150,19 @@ int open_input(InputOwner* owner, const std::string& url, bool custom, void** ou
     } else if (custom && TorrentStream::is_url(url)) {
         input->io = TorrentStream::open_avio(url, &owner->abort, &error);
     } else {
-        input->io = NetStream::open_avio(url, owner->options.headers, &owner->abort, &error,
-            owner->options.parallel && url == owner->options.url);
+        const auto& origin = owner->options.url;
+        if (!http_valid_url(origin) || owner->local_only || !http_valid_url(url) ||
+            (http_local_redirect_target(url) && (vpn::enabled() || !http_loopback_url(origin)))) {
+            owner->report("This media request is not an allowed HTTP or HTTPS input.", url == origin);
+            return -1;
+        }
+        const auto headers = http_same_origin(origin, url) ? owner->options.headers
+                                                          : http_transport_headers(owner->options.headers);
+        input->strict = url == origin;
+        input->io = NetStream::open_avio(url, headers, &owner->abort, &error,
+            owner->options.parallel && url == owner->options.url, &owner->http);
     }
-    if (!input->io) { owner->report(error, custom); return -1; }
+    if (!input->io) { owner->report(error, input->strict); return -1; }
     if (owner->abort || !owner->routing_allowed()) return -1;
     *size = input->io->seek ? input->io->seek(input->io->opaque, 0, AVSEEK_SIZE) : -1;
     *output = input.release();
@@ -164,14 +175,30 @@ void vlc_log(void*, int level, const libvlc_log_t* context, const char* format, 
     vsnprintf(message, sizeof(message), format, args);
     const char* module = nullptr;
     libvlc_log_get_context(context, &module, nullptr, nullptr);
-    dlog("vlc/%s: %s", module ? module : "core", message);
+    dlog("vlc/%s: %s", module ? module : "core",
+         strstr(message, "://") ? "Media location omitted from diagnostic." : message);
 }
 }
 
 extern "C" int stremio_vlc_http_open(void* opaque, const char* url, void** output, int64_t* size) {
     if (!opaque || !url || !output || !size) return -1;
     try { return open_input(static_cast<InputOwner*>(opaque), url, false, output, size); }
-    catch (...) { return -1; }
+    catch (...) {
+        static_cast<InputOwner*>(opaque)->report("Could not open the HTTP media input.", true);
+        return -1;
+    }
+}
+
+extern "C" int stremio_vlc_http_info(void* opaque, char** effective_url, char** content_type) {
+    auto* input = static_cast<Input*>(opaque);
+    auto* source = NetStream::of(input->io);
+    if (!source) return -1;
+    try {
+        const auto metadata = source->response_metadata();
+        *effective_url = strdup(metadata.url.c_str());
+        *content_type = strdup(metadata.content_type.c_str());
+        return *effective_url && *content_type ? 0 : -1;
+    } catch (...) { return -1; }
 }
 
 extern "C" ssize_t stremio_vlc_input_read(void* opaque, unsigned char* data, size_t size) {
@@ -214,6 +241,8 @@ struct Player::Vlc {
     explicit Vlc(Player& parent) : parent(parent) {
         input.options = parent.opts_;
         local = !input.options.growing_download && regular_local_file(input.options.url);
+        input.local_only = local || (input.options.growing_download &&
+                                      input.options.growing_download->torrent_hash.empty());
         known_seek = std::max(0.0, input.options.progressive_resume_limit);
         clock_position = input.options.start;
         clock_stamp = libvlc_clock();
@@ -875,7 +904,12 @@ struct Player::Vlc {
             if (starts_with(path, "file://")) path.erase(0, 7);
             else if (starts_with(path, "file:")) path.erase(0, 5);
             media = libvlc_media_new_path(instance, path.c_str());
-        } else media = libvlc_media_new_location(instance, options.url.c_str());
+        } else if (http_valid_url(options.url)) {
+            media = libvlc_media_new_location(instance, options.url.c_str());
+        } else {
+            fail("VLC supports local files, torrents and HTTP or HTTPS media.");
+            return false;
+        }
         if (!media) { fail(libvlc_errmsg() ? libvlc_errmsg() : "VLC could not create this media input."); return false; }
         libvlc_media_add_option(media, ":network-caching=1500");
         libvlc_media_add_option(media, ":file-caching=750");
@@ -1036,7 +1070,6 @@ struct Player::Vlc {
             "--avcodec-threads=0",
 #endif
             "--subsdec-encoding=UTF-8", "--verbose=-1",
-            "--adaptive-use-access",
         };
         try {
             instance = libvlc_new(int(sizeof(arguments) / sizeof(arguments[0])), arguments);
@@ -1055,7 +1088,15 @@ struct Player::Vlc {
             variable("stremio-video-error-opaque", this);
             variable("stremio-subtitle-callback", reinterpret_cast<void*>(subtitle));
             variable("stremio-subtitle-opaque", this);
-            variable("stremio-http-opaque", &input);
+            if (var_Create(object, "stremio-http-opaque", VLC_VAR_ADDRESS) != VLC_SUCCESS ||
+                var_SetAddress(object, "stremio-http-opaque", &input) != VLC_SUCCESS ||
+                var_Create(object, "stremio-http-only", VLC_VAR_BOOL) != VLC_SUCCESS ||
+                var_SetBool(object, "stremio-http-only", !input.options.growing_download && !local &&
+                            http_valid_url(input.options.url)) != VLC_SUCCESS) {
+                fail("VLC could not configure controlled media access.");
+                cleanup();
+                return;
+            }
             var_Create(object, "stremio-input-direct", VLC_VAR_BOOL);
             var_SetBool(object, "stremio-input-direct", input.options.growing_download != nullptr);
             libvlc_video_set_callbacks(player, video_lock, video_unlock, video_display, this);

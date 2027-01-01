@@ -960,6 +960,9 @@ type supervisor struct {
 	pause   chan chan struct{} // send a resume channel to cut the tunnel until it closes
 	started chan sidecarSettings
 	stops   atomic.Int32
+	// maxConnections, when set, overrides the app's SOCKS capacity so a test
+	// can exhaust it deterministically.
+	maxConnections int
 }
 
 func (s *supervisor) run(ctx context.Context) {
@@ -969,6 +972,9 @@ func (s *supervisor) run(ctx context.Context) {
 		if err != nil {
 			time.Sleep(50 * time.Millisecond)
 			continue
+		}
+		if s.maxConnections > 0 {
+			settings.maxConnections = s.maxConnections
 		}
 		active := &tunnel{}
 		if err := active.replace(bytes.Clone(s.config)); err != nil {

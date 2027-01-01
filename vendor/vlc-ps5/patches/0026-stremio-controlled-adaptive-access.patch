@@ -1,0 +1,36 @@
+--- a/modules/demux/adaptive/SharedResources.cpp
++++ b/modules/demux/adaptive/SharedResources.cpp
+@@ -65,8 +65,6 @@ SharedResources * SharedResources::createDefault(vlc_object_t *obj,
+     AuthStorage *auth = new AuthStorage(obj);
+     Keyring *keyring = new Keyring(obj);
+     HTTPConnectionManager *m = new HTTPConnectionManager(obj);
+-    if(!var_InheritBool(obj, "adaptive-use-access")) /* only use http from access */
+-        m->addFactory(new LibVLCHTTPConnectionFactory(auth));
+     m->addFactory(new StreamUrlConnectionFactory());
+     ConnectionParams params(playlisturl);
+     if(params.isLocal())
+--- a/modules/demux/adaptive/http/HTTPConnection.cpp
++++ b/modules/demux/adaptive/http/HTTPConnection.cpp
+@@ -490,6 +490,7 @@ RequestStatus StreamUrlConnection::request(const std::string &path,
+         if(vlc_stream_Seek(p_streamurl, range.getStartByte()) != VLC_SUCCESS)
+         {
+             vlc_stream_Delete(p_streamurl);
++            p_streamurl = nullptr;
+             return RequestStatus::GenericError;
+         }
+         bytesRange = range;
+--- a/src/input/access.c
++++ b/src/input/access.c
+@@ -100,6 +100,12 @@ static stream_t *access_New(vlc_object_t *parent, input_thread_t *input,
+         if (unlikely(access->psz_name == NULL))
+             goto error;
+ 
++        /* A remote Stremio session never opens a local file or another access
++         * protocol on the authority of a playlist, demuxer or redirect. */
++        if (var_InheritBool(access, "stremio-http-only")
++         && strcasecmp(access->psz_name, "http") && strcasecmp(access->psz_name, "https"))
++            goto error;
++
+         access->psz_location = p + 3;
+         access->psz_filepath = get_path(access->psz_location);
+         if (access->psz_filepath != NULL)

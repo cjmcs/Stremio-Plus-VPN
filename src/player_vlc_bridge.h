@@ -11,6 +11,8 @@ extern "C" {
 #endif
 
 int stremio_vlc_http_open(void* owner, const char* url, void** input, int64_t* size);
+// Both returned strings are owned by the caller, including on partial allocation failure.
+int stremio_vlc_http_info(void* input, char** effective_url, char** content_type);
 ssize_t stremio_vlc_input_read(void* input, unsigned char* data, size_t size);
 int stremio_vlc_input_seek(void* input, uint64_t offset);
 void stremio_vlc_input_close(void* input);

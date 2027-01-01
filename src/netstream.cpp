@@ -13,6 +13,7 @@ extern "C" {
 #include <cstring>
 #include <cstdlib>
 #include <functional>
+#include <memory>
 
 #include "http.h"
 #include "util.h"
@@ -94,9 +95,69 @@ int io_close_cb(AVFormatContext* s, AVIOContext* pb) {
 
 }  // namespace
 
+HttpMediaSession::HttpMediaSession() {
+	auto* share = curl_share_init();
+	if (!share) return;
+	const auto lock = +[](CURL*, curl_lock_data data, curl_lock_access, void* opaque) {
+		auto& session = *static_cast<HttpMediaSession*>(opaque);
+		(data == CURL_LOCK_DATA_COOKIE ? session.cookie_mutex_ : session.share_mutex_).lock();
+	};
+	const auto unlock = +[](CURL*, curl_lock_data data, void* opaque) {
+		auto& session = *static_cast<HttpMediaSession*>(opaque);
+		(data == CURL_LOCK_DATA_COOKIE ? session.cookie_mutex_ : session.share_mutex_).unlock();
+	};
+	if (curl_share_setopt(share, CURLSHOPT_LOCKFUNC, lock) == CURLSHE_OK &&
+	    curl_share_setopt(share, CURLSHOPT_UNLOCKFUNC, unlock) == CURLSHE_OK &&
+	    curl_share_setopt(share, CURLSHOPT_USERDATA, this) == CURLSHE_OK &&
+	    curl_share_setopt(share, CURLSHOPT_SHARE, CURL_LOCK_DATA_COOKIE) == CURLSHE_OK)
+		share_ = share;
+	else
+		curl_share_cleanup(share);
+}
+
+HttpMediaSession::~HttpMediaSession() {
+	for (auto* handle : idle_) if (handle) curl_easy_cleanup(handle);
+	if (share_) curl_share_cleanup(share_);
+}
+
+void* HttpMediaSession::acquire() {
+	if (!share_) return nullptr;
+	{
+		std::lock_guard lock(idle_mutex_);
+		for (auto& handle : idle_) {
+			if (handle) {
+				auto* result = handle;
+				handle = nullptr;
+				return result;
+			}
+		}
+	}
+	auto* handle = curl_easy_init();
+	if (handle && curl_easy_setopt(handle, CURLOPT_SHARE, share_) != CURLE_OK) {
+		curl_easy_cleanup(handle);
+		return nullptr;
+	}
+	return handle;
+}
+
+void HttpMediaSession::release(void* handle) {
+	curl_easy_reset(handle);
+	{
+		std::lock_guard lock(idle_mutex_);
+		for (auto& slot : idle_) {
+			if (!slot) {
+				slot = handle;
+				return;
+			}
+		}
+	}
+	curl_easy_cleanup(handle);
+}
+
 NetStream::NetStream(const std::string& url, const std::vector<std::string>& headers, const std::atomic<bool>* abort,
-                     bool parallel)
-    : url_(url), headers_(headers), abort_(abort), loopback_(http_loopback_url(url)), parallel_wanted_(parallel) {}
+                     bool parallel, HttpMediaSession* session)
+    : parallel_wanted_(parallel), url_(url), headers_(headers), abort_(abort), session_(session),
+      routing_(session ? session->routing : HttpRouting{}), loopback_(http_loopback_url(url)) {}
 
 NetStream::~NetStream() {
 	{
@@ -153,9 +214,14 @@ bool NetStream::start() {
 	req_pos_ = 0;
 	gen_++;
 	thread_ = std::thread([this] { run(); });
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
 	while (!headers_done_ && error_.empty() && !eof_) {
 		if (abort_ && abort_->load()) {
 			error_ = "cancelled";
+			break;
+		}
+		if (session_ && std::chrono::steady_clock::now() >= deadline) {
+			error_ = "Timed out waiting for the media server.";
 			break;
 		}
 		cv_.wait_for(lock, std::chrono::milliseconds(100));
@@ -225,9 +291,14 @@ int chunk_progress(void* ud, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
 }  // namespace
 
 void NetStream::worker() {
-	CURL* c = curl_easy_init();  // kept: the connection is reused for the next chunk
+	CURL* c = session_ ? session_->acquire() : curl_easy_init();
 	std::unique_lock<std::mutex> lock(m_);
-	while (c && !stopped()) {
+	if (!c) {
+		error_ = "Could not initialize the HTTP media connection.";
+		cv_.notify_all();
+		return;
+	}
+	while (!stopped()) {
 		// The first chunk of the window that nobody has or is fetching.
 		double now = now_seconds();
 		int64_t last = (size_ - 1) / kChunk;
@@ -281,7 +352,8 @@ void NetStream::worker() {
 		if (!loopback_) curl_easy_setopt(c, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
 		curl_easy_setopt(c, CURLOPT_CONNECTTIMEOUT, 15L);
 		curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
-		curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 120L);
+		curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, session_ ? 25L : 120L);
+		if (session_) curl_easy_setopt(c, CURLOPT_MAXCONNECTS, 4L);
 		curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf);
 		curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, chunk_data);
 		curl_easy_setopt(c, CURLOPT_WRITEDATA, &f);
@@ -299,6 +371,7 @@ void NetStream::worker() {
 			return chunk_progress(&f, dt, dn, ut, un);
 		};
 		callbacks.on_hop = [this](bool local) { if (!local) loopback_ = false; };
+		callbacks.reject_loopback_redirect = session_ != nullptr;
 		CURLcode rc = static_cast<CURLcode>(http_curl_perform(c, routing_, url, hdrs, callbacks));
 		long status = 0;
 		curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
@@ -328,16 +401,18 @@ void NetStream::worker() {
 				slot.attempts++;
 				slot.retry_at = now_seconds() + std::min(8, slot.attempts);
 				std::string why = status >= 400 ? "HTTP " + std::to_string(status)
-				                  : errbuf[0]    ? std::string(errbuf)
-				                                 : curl_easy_strerror(rc);
+				                  : errbuf[0] && rc != CURLE_PROXY ? std::string(errbuf)
+				                                                   : http_error_text(c, rc);
 				dlog("net: chunk %lld: %s (attempt %d)", (long long)pick, why.c_str(), slot.attempts);
-				if (slot.attempts >= kChunkAttempts || (status >= 300 && status < 500)) error_ = why;
+				if (slot.attempts >= (session_ ? 3 : kChunkAttempts) ||
+				    rc == CURLE_FAILED_INIT || (status >= 300 && status < 500)) error_ = why;
 			}
 		}
 		cv_.notify_all();
 	}
 	lock.unlock();
-	if (c) curl_easy_cleanup(c);
+	if (session_) session_->release(c);
+	else curl_easy_cleanup(c);
 }
 
 int NetStream::read_parallel(std::unique_lock<std::mutex>& lock, uint8_t* buf, int n) {
@@ -399,10 +474,10 @@ bool NetStream::transfer(int64_t from, int gen) {
 			cv_.notify_all();
 			return false;
 		}
-		CURL* c = curl_easy_init();
+		CURL* c = session_ ? session_->acquire() : curl_easy_init();
 		if (!c) {
 			std::lock_guard<std::mutex> lock(m_);
-			error_ = "curl_easy_init failed";
+			error_ = "Could not initialize the HTTP media connection.";
 			cv_.notify_all();
 			return false;
 		}
@@ -412,7 +487,6 @@ bool NetStream::transfer(int64_t from, int gen) {
 			header_ok_ = false;
 			status_ = 0;
 		}
-		char errbuf[CURL_ERROR_SIZE] = {0};
 		struct curl_slist* hdrs = nullptr;
 		for (auto& h : headers_) hdrs = curl_slist_append(hdrs, h.c_str());
 		std::string range = std::to_string(from) + "-";
@@ -427,8 +501,8 @@ bool NetStream::transfer(int64_t from, int gen) {
 		// A torrent with few seeders can go quiet for minutes; reconnect
 		// only after three minutes without any data.
 		curl_easy_setopt(c, CURLOPT_LOW_SPEED_LIMIT, 1L);
-		curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, 180L);
-		curl_easy_setopt(c, CURLOPT_ERRORBUFFER, errbuf);
+		curl_easy_setopt(c, CURLOPT_LOW_SPEED_TIME, session_ ? 25L : 180L);
+		if (session_) curl_easy_setopt(c, CURLOPT_MAXCONNECTS, 4L);
 		curl_easy_setopt(c, CURLOPT_HEADERFUNCTION, on_header);
 		curl_easy_setopt(c, CURLOPT_HEADERDATA, this);
 		curl_easy_setopt(c, CURLOPT_WRITEFUNCTION, on_data);
@@ -455,6 +529,7 @@ bool NetStream::transfer(int64_t from, int gen) {
 			return on_progress(this, dt, dn, ut, un);
 		};
 		callbacks.on_hop = [this](bool local) { if (!local) loopback_ = false; };
+		callbacks.reject_loopback_redirect = session_ != nullptr;
 		CURLcode rc = static_cast<CURLcode>(http_curl_perform(c, routing_, url_, hdrs, callbacks));
 		{
 			std::lock_guard<std::mutex> lock(m_);
@@ -462,8 +537,10 @@ bool NetStream::transfer(int64_t from, int gen) {
 		}
 		long status = 0;
 		curl_easy_getinfo(c, CURLINFO_RESPONSE_CODE, &status);
+		const std::string failure = rc == CURLE_OK ? std::string() : http_error_text(c, rc);
 		if (hdrs) curl_slist_free_all(hdrs);
-		curl_easy_cleanup(c);
+		if (session_) session_->release(c);
+		else curl_easy_cleanup(c);
 
 		std::unique_lock<std::mutex> lock(m_);
 		if (stop_ || gen != gen_) return true;  // closed or seeked meanwhile
@@ -479,7 +556,7 @@ bool NetStream::transfer(int64_t from, int gen) {
 		}
 		if (status >= 300 && status < 500) {
 			error_ = "HTTP " + std::to_string(status);
-			dlog("net: %s -> %s", url_.c_str(), error_.c_str());
+			dlog("net: %s -> HTTP %ld", http_log_target(url_).c_str(), status);
 			cv_.notify_all();
 			return false;
 		}
@@ -487,16 +564,17 @@ bool NetStream::transfer(int64_t from, int gen) {
 		// waiting (a torrent still looking for its first pieces). Not ready
 		// yet, so ask again, as the PC app's player does.
 		std::string why = status >= 500 ? "HTTP " + std::to_string(status) + " (server still preparing)"
-		                                : (errbuf[0] ? errbuf : curl_easy_strerror(rc));
-		if (attempt >= kRetries || (abort_ && abort_->load())) {
+		                                : failure;
+		if (attempt >= (session_ ? 2 : kRetries) || rc == CURLE_FAILED_INIT || (abort_ && abort_->load())) {
 			error_ = why;
-			dlog("net: %s -> %s (gave up)", url_.c_str(), why.c_str());
+			dlog("net: %s -> %s (gave up)", http_log_target(url_).c_str(), curl_easy_strerror(rc));
 			cv_.notify_all();
 			return false;
 		}
 		// Dropped connection: carry on from where the data ends.
 		from = pos_ + int64_t(buf_.size() - head_) + discard_;
-		dlog("net: %s -> %s; reconnecting at %lld", url_.c_str(), why.c_str(), (long long)from);
+		dlog("net: %s -> %s; reconnecting at %lld", http_log_target(url_).c_str(),
+		     curl_easy_strerror(rc), (long long)from);
 		cv_.wait_for(lock, std::chrono::seconds(1), [&] { return stop_ || gen != gen_; });
 		if (stop_ || gen != gen_) return true;
 	}
@@ -509,12 +587,16 @@ size_t NetStream::on_header(char* data, size_t size, size_t n, void* self) {
 	if (starts_with(line, "HTTP/")) {
 		size_t sp = line.find(' ');
 		s->status_ = sp == std::string::npos ? 0 : std::atol(line.c_str() + sp + 1);
+		s->content_type_.clear();
 		return size * n;
 	}
 	std::string low = lower(line);
 	if (starts_with(low, "content-range:")) {
 		size_t slash = low.find('/');
 		if (slash != std::string::npos && low[slash + 1] != '*') s->size_ = std::atoll(low.c_str() + slash + 1);
+	} else if (starts_with(low, "content-type:")) {
+		const auto mime = low.substr(13);
+		s->content_type_ = trim(mime.substr(0, mime.find(';')));
 	} else if (starts_with(low, "content-length:") && s->status_ == 200 && s->size_ < 0) {
 		s->size_ = std::atoll(low.c_str() + 15);
 	}
@@ -624,6 +706,11 @@ std::string NetStream::failure() {
 	return error_;
 }
 
+NetStream::ResponseMetadata NetStream::response_metadata() {
+	std::lock_guard<std::mutex> lock(m_);
+	return {final_url_, content_type_};
+}
+
 NetStream* NetStream::of(AVIOContext* pb) { return is_ours(pb) ? static_cast<NetStream*>(pb->opaque) : nullptr; }
 
 int64_t NetStream::seek(int64_t offset, int whence) {
@@ -683,24 +770,24 @@ int64_t NetStream::seek(int64_t offset, int whence) {
 // FFmpeg glue
 
 AVIOContext* NetStream::open_avio(const std::string& url, const std::vector<std::string>& headers,
-                                  const std::atomic<bool>* abort, std::string* error, bool parallel) {
-	auto* ns = new NetStream(url, headers, abort, parallel);
+                                  const std::atomic<bool>* abort, std::string* error, bool parallel,
+                                  HttpMediaSession* session) {
+	auto ns = std::make_unique<NetStream>(url, headers, abort, parallel, session);
 	if (!ns->start()) {
 		if (error) *error = ns->error();
-		delete ns;
 		return nullptr;
 	}
 	const int kBufSize = 256 * 1024;
 	auto* buf = static_cast<uint8_t*>(av_malloc(kBufSize));
-	AVIOContext* pb = buf ? avio_alloc_context(buf, kBufSize, 0, ns, read_cb, nullptr, seek_cb) : nullptr;
+	AVIOContext* pb = buf ? avio_alloc_context(buf, kBufSize, 0, ns.get(), read_cb, nullptr, seek_cb) : nullptr;
 	if (!pb) {
 		av_free(buf);
-		delete ns;
 		if (error) *error = "out of memory";
 		return nullptr;
 	}
 	pb->seekable = ns->size() > 0 ? AVIO_SEEKABLE_NORMAL : 0;
-	dlog("net: opened %s (%lld bytes)", url.c_str(), (long long)ns->size());
+	dlog("net: opened %s (%lld bytes)", http_log_target(url).c_str(), (long long)ns->size());
+	ns.release();
 	return pb;
 }
 

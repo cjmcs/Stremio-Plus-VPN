@@ -101,6 +101,11 @@ add_la() {
     # FFmpeg's Opus decoder needs libswresample, which VLC's configure (run
     # before it was built) doesn't list.
     [[ -f $prefix/lib/libswresample.a ]] && echo "-lswresample"
+    # HLS AES-128 in the adaptive module uses Nettle (patch 0029).
+    if [[ " ${plugins[*]} " == *" adaptive "* ]]; then
+        [[ -f $prefix/lib/libnettle.a ]] || { echo "adaptive needs $prefix/lib/libnettle.a" >&2; exit 1; }
+        echo "-lnettle"
+    fi
     echo "--end-group"
 } > "$out/link.rsp.tmp"
 # Wrap linker-only flags for the compiler driver.

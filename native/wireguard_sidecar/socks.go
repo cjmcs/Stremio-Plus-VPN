@@ -201,7 +201,7 @@ func (server *socksServer) connect(ctx context.Context, client net.Conn, host st
 	cancel()
 	if err != nil {
 		server.tunnel.dialFailed.Add(1)
-		_ = writeSOCKSReply(client, 5)
+		_ = writeSOCKSReply(client, connectFailureReply(err))
 		return
 	}
 	defer upstream.Close()
@@ -423,6 +423,15 @@ func readSOCKSHost(reader io.Reader, addressType byte) (string, error) {
 	default:
 		return "", errors.New("unsupported SOCKS address")
 	}
+}
+
+// connectFailureReply distinguishes a tunnel DNS failure (host unreachable)
+// from a refused or unreachable destination, so the app can explain it.
+func connectFailureReply(err error) byte {
+	if errors.Is(err, errTunnelDNS) {
+		return 4
+	}
+	return 5
 }
 
 func writeSOCKSReply(writer io.Writer, reply byte) error {

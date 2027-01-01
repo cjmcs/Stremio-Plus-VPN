@@ -1,6 +1,6 @@
 // HTTP access for libVLC through Stremio's cancellable curl input.
 // The access callback layout follows VLC-PS5's ps5http.c and VideoLAN's
-// modules/access/imem-access.c. Addon headers also reach HLS/DASH segments.
+// modules/access/imem-access.c. Same-origin HLS/DASH requests keep add-on headers.
 // SPDX-License-Identifier: GPL-3.0-or-later
 #define MODULE_NAME stremiohttp
 #define MODULE_STRING "stremiohttp"
@@ -14,18 +14,23 @@
 #include <cstdlib>
 #include <cstring>
 #include <new>
-#include <string>
 
 namespace {
 struct HttpInput {
     void* input = nullptr;
     int64_t size = -1;
-    std::string type;
+    char* type = nullptr;
+    ~HttpInput() { free(type); }
 };
 
 ssize_t read_input(stream_t* access, void* data, size_t size) {
     auto* input = static_cast<HttpInput*>(access->p_sys);
-    return stremio_vlc_input_read(input->input, static_cast<unsigned char*>(data), size);
+    // The bridge blocks until data arrives, so a negative result is terminal
+    // (cancelled, failed or routing lost; the player records why). VLC 3
+    // treats -1 from an access as "retry": its prefetch filter would spin on
+    // it forever and block teardown. Report end of stream instead.
+    const ssize_t result = stremio_vlc_input_read(input->input, static_cast<unsigned char*>(data), size);
+    return result < 0 ? 0 : result;
 }
 
 int seek_input(stream_t* access, uint64_t offset) {
@@ -48,8 +53,8 @@ int control_input(stream_t* access, int query, va_list args) {
             *va_arg(args, int64_t*) = INT64_C(1000) * var_InheritInteger(access, "network-caching");
             break;
         case STREAM_GET_CONTENT_TYPE:
-            if (input->type.empty()) return VLC_EGENERIC;
-            *va_arg(args, char**) = strdup(input->type.c_str());
+            if (!input->type || !*input->type) return VLC_EGENERIC;
+            if (!(*va_arg(args, char**) = strdup(input->type))) return VLC_ENOMEM;
             break;
         case STREAM_SET_PAUSE_STATE: break;
         default: return VLC_EGENERIC;
@@ -67,12 +72,28 @@ int open_input(vlc_object_t* object) {
         delete input;
         return VLC_EGENERIC;
     }
-    std::string path = access->psz_url;
-    path.resize(path.find_first_of("?#") == std::string::npos ? path.size() : path.find_first_of("?#"));
-    if (path.size() >= 5 && path.compare(path.size() - 5, 5, ".m3u8") == 0)
-        input->type = "application/vnd.apple.mpegurl";
-    else if (path.size() >= 4 && path.compare(path.size() - 4, 4, ".mpd") == 0)
-        input->type = "application/dash+xml";
+    char* url = nullptr;
+    if (stremio_vlc_http_info(input->input, &url, &input->type) != 0) {
+        free(url);
+        stremio_vlc_input_close(input->input);
+        delete input;
+        return VLC_EGENERIC;
+    }
+    if (*url && strcmp(url, access->psz_url) != 0) {
+        // Relative playlist URLs are resolved against the final HTTP response URL.
+        const char* location = strstr(url, "://");
+        if (!location) {
+            free(url);
+            stremio_vlc_input_close(input->input);
+            delete input;
+            return VLC_EGENERIC;
+        }
+        free(access->psz_url);
+        access->psz_url = url;
+        access->psz_location = location + 3;
+    } else {
+        free(url);
+    }
     access->p_sys = input;
     access->pf_read = read_input;
     access->pf_block = nullptr;

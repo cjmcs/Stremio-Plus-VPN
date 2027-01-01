@@ -1,0 +1,17 @@
+--- a/modules/demux/avformat/demux.c
++++ b/modules/demux/avformat/demux.c
+@@ -361,7 +361,13 @@
+     }
+ 
+     p_sys->ic->pb->seekable = b_can_seek ? AVIO_SEEKABLE_NORMAL : 0;
+-    error = avformat_open_input(&p_sys->ic, psz_url, p_sys->fmt, NULL);
++    /* Stremio: every byte must come through VLC's own stream above. Nested
++     * FFmpeg opens (HLS, DASH, concat, subfile, external references) would
++     * bypass VLC access control, so no protocol matches this whitelist. */
++    AVDictionary *open_options = NULL;
++    av_dict_set( &open_options, "protocol_whitelist", "stremio-none", 0 );
++    error = avformat_open_input(&p_sys->ic, psz_url, p_sys->fmt, &open_options);
++    av_dict_free( &open_options );
+ 
+     if( error < 0 )
+     {

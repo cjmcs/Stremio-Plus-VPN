@@ -67,6 +67,27 @@ static bool starts_with(const std::string& value, const char* prefix) {
 static bool regular_local_file(std::string path) {
  return starts_with(path, "file://") || starts_with(path, "file:");
 }
+static bool http_valid_url(const std::string& url) {
+ return starts_with(url, "https://") || starts_with(url, "http://");
+}
+static bool http_loopback_url(const std::string& url) { return starts_with(url, "http://127.0.0.1/"); }
+static bool http_local_redirect_target(const std::string& url) { return http_loopback_url(url); }
+static bool http_same_origin(const std::string& a, const std::string& b) {
+ return a.substr(0, a.find('/', a.find("://") + 3)) == b.substr(0, b.find('/', b.find("://") + 3));
+}
+static std::vector<std::string> http_transport_headers(const std::vector<std::string>& source) {
+ std::vector<std::string> result;
+ for (const auto& h : source) if (starts_with(h, "Range:")) result.push_back(h);
+ return result;
+}
+struct HttpMediaSession {
+ struct Route {
+  uint64_t generation = vpn::generation;
+  bool active = vpn::active;
+  bool valid() const { return generation == vpn::generation && active == vpn::active; }
+ } routing;
+};
+static std::vector<std::string> request_headers;
 struct AVIOContext {
  void* opaque; int (*read_packet)(void*, unsigned char*, int);
  int64_t (*seek)(void*, int64_t, int) = nullptr;
@@ -97,14 +118,17 @@ struct TorrentStream {
  std::string failure() { return "Torrent input failed"; }
 };
 struct NetStream {
- static AVIOContext* open_avio(const std::string&, const std::vector<std::string>&,
-                              std::atomic<bool>*, std::string*, bool = false) {
+ static AVIOContext* open_avio(const std::string&, const std::vector<std::string>& headers,
+                              std::atomic<bool>*, std::string*, bool, HttpMediaSession*) {
   ++source_opens;
+  request_headers = headers;
   if (change_during_open) ++vpn::generation;
   if (enable_during_open) vpn::active = true;
   return allow_open ? &mock_io : nullptr;
  }
  static NetStream* of(AVIOContext*) { return nullptr; }
+ struct ResponseMetadata { std::string url, content_type; };
+ ResponseMetadata response_metadata() { return {}; }
  static void close_avio(AVIOContext** io) { if (*io) { ++source_closes; *io = nullptr; } }
  std::string failure() { return "HTTP input failed"; }
 };
@@ -265,10 +289,21 @@ int main() {
 int restricted_main() {
  vpn::active = true; vpn::ready = true; allow_open = true;
  InputOwner owner;
+ owner.options.headers = {"Authorization: test", "Range: bytes=0-1"};
  void* opened = nullptr; int64_t size = -1;
  check(stremio_vlc_http_open(&owner, "https://media.example/movie", &opened, &size) == 0 && opened,
        "restricted build routes nested HTTP opens through the shared transport under VPN");
+ check(request_headers == std::vector<std::string>{"Range: bytes=0-1"},
+       "cross-origin media opens do not forward add-on credentials");
  stremio_vlc_input_close(opened);
+ check(stremio_vlc_http_open(&owner, "https://private.example/segment", &opened, &size) == 0 &&
+       request_headers == owner.options.headers, "same-origin segments preserve add-on headers");
+ stremio_vlc_input_close(opened);
+ const unsigned before = source_opens;
+ for (const char* url : {"http://127.0.0.1/segment", "file:///private/segment", "rtp://media.example/segment"}) {
+  check(stremio_vlc_http_open(&owner, url, &opened, &size) == -1 && !opened && source_opens == before,
+        "unapproved media references never open a transport");
+ }
  MediaSelection healthy;
  check(healthy.start_media(0) && healthy.selected == 1, "restricted build allows VPN media selection");
  vpn::ready = false;
@@ -276,6 +311,14 @@ int restricted_main() {
  check(!down.start_media(0) && down.selected == 0 &&
        down.input.failure().find("disconnected") != std::string::npos,
        "restricted build still fails closed when the VPN is down");
+ MediaSelection offline;
+ offline.input.local_only = true;
+ offline.input.options.url = "file:///media/complete.mkv";
+ ++vpn::generation;
+ check(offline.start_media(0) && offline.selected == 1,
+       "offline local playback ignores blocked transport and routing changes");
+ check(stremio_vlc_http_open(&offline.input, "https://private.example/segment", &opened, &size) == -1 &&
+       !opened && source_opens == before, "local playback cannot initiate an external HTTP request");
  vpn::ready = true;
  InputOwner stale;
  ++vpn::generation;

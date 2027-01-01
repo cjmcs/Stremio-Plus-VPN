@@ -115,12 +115,15 @@ void exercise_successful_close() {
 }
 
 int main(int argc, char** argv) {
-	assert(argc == 3);
+	assert(argc == 4);
 	proxy = std::string("socks5h://127.0.0.1:") + argv[1];
 	const std::string local = std::string("http://127.0.0.1:") + argv[2];
 	setenv("NO_PROXY", "*", 1);
 	setenv("no_proxy", "*", 1);
 	http_init("");
+	assert(!http_get("https://tls.invalid/range", 3).ok());
+	http_init(argv[3]);
+	assert(!http_get("https://wrong-tls.invalid/range", 3).ok());
 	auto response = http_get("http://nonexistent.invalid/test", 5);
 	assert(response.ok() && response.body == "ok");
 	response = http_get("http://evil.127.0.0.1/test", 5);
@@ -151,7 +154,8 @@ int main(int argc, char** argv) {
 	assert(response.ok() && response.body == "ok");
 	response = http_post_json("http://nonexistent.invalid/post307", "{\"v\":1}", 5);
 	assert(response.ok() && response.body == "ok");
-	response = http_get("http://nonexistent.invalid/loop", 5);
+	// Generous timeout: the redirect cap, not the clock, must end this chain.
+	response = http_get("http://nonexistent.invalid/loop", 30);
 	assert(!response.ok());
 	ready = false;
 	response = http_get("http://nonexistent.invalid/test", 5);
@@ -201,6 +205,33 @@ int main(int argc, char** argv) {
 	unsigned char bytes[8]{};
 	assert(io->read_packet(io->opaque, bytes, sizeof(bytes)) == 2);
 	assert(std::string(reinterpret_cast<char*>(bytes), 2) == "ok");
+	HttpMediaSession media;
+	auto* tls = NetStream::open_avio("https://tls.invalid/range", {}, nullptr, &error, false, &media);
+	assert(tls && tls->read_packet(tls->opaque, bytes, sizeof(bytes)) == 2 &&
+	       std::string(reinterpret_cast<char*>(bytes), 2) == "hi");
+	assert(tls->seek(tls->opaque, 24 * 1024 * 1024, SEEK_SET) == 24 * 1024 * 1024);
+	assert(tls->read_packet(tls->opaque, bytes, sizeof(bytes)) == 2 &&
+	       std::string(reinterpret_cast<char*>(bytes), 2) == "ok");
+	NetStream::close_avio(&tls);
+	auto* master = NetStream::open_avio("http://nonexistent.invalid/media-redirect", {}, nullptr, &error, false, &media);
+	assert(master);
+	const auto metadata = NetStream::of(master)->response_metadata();
+	assert(metadata.url == "http://nonexistent.invalid/media/master.m3u8" &&
+	       metadata.content_type == "application/vnd.apple.mpegurl");
+	NetStream::close_avio(&master);
+	for (const char* url : {"http://nonexistent.invalid/media/segment-same.ts",
+	                        "http://other.invalid/media/segment-cross.ts"}) {
+		auto* segment = NetStream::open_avio(url, {}, nullptr, &error, false, &media);
+		assert(segment && segment->read_packet(segment->opaque, bytes, sizeof(bytes)) == 2);
+		NetStream::close_avio(&segment);
+	}
+	HttpMediaSession reusable;
+	for (const char* url : {"http://nonexistent.invalid/pool-one", "http://nonexistent.invalid/pool-two"}) {
+		auto* segment = NetStream::open_avio(url, {}, nullptr, &error, false, &reusable);
+		assert(segment && segment->read_packet(segment->opaque, bytes, sizeof(bytes)) == 2);
+		assert(segment->read_packet(segment->opaque, bytes, sizeof(bytes)) == AVERROR_EOF);
+		NetStream::close_avio(&segment);
+	}
 	AVFormatContext* format = avformat_alloc_context();
 	NetStream::IoHooks hooks;
 	hooks.credential_origin = "http://nonexistent.invalid/test";
@@ -241,6 +272,7 @@ int main(int argc, char** argv) {
 	                       local + "/direct-bypass.ts", AVERROR(EACCES));
 	exercise_successful_close();
 	++generation;
+	assert(!NetStream::open_avio("http://nonexistent.invalid/stale-media", {}, nullptr, &error, false, &media));
 	assert(io->read_packet(io->opaque, bytes, sizeof(bytes)) < 0);
 	assert(format->io_open(format, &nested, "http://nonexistent.invalid/test", AVIO_FLAG_READ, nullptr) < 0);
 	NetStream::close_avio(&io);

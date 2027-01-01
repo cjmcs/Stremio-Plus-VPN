@@ -1,0 +1,98 @@
+--- a/modules/demux/adaptive/encryption/CommonEncryption.cpp
++++ b/modules/demux/adaptive/encryption/CommonEncryption.cpp
+@@ -31,6 +31,24 @@
+ #ifdef HAVE_GCRYPT
+  #include <gcrypt.h>
+  #include <vlc_gcrypt.h>
++#elif defined(__has_include)
++# if __has_include(<nettle/aes.h>) && __has_include(<nettle/cbc.h>)
++  /* Stremio builds VLC without libgcrypt: HLS AES-128 uses the Nettle
++   * library already built for GnuTLS. */
++#  define ADAPTIVE_NETTLE_AES 1
++#  include <nettle/aes.h>
++#  include <nettle/cbc.h>
++#  include <cstring>
++#  include <new>
++namespace
++{
++    struct NettleAES128CBC
++    {
++        struct aes128_ctx aes;
++        uint8_t iv[AES_BLOCK_SIZE];
++    };
++}
++# endif
+ #endif
+ 
+ using namespace adaptive::encryption;
+@@ -91,6 +109,25 @@
+         }
+         ctx = handle;
+     }
++#elif defined(ADAPTIVE_NETTLE_AES)
++    if(encryption.method == CommonEncryption::Method::AES_128)
++    {
++        if(key.empty())
++        {
++            if(!encryption.uri.empty())
++                key = res->getKeyring()->getKey(res, encryption.uri);
++            if(key.size() != 16)
++                return false;
++        }
++        if(encryption.iv.size() != AES_BLOCK_SIZE)
++            return false;
++        NettleAES128CBC *state = new (std::nothrow) NettleAES128CBC;
++        if(!state)
++            return false;
++        aes128_set_decrypt_key(&state->aes, &key[0]);
++        memcpy(state->iv, &encryption.iv[0], AES_BLOCK_SIZE);
++        ctx = state;
++    }
+ #endif
+     return true;
+ }
+@@ -102,24 +139,38 @@
+     if(ctx)
+         gcry_cipher_close(handle);
+     ctx = nullptr;
++#elif defined(ADAPTIVE_NETTLE_AES)
++    delete reinterpret_cast<NettleAES128CBC *>(ctx);
++    ctx = nullptr;
+ #endif
+ }
+ 
+ size_t CommonEncryptionSession::decrypt(void *inputdata, size_t inputbytes, bool last)
+ {
+-#ifndef HAVE_GCRYPT
++#if !defined(HAVE_GCRYPT) && !defined(ADAPTIVE_NETTLE_AES)
+     VLC_UNUSED(inputdata);
+     VLC_UNUSED(last);
+ #else
++# ifdef HAVE_GCRYPT
+     gcry_cipher_hd_t handle = reinterpret_cast<gcry_cipher_hd_t>(ctx);
++# else
++    NettleAES128CBC *state = reinterpret_cast<NettleAES128CBC *>(ctx);
++# endif
+     if(encryption.method == CommonEncryption::Method::AES_128 && ctx)
+     {
+-        if ((inputbytes % 16) != 0 || inputbytes < 16 ||
+-            gcry_cipher_decrypt(handle, inputdata, inputbytes, nullptr, 0))
+-        {
++        if ((inputbytes % 16) != 0 || inputbytes < 16)
+             inputbytes = 0;
+-        }
+-        else if(last)
++# ifdef HAVE_GCRYPT
++        else if(gcry_cipher_decrypt(handle, inputdata, inputbytes, nullptr, 0))
++            inputbytes = 0;
++# else
++        else /* in place: Nettle's CBC keeps the chaining block in state->iv */
++            cbc_decrypt(&state->aes, reinterpret_cast<nettle_cipher_func *>(aes128_decrypt),
++                        AES_BLOCK_SIZE, state->iv, inputbytes,
++                        reinterpret_cast<uint8_t *>(inputdata),
++                        reinterpret_cast<const uint8_t *>(inputdata));
++# endif
++        if(inputbytes && last)
+         {
+             /* last bytes */
+             /* remove the PKCS#7 padding from the buffer */

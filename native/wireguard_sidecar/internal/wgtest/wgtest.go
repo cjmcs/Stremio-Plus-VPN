@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/cjmcs/stremio-plus-vpn/native/wireguard_sidecar/internal/netstack"
@@ -194,6 +195,9 @@ func (server *Server) SetDown() error { return server.device.Down() }
 // SetUp restores the device after SetDown.
 func (server *Server) SetUp() error { return server.device.Up() }
 
+// SetDNSFailure makes the tunnel DNS service answer every query with SERVFAIL.
+func (server *Server) SetDNSFailure(fail bool) { server.services.dnsFail.Store(fail) }
+
 func (server *Server) Close() {
 	server.services.Close()
 	server.device.Close()
@@ -228,6 +232,7 @@ type Services struct {
 	closers  []io.Closer
 	wg       sync.WaitGroup
 	slots    chan struct{}
+	dnsFail  atomic.Bool
 }
 
 func StartServices(network Network, serverIP, clientIP netip.Addr) (*Services, error) {
@@ -413,13 +418,17 @@ func (services *Services) dns(query []byte) []byte {
 	if err != nil {
 		return nil
 	}
+	rcode := dnsmessage.RCodeSuccess
+	if services.dnsFail.Load() {
+		rcode = dnsmessage.RCodeServerFailure
+	}
 	builder := dnsmessage.NewBuilder(nil, dnsmessage.Header{ID: header.ID, Response: true,
-		Authoritative: true, RecursionDesired: header.RecursionDesired, RecursionAvailable: true})
+		Authoritative: true, RecursionDesired: header.RecursionDesired, RecursionAvailable: true, RCode: rcode})
 	builder.EnableCompression()
 	if builder.StartQuestions() != nil || builder.Question(question) != nil || builder.StartAnswers() != nil {
 		return nil
 	}
-	if question.Type == dnsmessage.TypeA && question.Class == dnsmessage.ClassINET {
+	if rcode == dnsmessage.RCodeSuccess && question.Type == dnsmessage.TypeA && question.Class == dnsmessage.ClassINET {
 		resource := dnsmessage.ResourceHeader{Name: question.Name, Class: dnsmessage.ClassINET, TTL: 60}
 		if builder.AResource(resource, dnsmessage.AResource{A: services.serverIP.As4()}) != nil {
 			return nil

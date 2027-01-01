@@ -47,7 +47,7 @@ def artifacts(folder):
 def playback_dependencies(root):
     """Rehash the linked engine, including its modules and corresponding sources."""
     work = Path(os.environ.get('STREMIO_VLC_ROOT', str(root / '.deps/vlc')))
-    vpn_restricted = os.environ.get('STREMIO_VLC_VPN_RESTRICTED') == '1'
+    vpn_restricted = os.environ.get('STREMIO_VLC_VPN_RESTRICTED', '1') == '1'
     profile_args = ['--vpn-restricted'] if vpn_restricted else []
     suffix = 'ps5-vpn' if vpn_restricted else 'ps5'
     subprocess.run([sys.executable, str(root / 'tools/vlc-build-receipt.py'), '--verify',

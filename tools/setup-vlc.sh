@@ -74,13 +74,13 @@ APP_MODULES="vlc_entry__stremiohttp vlc_entry__stremiosub"
 STATIC_SUFFIX=$TARGET
 PLUGIN_LIST="$VENDOR/plugins.txt"
 RECEIPT_PROFILE=()
-if [[ ${STREMIO_VLC_VPN_RESTRICTED:-0} == 1 ]]; then
+if [[ ${STREMIO_VLC_VPN_RESTRICTED:-1} == 1 ]]; then
     STATIC_SUFFIX="$TARGET-vpn"
     PLUGIN_LIST="$VENDOR/plugins-vpn.txt"
     RECEIPT_PROFILE=(--vpn-restricted)
 fi
 if [[ $TARGET == ps5 ]]; then
-    if [[ ${STREMIO_VLC_VPN_RESTRICTED:-0} != 1 ]]; then
+    if [[ ${STREMIO_VLC_VPN_RESTRICTED:-1} != 1 ]]; then
         APP_MODULES+=" vlc_entry__ps5http"
     fi
     APP_MODULES+=" vlc_entry__ps5vdec vlc_entry__stremiovp9 vlc_entry__stremiops5audio"

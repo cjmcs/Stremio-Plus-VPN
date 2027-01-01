@@ -11,8 +11,12 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def main():
-    subprocess.run([sys.executable, str(ROOT / 'tests/run_truehd_tests.py')], check=True)
     work = Path(os.environ.get('STREMIO_VLC_HOST_ROOT', ROOT / '.deps/vlc-host'))
+    profile = 'host-vpn' if os.environ.get('STREMIO_VLC_VPN_RESTRICTED', '1') == '1' else 'host'
+    link = work / f'static-{profile}/link.rsp'
+    if not link.is_file():
+        sys.exit(f'Missing host VLC profile: {link}. See "Test the VLC backend on Linux" in BUILDING.md.')
+    subprocess.run([sys.executable, str(ROOT / 'tests/run_truehd_tests.py')], check=True)
     source = work / 'src/vlc-3.0.24'
     build = work / 'build-vlc-host'
     target = ROOT / 'build/tests/ps5-audio'
@@ -23,7 +27,7 @@ def main():
                '-DHAVE_CONFIG_H', '-fno-omit-frame-pointer', '-fsanitize=address,undefined']
     command += ['-I' + str(path) for path in includes]
     command += [str(ROOT / 'tests/test_ps5_audio.cpp'), str(ROOT / 'src/player_iec61937.cpp'),
-                '-o', str(binary), '@' + str(work / 'static-host/link.rsp'), '-ldl', '-pthread']
+                '-o', str(binary), '@' + str(link), '-ldl', '-pthread']
     subprocess.run(command, check=True, timeout=120)
     environment = dict(os.environ, ASAN_OPTIONS='detect_leaks=0:abort_on_error=1',
                        UBSAN_OPTIONS='halt_on_error=1:print_stacktrace=1')

@@ -4,6 +4,7 @@ import os
 import http.server
 from pathlib import Path
 import socketserver
+import ssl
 import struct
 import subprocess
 import tempfile
@@ -13,6 +14,7 @@ root = Path(__file__).resolve().parents[1]
 targets = []
 requests = []
 local_requests = []
+reused_requests = []
 
 
 def receive(sock, size):
@@ -26,6 +28,16 @@ def receive(sock, size):
 
 
 class Proxy(socketserver.BaseRequestHandler):
+    def read_request(self):
+        request = b""
+        while b"\r\n\r\n" not in request:
+            request += receive(self.request, 1)
+        length = 0
+        for line in request.split(b"\r\n"):
+            if line.lower().startswith(b"content-length:"):
+                length = int(line.split(b":", 1)[1])
+        return request + receive(self.request, length)
+
     def handle(self):
         try:
             version, methods = receive(self.request, 2)
@@ -42,16 +54,26 @@ class Proxy(socketserver.BaseRequestHandler):
             receive(self.request, 2)
             targets.append(host)
             self.request.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
-            request = b""
-            while b"\r\n\r\n" not in request:
-                request += receive(self.request, 1)
-            length = 0
-            for line in request.split(b"\r\n"):
-                if line.lower().startswith(b"content-length:"):
-                    length = int(line.split(b":", 1)[1])
-            request += receive(self.request, length)
+            if host in (b"tls.invalid", b"wrong-tls.invalid"):
+                with self.server.tls.wrap_socket(self.request, server_side=True) as self.request:
+                    request = self.read_request()
+                    requests.append((host, request))
+                    if b"Range: bytes=25165824-" in request:
+                        self.request.sendall(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\n"
+                                             b"Content-Range: bytes 25165824-25165825/25165826\r\n\r\nok")
+                    else:
+                        self.request.sendall(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 25165826\r\n"
+                                             b"Content-Range: bytes 0-25165825/25165826\r\n\r\nhi")
+                        threading.Event().wait(1)
+                return
+            request = self.read_request()
             requests.append((host, request))
-            if b"GET /audio.wav " in request:
+            if b"GET /pool-one " in request:
+                self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                self.request.settimeout(2)
+                reused_requests.append(self.read_request())
+                self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+            elif b"GET /audio.wav " in request:
                 body = (b"RIFF" + struct.pack("<I", 38) + b"WAVEfmt "
                         + struct.pack("<IHHIIHH", 16, 1, 1, 8000, 16000, 2, 16)
                         + b"data" + struct.pack("<I", 2) + b"\x00\x00")
@@ -97,6 +119,12 @@ class Proxy(socketserver.BaseRequestHandler):
                 self.request.sendall(b"HTTP/1.1 302 Found\r\nLocation: ftp://nonexistent.invalid/file\r\nContent-Length: 0\r\n\r\n")
             elif b"GET /relative " in request:
                 self.request.sendall(b"HTTP/1.1 302 Found\r\nLocation: /test\r\nContent-Length: 4\r\n\r\njunk")
+            elif b"GET /media-redirect " in request:
+                self.request.sendall(b"HTTP/1.1 302 Found\r\nLocation: /media/master.m3u8\r\n"
+                                     b"Set-Cookie: media_session=fixture; Path=/media/\r\nContent-Length: 0\r\n\r\n")
+            elif b"GET /media/master.m3u8 " in request:
+                self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.apple.mpegurl; charset=utf-8\r\n"
+                                     b"Content-Length: 2\r\n\r\nok")
             elif b"GET /cross " in request:
                 self.request.sendall(b"HTTP/1.1 302 Found\r\nLocation: http://other.invalid/cross-final\r\nContent-Length: 0\r\n\r\n")
             elif b"GET /no-location " in request:
@@ -115,7 +143,7 @@ class Proxy(socketserver.BaseRequestHandler):
                 threading.Event().wait(2)
             else:
                 self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
-        except (EOFError, ConnectionError):
+        except (EOFError, ConnectionError, TimeoutError, ssl.SSLError):
             pass
 
 
@@ -147,6 +175,10 @@ class Local(http.server.BaseHTTPRequestHandler):
 
 with tempfile.TemporaryDirectory(prefix="http-vpn-test-", dir=root) as folder:
     binary = Path(folder) / "test"
+    cert, key = Path(folder) / "test-cert.pem", Path(folder) / "test-key.pem"
+    subprocess.run(["openssl", "req", "-x509", "-nodes", "-days", "1", "-newkey", "rsa:2048",
+                    "-subj", "/CN=tls.invalid", "-addext", "subjectAltName=DNS:tls.invalid",
+                    "-out", str(cert), "-keyout", str(key)], check=True, capture_output=True)
     flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "libcurl", "libavformat", "libavutil"], text=True).split()
     avformat_version = subprocess.check_output(["pkg-config", "--modversion", "libavformat"], text=True).strip()
     subprocess.run([os.environ.get("HOST_CXX", "c++"), "-std=c++17", "-pthread", "-I", str(root / "src"), "-I", str(root / "third_party"),
@@ -154,12 +186,15 @@ with tempfile.TemporaryDirectory(prefix="http-vpn-test-", dir=root) as folder:
                     str(root / "src/util.cpp"), "-o", str(binary), *flags], check=True)
     with Server(("127.0.0.1", 0), Proxy) as server, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Local) as local:
         server.local_port = local.server_port
+        server.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        server.tls.load_cert_chain(cert, key)
         thread = threading.Thread(target=server.serve_forever)
         local_thread = threading.Thread(target=local.serve_forever)
         thread.start()
         local_thread.start()
         try:
-            subprocess.run([str(binary), str(server.server_address[1]), str(local.server_port)], check=True, timeout=15)
+            subprocess.run([str(binary), str(server.server_address[1]), str(local.server_port), str(cert)],
+                           check=True, timeout=20)
         finally:
             server.shutdown()
             local.shutdown()
@@ -175,6 +210,13 @@ with tempfile.TemporaryDirectory(prefix="http-vpn-test-", dir=root) as folder:
     nested_cross = next(req.lower() for _, req in requests if b"GET /nested-cross " in req)
     assert b"x-api-key: secret" in nested_same and b"authorization: secret" in nested_same
     assert b"x-api-key:" not in nested_cross and b"authorization:" not in nested_cross and b"cookie:" not in nested_cross
+    for path in (b"/media/master.m3u8", b"/media/segment-same.ts"):
+        req = next(req.lower() for host, req in requests if host == b"nonexistent.invalid" and b"GET " + path + b" " in req)
+        assert b"cookie: media_session=fixture" in req
+    assert all(b"media_session=" not in req for host, req in requests if host == b"other.invalid")
+    assert len(reused_requests) == 1 and b"GET /pool-two " in reused_requests[0]
+    assert any(host == b"tls.invalid" and b"Range: bytes=25165824-" in req for host, req in requests)
+    assert not any(host == b"wrong-tls.invalid" for host, _ in requests)
     assert any(b"GET /test " in req and b"Range: bytes=0-" in req for _, req in requests)
     authenticated_same = [req for _, req in requests if b"GET /test " in req and b"Authorization: Basic" in req]
     assert authenticated_same, "URL credentials should survive a same-origin redirect"

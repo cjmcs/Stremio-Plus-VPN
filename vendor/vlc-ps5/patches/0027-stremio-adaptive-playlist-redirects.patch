@@ -1,0 +1,167 @@
+--- a/modules/demux/hls/playlist/Parser.cpp
++++ b/modules/demux/hls/playlist/Parser.cpp
+@@ -29,7 +29,6 @@
+ #include "../../adaptive/playlist/BaseAdaptationSet.h"
+ #include "../../adaptive/playlist/SegmentList.h"
+ #include "../../adaptive/encryption/Keyring.hpp"
+-#include "../../adaptive/tools/Retrieve.hpp"
+ #include "../../adaptive/tools/Helper.h"
+ #include "../../adaptive/tools/Conversions.hpp"
+ #include "../../adaptive/tools/FormatNamespace.hpp"
+@@ -38,6 +37,7 @@
+ 
+ #include <vlc_strings.h>
+ #include <vlc_stream.h>
++#include <vlc_url.h>
+ #include <cstdio>
+ #include <sstream>
+ #include <array>
+@@ -225,23 +225,33 @@
+ 
+ bool M3U8Parser::appendSegmentsFromPlaylistURI(vlc_object_t *p_obj, HLSRepresentation *rep)
+ {
+-    block_t *p_block = Retrieve::HTTP(resources, ChunkType::Playlist, rep->getPlaylistUrl().toString());
+-    if(p_block)
+-    {
+-        stream_t *substream = vlc_stream_MemoryNew(p_obj, p_block->p_buffer, p_block->i_buffer, true);
+-        if(substream)
+-        {
+-            std::list<Tag *> tagslist = parseEntries(substream);
+-            vlc_stream_Delete(substream);
++    const std::string requested = rep->getPlaylistUrl().toString();
++    stream_t *substream = vlc_stream_NewURL(p_obj, requested.c_str());
++    if(!substream)
++        return false;
+ 
+-            parseSegments(p_obj, rep, tagslist);
++    const std::string effective = substream->psz_url ? substream->psz_url : requested;
++    if(stream_t *inflated = vlc_stream_FilterNew(substream, "inflate"))
++        substream = inflated;
++    std::list<Tag *> tagslist = parseEntries(substream);
++    vlc_stream_Delete(substream);
++    if(tagslist.empty())
++        return false;
+ 
+-            releaseTagsList(tagslist);
++    // Segments and keys are relative to the response, not the redirector.
++    if(char *base = vlc_uri_resolve(effective.c_str(), "."))
++    {
++        Url *resolved = new (std::nothrow) Url(base);
++        free(base);
++        if(resolved)
++        {
++            delete rep->baseUrl;
++            rep->baseUrl = resolved;
+         }
+-        block_Release(p_block);
+-        return true;
+     }
+-    return false;
++    parseSegments(p_obj, rep, tagslist);
++    releaseTagsList(tagslist);
++    return true;
+ }
+ 
+ static bool parseEncryption(const AttributesTag *keytag, const Url &playlistUrl,
+@@ -254,13 +264,15 @@
+         encryption.method = CommonEncryption::Method::AES_128;
+         encryption.uri.clear();
+ 
+-        Url keyurl(keytag->getAttributeByName("URI")->quotedString());
+-        if(!keyurl.hasScheme())
++        const std::string key = keytag->getAttributeByName("URI")->quotedString();
++        char *resolved = vlc_uri_resolve(playlistUrl.toString().c_str(), key.c_str());
++        if(!resolved)
+         {
+-            keyurl.prepend(Helper::getDirectoryPath(playlistUrl.toString()).append("/"));
++            encryption.method = CommonEncryption::Method::None;
++            return false;
+         }
+-
+-        encryption.uri = keyurl.toString();
++        encryption.uri = resolved;
++        free(resolved);
+ 
+         if(keytag->getAttributeByName("IV"))
+         {
+@@ -411,7 +423,7 @@
+ 
+             case AttributesTag::EXTXKEY:
+                 parseEncryption(static_cast<const AttributesTag *>(tag),
+-                                rep->getPlaylistUrl(), encryption);
++                                rep->getUrlSegment(), encryption);
+             break;
+ 
+             case AttributesTag::EXTXMAP:
+--- a/modules/demux/dash/DASHManager.cpp
++++ b/modules/demux/dash/DASHManager.cpp
+@@ -40,8 +40,7 @@
+ #include <vlc_stream.h>
+ #include <vlc_demux.h>
+ #include <vlc_meta.h>
+-#include <vlc_block.h>
+-#include "../adaptive/tools/Retrieve.hpp"
++#include <vlc_url.h>
+ 
+ #include <algorithm>
+ #include <ctime>
+@@ -93,31 +92,28 @@
+     /* do update */
+     if(nextPlaylistupdate)
+     {
+-        std::string url(p_demux->psz_access);
+-        url.append("://");
+-        url.append(p_demux->psz_location);
+-
+-        block_t *p_block = Retrieve::HTTP(resources, ChunkType::Playlist, url);
+-        if(!p_block)
++        if(!p_demux->s->psz_url)
+             return false;
+ 
+-        stream_t *mpdstream = vlc_stream_MemoryNew(p_demux, p_block->p_buffer, p_block->i_buffer, true);
++        stream_t *mpdstream = vlc_stream_NewURL(p_demux, p_demux->s->psz_url);
+         if(!mpdstream)
+-        {
+-            block_Release(p_block);
+             return false;
+-        }
++
++        const std::string effective = mpdstream->psz_url ? mpdstream->psz_url : p_demux->s->psz_url;
++        if(stream_t *inflated = vlc_stream_FilterNew(mpdstream, "inflate"))
++            mpdstream = inflated;
+ 
+         xml::DOMParser parser(mpdstream);
+         if(!parser.parse(true))
+         {
+             vlc_stream_Delete(mpdstream);
+-            block_Release(p_block);
+             return false;
+         }
+ 
++        char *base = vlc_uri_resolve(effective.c_str(), ".");
+         IsoffMainParser mpdparser(parser.getRootNode(), VLC_OBJECT(p_demux),
+-                                  mpdstream, Helper::getDirectoryPath(url).append("/"));
++                                  mpdstream, base ? base : Helper::getDirectoryPath(effective).append("/"));
++        free(base);
+         MPD *newmpd = mpdparser.parse();
+         if(newmpd)
+         {
+@@ -125,7 +121,6 @@
+             delete newmpd;
+         }
+         vlc_stream_Delete(mpdstream);
+-        block_Release(p_block);
+     }
+ 
+     return true;
+--- a/modules/demux/adaptive/playlist/BasePlaylist.cpp
++++ b/modules/demux/adaptive/playlist/BasePlaylist.cpp
+@@ -162,6 +162,8 @@
+ void BasePlaylist::updateWith(BasePlaylist *updatedPlaylist)
+ {
+     availabilityEndTime = updatedPlaylist->availabilityEndTime;
++    playlistUrl.swap(updatedPlaylist->playlistUrl);
++    baseUrls.swap(updatedPlaylist->baseUrls);
+ 
+     for(size_t i = 0; i < periods.size() && i < updatedPlaylist->periods.size(); i++)
+         periods.at(i)->updateWith(updatedPlaylist->periods.at(i));

@@ -34,6 +34,9 @@ bool http_same_origin(const std::string& first, const std::string& second);
 std::vector<std::string> http_transport_headers(const std::vector<std::string>& headers);
 // URL paths and queries can contain addon, Debrid and account credentials.
 std::string http_log_target(const std::string& url);
+// A user-facing reason for a failed transfer on `handle`; SOCKS failures name
+// the VPN (tunnel DNS, unreachable server or exhausted proxy capacity).
+std::string http_error_text(void* handle, int code);
 
 // OpenSubtitles' file hash is NOT the torrent infoHash. The pure helper also
 // works with blocks read from the native torrent engine. Returns empty unless
@@ -65,6 +68,7 @@ struct HttpCurlCallbacks {
 	void* write_data = nullptr;
 	std::function<int(int64_t, int64_t, int64_t, int64_t)> progress;
 	std::function<void(bool)> on_hop;
+	bool reject_loopback_redirect = false;
 };
 
 // Performs an HTTP request with per-hop routing. Returns a CURLcode as int.

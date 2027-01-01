@@ -6,6 +6,7 @@
 // HLS, the playlists and segments -- goes through NetStream instead.
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstdio>
@@ -20,6 +21,23 @@ struct AVIOContext;
 struct AVFormatContext;
 struct AVDictionary;
 
+// Playback workers exchange idle handles, never concurrently driven connections.
+class HttpMediaSession {
+public:
+	HttpMediaSession();
+	~HttpMediaSession();
+	HttpMediaSession(const HttpMediaSession&) = delete;
+	HttpMediaSession& operator=(const HttpMediaSession&) = delete;
+	const HttpRouting routing;
+private:
+	friend class NetStream;
+	void* acquire();
+	void release(void* curl);
+	std::mutex cookie_mutex_, share_mutex_, idle_mutex_;
+	std::array<void*, 4> idle_{};
+	void* share_ = nullptr;
+};
+
 // Big files (debrid links, direct URLs) can be fetched by several connections
 // at once ("parallel"): one connection is often what limits the speed, not
 // the line (Wi-Fi caps a single stream, debrid hosts cap each connection).
@@ -27,7 +45,7 @@ struct AVDictionary;
 class NetStream {
 public:
 	NetStream(const std::string& url, const std::vector<std::string>& headers, const std::atomic<bool>* abort,
-	          bool parallel = false);
+	          bool parallel = false, HttpMediaSession* session = nullptr);
 	~NetStream();
 
 	// Starts downloading and waits for the response headers. False on error
@@ -36,6 +54,8 @@ public:
 	const std::string& error() const { return error_; }  // after start(), same thread
 	std::string failure();  // any time: why downloading stopped, if it did
 	int64_t size() const { return size_; }  // -1 when unknown
+	struct ResponseMetadata { std::string url, content_type; };
+	ResponseMetadata response_metadata();
 
 	// The first bytes at the current position, without consuming them
 	// (fewer at the end of the file or on error).
@@ -51,7 +71,8 @@ public:
 	static void set_cache_dir(const std::string& dir);
 
 	static AVIOContext* open_avio(const std::string& url, const std::vector<std::string>& headers,
-	                              const std::atomic<bool>* abort, std::string* error, bool parallel = false);
+	                              const std::atomic<bool>* abort, std::string* error, bool parallel = false,
+	                              HttpMediaSession* session = nullptr);
 	static bool is_ours(AVIOContext* pb);
 	static void close_avio(AVIOContext** pb);
 
@@ -94,7 +115,8 @@ private:
 	std::string cache_path_;
 	double speed_at_ = 0;
 	int64_t speed_bytes_ = 0;
-	std::string final_url_;  // after redirects, so each chunk goes straight there
+	std::string final_url_;  // final response URL, used for relative media references
+	std::string content_type_;
 	void* cur_curl_ = nullptr;  // the single download's handle (for its final URL)
 	std::vector<Chunk> chunks_;
 	std::vector<std::thread> workers_;
@@ -109,6 +131,7 @@ private:
 	std::string url_;
 	std::vector<std::string> headers_;
 	const std::atomic<bool>* abort_;
+	HttpMediaSession* session_;
 	HttpRouting routing_;
 	std::atomic<bool> loopback_{false};
 

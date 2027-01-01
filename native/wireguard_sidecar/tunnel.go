@@ -243,6 +243,9 @@ func (t *tunnel) bound(ctx context.Context) (*netstack.Net, context.Context, con
 	return network, derived, func() { stop(); cancel() }, nil
 }
 
+// errTunnelDNS reports that tunnel DNS gave no usable IPv4 address.
+var errTunnelDNS = errors.New("tunneled IPv4 DNS lookup failed")
+
 func (t *tunnel) dial(ctx context.Context, address string) (net.Conn, error) {
 	tunnelNet, dialCtx, cancel, err := t.bound(ctx)
 	if err != nil {
@@ -272,9 +275,11 @@ func (t *tunnel) dial(ctx context.Context, address string) (net.Conn, error) {
 		}
 		addresses, lookupErr := tunnelNet.LookupContextHost(dialCtx, host)
 		if lookupErr != nil {
-			return nil, errors.New("tunneled IPv4 DNS lookup failed")
+			return nil, errTunnelDNS
 		}
-		candidates = ipv4Candidates(addresses)
+		if candidates = ipv4Candidates(addresses); len(candidates) == 0 {
+			return nil, errTunnelDNS
+		}
 	}
 	for _, ip := range candidates {
 		upstream, err := tunnelNet.DialContextTCPAddrPort(dialCtx, netip.AddrPortFrom(ip, uint16(port)))

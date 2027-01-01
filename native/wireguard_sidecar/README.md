@@ -138,11 +138,76 @@ umask 077
 
 The controlled diagnostic server is a test fixture, not a production
 dependency. Use freely distributable media. Socket wrappers and the
-restricted VLC profile are defense in depth, not proof of title-wide
-isolation: shared modules, platform services and other unchecked paths
-require console traffic observation. Unrestricted VLC playback remains
-blocked in VPN mode. No firmware 13.60 hardware results are implied by
-a passing host diagnostic.
+controlled VLC registry are defense in depth, not proof of title-wide
+isolation. Legacy VLC builds remain blocked in VPN mode.
+
+## Application networking and playback
+
+| Traffic | Implementation | Host regression evidence |
+| --- | --- | --- |
+| Account login, device link, sync, catalogues, search, metadata, add-on installation, streams and debrid add-on results | `stremio.cpp`: `fetch_json`, `http_get`, `http_post_json`; all use `HttpRouting` | `run_http_vpn_tests.py` exercises the shared route; `run_app_addon_tests.py` and `run_addon_protocol_tests.py` cover add-on behavior, not live accounts |
+| Artwork, thumbnails, QR images and external subtitles | `artcache.cpp` and `app_watch.cpp` use `http_get`; downloaded subtitles are parsed locally and never handed to VLC as URLs | `run_playback_wireguard_tests.py` (external subtitle through the tunnel), `run_http_vpn_tests.py`; `run_download_artwork_tests.py` covers artwork behavior |
+| Progressive, HLS and DASH playback (segments, init segments, alternate audio, WebVTT subtitle renditions, AES-128 keys, redirects, live refresh) | VLC `stremiohttp` -> `NetStream` -> `HttpRouting`; adaptive children use VLC stream access, with no independent VLC HTTP connection factory; non-HTTP(S) children are refused | `run_playback_wireguard_tests.py` (real Player/VLC, production sidecar, userspace provider, egress audit); `run_vlc_input_diagnostic_tests.py` (bridge policy); `run_http_vpn_tests.py` (libcurl over SOCKS) |
+| HTTP and supported HLS downloads | `download_transfer.cpp`: shared HTTP routing and controlled media reads | `run_download_transfer_tests.py`, `run_http_vpn_tests.py` |
+| Torrent peers, trackers, web seeds, DHT and DNS | `torrent/engine.cpp`, `net_transport.cpp` and sidecar netstack; VLC reads native `TorrentStream`/`GrowingFileStream` callbacks | `run_torrent_wireguard_tests.py`, `run_torrent_download_integration_tests.py` |
+| Diagnostics, writer and VPN control | LAN diagnostic serving is disabled in VPN mode; writer and authenticated sidecar control are local IPC | `run_diag_server_tests.py`, `run_download_writer_integration_tests.py`, `run_vpn_supervisor_tests.py` |
+
+There is no automatic application updater or separate debrid client. Remote
+addresses returned by add-ons enter the corresponding HTTP or torrent path.
+The diagnostic network probe is a separate test payload, not a production
+playback transport. The sidecar alone owns the external WireGuard socket.
+
+On a firmware 13.60 console, run the packaged title against controlled HTTPS
+and torrent fixtures whose traffic can be observed at both the console
+gateway and the VPN egress:
+
+1. With VPN off and on, use a test account to sign in and browse, search,
+   load artwork, add an add-on, discover streams and fetch subtitles.
+2. Play a progressive HTTPS file, seek outside the read-ahead window to
+   verify a Range request, and play a growing download and a native torrent.
+   With the endpoint blocked, play a completed local download.
+3. Play HLS and DASH fixtures with separate audio and subtitle tracks,
+   redirected manifests, nested relative URLs and byte-range segments.
+   Exercise manifest refresh and HLS AES-128 keys. Confirm all secondary
+   requests traverse the same tunnel and that file, loopback and unsupported
+   schemes supplied by remote playlists are rejected. This does not extend
+   VLC's codec, DRM or adaptive-format support.
+4. During each remote playback type, cut the tunnel, stop the sidecar, fail
+   tunnel DNS and exhaust proxy capacity. Verify bounded failure, no direct
+   DNS or media sockets, and successful reopen only after the VPN is ready.
+5. Use known-good 4K HEVC/HDR10 and supported Dolby/DTS passthrough fixtures.
+   Check console video output and receiver format, not just a playback event.
+
+No firmware 13.60 playback or title-wide network isolation result is implied
+by the host tests or by a successful PS5 package build.
+
+## Playback end-to-end test (host)
+
+`tests/run_playback_wireguard_tests.py` links `tests/test_playback_wireguard.cpp`
+into the host application built with the controlled host VLC registry
+(BUILDING.md, "Test the VLC backend on Linux") and runs
+`playback_e2e_test.go`. The media origins (`media.test`, `cdn.test`,
+`keys.test`, `audio.test`) exist only inside the provider's userspace
+netstack and are reached by name through tunnel DNS, with TLS verified
+against a test CA. The player runs under the LD_PRELOAD egress audit, which
+refuses and fails the test on any non-loopback socket or system DNS lookup.
+
+It covers: HTTPS Range seeking with add-on headers; HLS with a redirected
+entry, cross-origin audio rendition, AES-128 key, WebVTT subtitle segments
+and seeking; DASH with a redirected manifest, absolute-BaseURL audio, init
+and media segments, WebVTT subtitle segments and seeking; live HLS and DASH
+that only continue through playlist/manifest refreshes; external subtitles;
+refusal of loopback redirects and `file:`, loopback and RTP playlist
+entries; add-on credentials never sent cross-origin. Failure injection:
+sidecar killed (error, remote opens blocked, completed local file still
+plays), provider tunnel down during live HLS (bounded "Timed out waiting
+for the media server." error), tunnel DNS SERVFAIL ("tunnel DNS failed"),
+SOCKS capacity exhausted ("VPN connection is busy"), each followed by a
+successful reopen once the VPN is healthy. Results are written to
+`build/tests/playback-wireguard/results/`.
+
+This is host evidence. 4K HEVC, HDR10, Dolby Vision, passthrough and PS5
+hardware decoding are not exercised by it (see the console procedure above).
 
 ## Torrent end-to-end test (host)
 

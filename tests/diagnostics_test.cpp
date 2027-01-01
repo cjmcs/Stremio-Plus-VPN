@@ -214,7 +214,9 @@ int main(int argc, char** argv) {
     }
     int status = 0;
     assert(waitpid(child, &status, 0) == child);
-    assert(WIFSIGNALED(status) && WTERMSIG(status) == SIGSEGV);
+    // The handler saves the receipt, then exits instead of re-raising the
+    // signal (see crash_handler in src/diagnostics.cpp).
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 128 + SIGSEGV);
     const auto receipt = contents(crash_root + "/logs/crash-current.txt");
     const auto expected_identity = std::string("Stremio Plus ") + STREMIO_VERSION + " (" + STREMIO_TITLE_ID + ") build=" + STREMIO_VERSION + " ";
     assert(receipt.starts_with(expected_identity));

@@ -16,7 +16,7 @@ VLC_ROOT=${STREMIO_VLC_ROOT:-"$ROOT/.deps/vlc"}
 VLC_PREFIX="$VLC_ROOT/prefix-ps5"
 VLC_PROFILE=ps5
 VLC_RECEIPT_PROFILE=()
-if [[ ${STREMIO_VLC_VPN_RESTRICTED:-0} == 1 ]]; then
+if [[ ${STREMIO_VLC_VPN_RESTRICTED:-1} == 1 ]]; then
     VLC_PROFILE=ps5-vpn
     VLC_RECEIPT_PROFILE=(--vpn-restricted)
 fi
@@ -106,6 +106,19 @@ done
     "$SDK/target/lib/libc++abi.a" "$SDK/target/lib/libunwind.a" "$B/libc-native-compat.a" \
     "$BUILTINS" --end-group \
     --as-needed "$GL/lib/libSceAgc.so" "$GL/lib/libSceAgcDriver.so" "$SDK"/target/lib/*.so "$B"/stubs/*.so
+if [[ $VLC_PROFILE == ps5-vpn ]]; then
+    "$SDK/bin/prospero-nm" --defined-only "$B/pie.elf" |
+        sed -nE 's/.* (vlc_entry__[A-Za-z0-9_]+)$/\1/p' | LC_ALL=C sort -u > "$B/vlc-linked-entries.txt"
+    {
+        echo vlc_entry__core
+        sed -nE 's/^    (vlc_entry__[A-Za-z0-9_]+),$/\1/p' "$VLC_ROOT/static-$VLC_PROFILE/static_modules.c"
+    } | LC_ALL=C sort -u > "$B/vlc-expected-entries.txt"
+    diff -u "$B/vlc-expected-entries.txt" "$B/vlc-linked-entries.txt"
+    if grep -Ex 'vlc_entry__(http|https|ps5http|ftp|udp|rtp|gnutls|smb|smb2|sftp|upnp)' "$B/vlc-linked-entries.txt"; then
+        echo "Uncontrolled VLC networking module linked" >&2
+        exit 1
+    fi
+fi
 python3 "$ROOT/tools/native-startup.py" audit "$B/pie.elf" | tee "$B/native-startup-audit.json"
 python3 "$HERE/check_imports.py" "$B/pie.elf" "$GL/lib" "$SDK/target/lib" "$B/stubs" \
     | tee "$B/imports.log"

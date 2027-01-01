@@ -1,4 +1,4 @@
-# Experimental VPN-restricted registry. HTTP(S) is provided only by the
+# Controlled registry for both direct and VPN mode. HTTP(S) is provided by the
 # application's stremiohttp bridge; direct VLC access/network fallbacks are
 # intentionally absent. This profile does not by itself prove containment.
 

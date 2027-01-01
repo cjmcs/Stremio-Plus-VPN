@@ -108,3 +108,21 @@ in the repository root describes the native build. `THIRD_PARTY.md` and
 `app/licenses/` contain the dependency attribution and license texts shipped
 with the application. The build receipt records the actual source and static
 library identities used by the executable.
+
+## Stremio controlled-network patches
+
+These patches are Stremio Plus changes to VideoLAN VLC 3.0.24 (LGPL-2.1+):
+
+- `patches/0026-stremio-controlled-adaptive-access.patch`: adaptive streaming
+  opens every nested resource through VLC stream access (the application's
+  `stremiohttp` module), never through its own HTTP connection factory.
+  Inputs marked `stremio-http-only` cannot open non-HTTP(S) access modules.
+- `patches/0027-stremio-adaptive-playlist-redirects.patch`: HLS/DASH
+  resolve relative URLs and keys against the redirected playlist or
+  manifest, including after a refresh.
+- `patches/0029-stremio-adaptive-aes-nettle.patch`: HLS AES-128-CBC
+  decryption uses Nettle when VLC is built without libgcrypt. Without it,
+  encrypted segments produced no data.
+- `patches/0030-stremio-avformat-no-nested-io.patch`: VLC's FFmpeg demuxer
+  may not open nested resources (HLS, concat, subfile, external references)
+  with FFmpeg's own protocols; all input comes through VLC's stream.

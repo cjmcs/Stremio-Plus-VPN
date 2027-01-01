@@ -85,7 +85,7 @@ class VlcVpnSafeguard(unittest.TestCase):
         restricted = setup[start:end]
         self.assertIn('STATIC_SUFFIX="$TARGET-vpn"', restricted)
         self.assertIn("plugins-vpn.txt", restricted)
-        self.assertRegex(setup, r'if \[\[ \$\{STREMIO_VLC_VPN_RESTRICTED:-0\} != 1 \]\]; then\s+APP_MODULES\+=" vlc_entry__ps5http"')
+        self.assertRegex(setup, r'if \[\[ \$\{STREMIO_VLC_VPN_RESTRICTED:-1\} != 1 \]\]; then\s+APP_MODULES\+=" vlc_entry__ps5http"')
         cmake = read("cmake/vlc.cmake")
         self.assertIn('set(STREMIO_VLC_PROFILE "${STREMIO_VLC_TARGET}-vpn")', cmake)
         generator = read("vendor/vlc-ps5/gen-static-modules.sh")

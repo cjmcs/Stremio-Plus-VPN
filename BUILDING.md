@@ -182,13 +182,19 @@ The native target requires `STREMIO_USE_LIBVLC=ON`; there is no player-engine
 selector in the PS5 application. The decoder, application and VLC modules all
 use the same FFmpeg 8.1.2 headers and static archives to avoid mixing ABIs.
 
-An experimental restricted VLC registry can be built with
-`STREMIO_VLC_VPN_RESTRICTED=1 ./build.sh ps5`. It omits VLC's direct HTTP(S),
-FTP, UDP/RTP and PS5 HTTP access modules while retaining the application's
-`stremiohttp` bridge and adaptive/playlist modules. This is a module-selection
-experiment, **not proof that playback is leak-free**; VPN-mode VLC playback
-remains blocked by the application until nested requests, failures, redirects
-and tunnel loss are verified on the target.
+The default PS5 build uses the controlled VLC registry in both VPN modes.
+It omits VLC's direct HTTP(S), FTP, UDP/RTP and PS5 HTTP access modules.
+Progressive HTTP(S) and VLC's supported HLS/DASH inputs use the `stremiohttp`
+bridge. Native torrent and growing-file playback still use media callbacks;
+completed local files do not need a healthy tunnel. Unsupported network
+protocols cannot fall back to VLC's legacy access modules. The build checks
+the linked VLC entry points against the generated registry.
+
+`STREMIO_VLC_VPN_RESTRICTED=0 ./build.sh ps5` is a legacy diagnostic build;
+it does not permit VLC playback when VPN is enabled. A remote playback session
+that loses its route stops with an error; reopen it once the VPN is ready.
+See the [networking inventory and console validation procedure](native/wireguard_sidecar/README.md#application-networking-and-playback)
+for the distinction between host coverage and firmware 13.60 verification.
 
 The video renderer and encoded-audio output include adaptations from
 [EVO Player PS5](https://github.com/sainsaji/EVO-PLAYER-PS5), with attribution
@@ -280,9 +286,12 @@ python3 tests/run_player_memory_tests.py build/host-vlc
 python3 tests/run_player_decoder_recovery_tests.py build/host-vlc
 python3 tests/run_player_audio_lifecycle_tests.py build/host-vlc
 python3 tests/run_vlc_output_tests.py
+python3 tests/run_playback_wireguard_tests.py   # VLC playback through the WireGuard sidecar
 ```
 
-The setup builds NASM from its pinned source archive. These tests exercise
+The host profile uses the same controlled registry (`static-host-vpn`) as
+the console build. HLS AES-128 uses Nettle (VLC patch 0029), because VLC is
+built without libgcrypt. The setup builds NASM from its pinned source archive. These tests exercise
 libVLC demuxing, decoding, media callbacks, and application output with local
 fixtures. The PS5 hardware decoder and display modules remain console tests.
 

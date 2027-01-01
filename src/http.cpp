@@ -195,12 +195,34 @@ std::vector<std::string> http_transport_headers(const std::vector<std::string>& 
 	return result;
 }
 
+std::string http_error_text(void* handle, int code) {
+#if CURL_AT_LEAST_VERSION(7, 73, 0)
+	long proxy = CURLPX_OK;
+	if (code == CURLE_PROXY && handle &&
+	    curl_easy_getinfo(static_cast<CURL*>(handle), CURLINFO_PROXY_ERROR, &proxy) == CURLE_OK) {
+		switch (proxy) {
+			case CURLPX_REPLY_HOST_UNREACHABLE:
+			case CURLPX_RESOLVE_HOST:
+				return "The VPN could not find the media server (tunnel DNS failed).";
+			case CURLPX_REPLY_CONNECTION_REFUSED:
+			case CURLPX_REPLY_NETWORK_UNREACHABLE:
+			case CURLPX_REPLY_TTL_EXPIRED:
+				return "The server could not be reached through the VPN.";
+			default:
+				return "The VPN connection is busy or unavailable. Try again shortly.";
+		}
+	}
+#endif
+	return curl_easy_strerror(static_cast<CURLcode>(code));
+}
+
 int http_curl_perform(void* handle, const HttpRouting& routing, const std::string& url,
                       curl_slist* headers, const HttpCurlCallbacks& callbacks,
                       long redirect_timeout_s, long total_timeout_s, bool post) {
 	auto* c = static_cast<CURL*>(handle);
 	UrlIdentity initial;
 	if (!c || !http_valid_url(url) || !url_identity(url, initial)) return CURLE_URL_MALFORMAT;
+	if (curl_easy_setopt(c, CURLOPT_COOKIEFILE, "") != CURLE_OK) return CURLE_FAILED_INIT;
 	curl_slist* filtered = nullptr;
 	for (auto* h = headers; h; h = h->next) {
 		std::string line = h->data;
@@ -264,7 +286,8 @@ int http_curl_perform(void* handle, const HttpRouting& routing, const std::strin
 			result = CURLE_URL_MALFORMAT; break;
 		}
 		// A remote server must not redirect into the VPN sidecar's local API.
-		if (routing.vpn && !http_loopback_url(current) && http_local_redirect_target(next)) {
+		if ((routing.vpn || callbacks.reject_loopback_redirect) &&
+		    !http_loopback_url(current) && http_local_redirect_target(next)) {
 			result = CURLE_URL_MALFORMAT; break;
 		}
 		if (target.origin != initial.origin) stripped = true;
@@ -534,7 +557,7 @@ static HttpResponse perform(const std::string& url, const std::string* post_body
 	if (!routing.valid(buffer.loopback)) { r.body.clear(); r.error = "VPN routing unavailable"; }
 	if (rc != CURLE_OK) {
 		// Curl's verbose error can echo a URL containing private configuration.
-		r.error = curl_easy_strerror(rc);
+		r.error = http_error_text(c, rc);
 		if (buffer.body_limit_hit || rc == CURLE_FILESIZE_EXCEEDED) r.error = "HTTP response exceeds size limit";
 		else if (buffer.header_limit_hit) r.error = "HTTP response headers exceed size limit";
 		else if (buffer.allocation_failed) r.error = "not enough memory for HTTP response";
