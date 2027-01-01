@@ -6,6 +6,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <set>
 #include <string>
 #include <utility>
@@ -282,6 +283,7 @@ public:
 	// Seconds of conservatively verified local media. -1 means unrestricted.
 	double w_seekable_until = -1;
 	std::string w_buffer_text, w_title, w_subtitle, w_progress = "0%", w_time, w_duration, w_tracks, w_stats;
+	std::vector<std::string> playback_public_ip_lines() const;
 	int m_col = 0;
 	std::vector<UiMenuItem> m_audio, m_subs;
 	int m_audio_sel = 0, m_sub_sel = 0;
@@ -576,12 +578,20 @@ private:
 	bool network_start_pending_ = false;
 	int vpn_last_state_ = -1;
 	std::string vpn_public_ip_;      // last tunnel public-IP check result (display only)
+	std::optional<uint64_t> vpn_ip_checked_generation_;
 	bool vpn_ip_checking_ = false;
+	// Built-in torrent route checks shown in playback statistics: a STUN
+	// answer over the torrent UDP transport and the peers' BEP 10 reports.
+	std::string torrent_udp_ip_, torrent_peer_ip_;
+	std::optional<uint64_t> torrent_udp_checked_generation_;
+	bool torrent_udp_checking_ = false;
+	int torrent_peer_agreeing_ = 0, torrent_peer_reports_ = 0;
+	void check_torrent_udp_ip();
 	void start_network();
 	void vpn_tick();
 	void open_vpn_config_menu();
 	void open_vpn_connection_menu();
-	void check_vpn_public_ip();
+	void check_vpn_public_ip(bool manual);
 	int generation_ = 0;  // bumped to invalidate in-flight work for a page
 
 	Settings settings_;

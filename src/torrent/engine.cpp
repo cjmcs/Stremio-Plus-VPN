@@ -487,6 +487,14 @@ struct Impl {
 	std::string upnp_control, upnp_service;  // to remove the mapping at exit
 	std::atomic<int> mapped_port{0};
 	std::future<void> port_mapping;
+
+	// BEP 10 "yourip": the IPv4 address each remote peer saw our TCP
+	// connection come from, keyed by the reporting peer's endpoint (address
+	// and port, so distinct peers behind one address each count) and reset
+	// when the route changes.
+	std::mutex yourip_m;
+	uint64_t yourip_generation = 0;
+	std::map<uint64_t, uint32_t> yourip_reports;
 };
 
 Impl& impl() {
@@ -1606,6 +1614,26 @@ void on_block(Torrent* t, Peer* p, uint32_t piece, uint32_t begin, const char* d
     impl().cv.notify_all();
 }
 
+void record_yourip(const Peer* p, const std::string& compact) {
+	const sockaddr_in& reporter = p->addr;
+	sockaddr_in reported{};
+	reported.sin_family = AF_INET;
+	reported.sin_port = htons(1);
+	memcpy(&reported.sin_addr.s_addr, compact.data(), 4);
+	if (!usable(reported) || !usable(reporter)) return;
+	auto& i = impl();
+	std::lock_guard<std::mutex> lock(i.yourip_m);
+	const uint64_t generation = vpn::routing_generation();
+	if (p->route_generation != generation || p->proxied != vpn::enabled()) return;
+	if (i.yourip_generation != generation) {
+		i.yourip_generation = generation;
+		i.yourip_reports.clear();
+	}
+	const uint64_t key = (uint64_t(ntohl(reporter.sin_addr.s_addr)) << 16) | ntohs(reporter.sin_port);
+	if (i.yourip_reports.size() >= 256 && !i.yourip_reports.count(key)) return;
+	i.yourip_reports[key] = reported.sin_addr.s_addr;
+}
+
 void on_ext_handshake(Torrent* t, Peer* p, const char* data, size_t n, double now) {
 	BValue d;
 	if (!bdecode(data, n, d) || !d.is_dict()) return;
@@ -1613,6 +1641,8 @@ void on_ext_handshake(Torrent* t, Peer* p, const char* data, size_t n, double no
 		p->ut_metadata = int(m->get_int("ut_metadata", 0));
 		p->ut_pex = int(m->get_int("ut_pex", 0));
 	}
+	const std::string yourip = d.get_str("yourip");
+	if (yourip.size() == 4) record_yourip(p, yourip);
 	p->metadata_size = d.get_int("metadata_size", 0);
 	p->reqq = int(std::max<int64_t>(4, std::min<int64_t>(d.get_int("reqq", 250), 1000)));
 	request_metadata(t, p, now);
@@ -3457,6 +3487,30 @@ void Engine::select_file(const std::string& hex, int file_idx) {
 		if (file_idx >= 0 && size_t(file_idx) < t->files.size()) t->file = file_idx;
 		t->wanted_dirty = true;
 	}
+}
+
+PeerReportedIp Engine::peer_reported_ip() {
+	PeerReportedIp result;
+	auto& i = impl();
+	std::lock_guard<std::mutex> lock(i.yourip_m);
+	if (i.yourip_generation != vpn::routing_generation()) return result;
+	std::map<uint32_t, int> counts;
+	for (const auto& report : i.yourip_reports) ++counts[report.second];
+	uint32_t best = 0;
+	for (const auto& count : counts) {
+		result.peers += count.second;
+		if (count.second > result.agreeing) {
+			result.agreeing = count.second;
+			best = count.first;
+		}
+	}
+	if (result.peers > 0) {
+		char text[INET_ADDRSTRLEN] = {};
+		in_addr address{};
+		address.s_addr = best;
+		if (inet_ntop(AF_INET, &address, text, sizeof(text))) result.address = text;
+	}
+	return result;
 }
 
 Stats Engine::stats(const std::string& hex) {

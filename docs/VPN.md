@@ -46,8 +46,24 @@ logged or written anywhere else.
 The row also shows download/upload totals, active connections and the
 incoming TCP/UDP status. **Retry connection** restarts the attempt
 immediately. **Verify public IP** asks `api.ipify.org` (fallback
-`one.one.one.one`) through the tunnel and shows the address the internet sees;
-it is only sent when you choose it.
+`one.one.one.one`) through the tunnel and shows the address those services see.
+With **Playback statistics** enabled, the overlay also shows the public
+addresses that outside hosts report during streaming (never computed
+locally). They are checked once per connection, not during local playback:
+
+- **VPN public IP (HTTP)** (or **Public IP (HTTP)** with the VPN disabled):
+  the same services as **Verify public IP**, over the app's HTTP path.
+- **Torrent UDP (STUN)**, built-in torrents only: a STUN Binding request to
+  `stun.cloudflare.com:3478` (fallback `stun.l.google.com:19302`) sent
+  through the same UDP transport as the DHT and UDP trackers.
+- **Torrent TCP (seen by peers)**, built-in torrents only: the address
+  remote peers report in their BEP 10 `yourip` field, as
+  `[agreeing/reporting peers]`, counting each peer address and port once.
+  Peers that do not send it are not counted.
+
+A torrent address that differs from the HTTP address is shown in red with
+**DIFFERS FROM HTTP!**. These checks show which public address each path
+uses; they do not prove isolation or incoming reachability.
 
 While the VPN is enabled and not connected:
 

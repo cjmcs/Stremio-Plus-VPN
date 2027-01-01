@@ -156,11 +156,19 @@ bool resolve_ipv4(const std::string& host, uint16_t port, std::vector<sockaddr_i
 // SOCKS5 endpoint (remote DNS) in Sidecar mode. False means do not perform.
 bool configure_curl(void* curl);
 
+// The public IPv4 address a STUN server (RFC 5389 Binding) saw for one UDP
+// datagram sent through this transport, the path used by the DHT and UDP
+// trackers. Empty on timeout, cancel or route loss.
+std::string stun_public_ipv4(const sockaddr_in& server, int timeout_ms, const std::atomic<bool>* cancel);
+
 // True when the process runs in VPN (Sidecar) mode, fixed at start-up.
 bool sidecar_mode();
 
 // SOCKS5 frames, exposed for tests.
 std::string socks_greeting();
 bool parse_udp_frame(const char* data, size_t size, sockaddr_in& from, size_t& header);
+// STUN frames, exposed for tests.
+std::string stun_binding_request(const unsigned char transaction[12]);
+bool parse_stun_binding_response(const char* data, size_t size, const unsigned char transaction[12], in_addr& mapped);
 
 }  // namespace net

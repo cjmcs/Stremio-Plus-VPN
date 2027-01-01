@@ -211,6 +211,50 @@ void test_bidirectional_udp_association() {
 	close(relay_fd);
 }
 
+std::string stun_success(const std::string& request, uint16_t attribute, uint32_t address) {
+	std::string response("\x01\x01\x00\x0c", 4);
+	response.append(request, 4, 16);
+	const uint32_t value = attribute == 0x0020 ? htonl(address ^ 0x2112A442u) : htonl(address);
+	response.append({char(attribute >> 8), char(attribute & 0xff), 0, 8, 0, 1, 0x12, 0x34});
+	response.append(reinterpret_cast<const char*>(&value), 4);
+	return response;
+}
+
+void test_stun_parser() {
+	const unsigned char transaction[12] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12};
+	const std::string request = net::stun_binding_request(transaction);
+	assert(request.size() == 20 && request[1] == 1);
+	in_addr mapped{};
+	std::string response = stun_success(request, 0x0020, 0xcb007107);
+	assert(net::parse_stun_binding_response(response.data(), response.size(), transaction, mapped));
+	assert(mapped.s_addr == htonl(0xcb007107));
+	response = stun_success(request, 0x0001, 0xc6336401);
+	assert(net::parse_stun_binding_response(response.data(), response.size(), transaction, mapped));
+	assert(mapped.s_addr == htonl(0xc6336401));
+	const unsigned char other[12] = {};
+	assert(!net::parse_stun_binding_response(response.data(), response.size(), other, mapped));
+	assert(!net::parse_stun_binding_response(response.data(), response.size() - 1, transaction, mapped));
+}
+
+void test_direct_stun_probe() {
+	set_vpn(false, false);
+	sockaddr_in server{};
+	const int fd = loopback_socket(SOCK_DGRAM, server);
+	std::thread responder([&] {
+		char packet[128];
+		sockaddr_in from{};
+		socklen_t size = sizeof(from);
+		const ssize_t n = recvfrom(fd, packet, sizeof(packet), 0, reinterpret_cast<sockaddr*>(&from), &size);
+		assert(n == 20);
+		const std::string response = stun_success(std::string(packet, 20), 0x0020, 0xcb007107);
+		assert(sendto(fd, response.data(), response.size(), 0, reinterpret_cast<sockaddr*>(&from), size) ==
+		       ssize_t(response.size()));
+	});
+	assert(net::stun_public_ipv4(server, 2000, nullptr) == "203.0.113.7");
+	responder.join();
+	close(fd);
+}
+
 void test_closed_route_never_falls_back() {
 	set_vpn(true, false, "socks5h://127.0.0.1:1");
 	sockaddr_in target{};
@@ -249,5 +293,12 @@ int main() {
 	test_direct_tcp();
 	test_authenticated_tcp_connect();
 	test_bidirectional_udp_association();
+	test_stun_parser();
+	test_direct_stun_probe();
 	test_closed_route_never_falls_back();
+	sockaddr_in target{};
+	target.sin_family = AF_INET;
+	target.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+	target.sin_port = htons(3478);
+	assert(net::stun_public_ipv4(target, 50, nullptr).empty());
 }

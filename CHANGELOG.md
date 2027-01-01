@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+## 0.7.00-rc.3 - 2027-01-01
+
+- With **Playback statistics** enabled, streaming playback shows the public
+  IP address reported by outside services, checked once per connection and
+  again after a VPN reconnect:
+  - **VPN public IP (HTTP)** (**Public IP (HTTP)** with the VPN off) from
+    `api.ipify.org`, falling back to Cloudflare's `/cdn-cgi/trace`.
+  - **Torrent UDP (STUN)**, built-in torrents only: a STUN Binding request
+    to `stun.cloudflare.com:3478` (fallback `stun.l.google.com:19302`) over
+    the same UDP transport as the DHT and UDP trackers.
+  - **Torrent TCP (seen by peers)**, built-in torrents only: the BEP 10
+    `yourip` address reported by connected peers, with the count of agreeing
+    and reporting peers. Each peer address and port counts once.
+  A torrent address that differs from the HTTP address is shown in red.
+  These checks show which public address each path uses; they do not prove
+  isolation or incoming reachability.
+
+Install this prerelease manually. The PS5 title ID and native version
+remain `PPSA74126` and `00.700.000`. The checks have not been verified on a
+PS5 or against the public STUN servers.
+
 ## 0.7.00-rc.2 - 2027-01-01
 
 - The experimental FFmpeg player recognizes HDR transfer metadata from

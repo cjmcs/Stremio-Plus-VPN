@@ -1,6 +1,6 @@
 # Stremio Plus
 
-> **Current prerelease: 0.7.00-rc.2.** [Installation and upgrades](#getting-started) · [Release notes](CHANGELOG.md#0700-rc2---2027-01-01) · [Build instructions](BUILDING.md)
+> **Current prerelease: 0.7.00-rc.3.** [Installation and upgrades](#getting-started) · [Release notes](CHANGELOG.md#0700-rc3---2027-01-01) · [Build instructions](BUILDING.md)
 
 A native Stremio app for PlayStation 5, built around the way you watch on a TV.
 Browse your catalogs, pick a stream, save something for later, and keep your
@@ -9,8 +9,9 @@ library together in an interface designed for the DualSense.
 The 0.7.00 prereleases add a choice of video player, in-app updates for stable
 releases, local profiles, TorBox, VPN-only Usenet, intro skipping and
 next-episode prompts at the credits, plus Hebrew, Thai and CJK text support.
-RC 2 improves 4K HDR support in the built-in player. Validation on a PS5
-is still pending.
+RC 2 improves 4K HDR support in the built-in player. RC 3 adds public-IP
+checks for HTTP and torrent traffic to the playback statistics overlay.
+Validation on a PS5 is still pending.
 
 ![Stremio Plus home screen](docs/images/home.jpg)
 
@@ -161,7 +162,7 @@ Downloads and Discover have changed since these screenshots were taken.
 You need a PS5 with a working native homebrew loader, a Stremio account, and
 the add-ons you want to use configured on that account. Download the native
 `PPSA74126.ffpfsc` image or `PPSA74126.zip` folder archive from the
-[0.7.00-rc.2 prerelease](https://github.com/cjmcs/Stremio-Plus-VPN/releases/tag/v0.7.00-rc.2),
+[0.7.00-rc.3 prerelease](https://github.com/cjmcs/Stremio-Plus-VPN/releases/tag/v0.7.00-rc.3),
 then install the format supported by your loader. Firmware 13.60 VPN
 validation is still pending. Build instructions are in [BUILDING.md](BUILDING.md).
 The application's title ID is `PPSA74126`.
@@ -200,7 +201,7 @@ either in Settings. Signing out returns to the sign-in screen.
 
 ### Updating an existing installation
 
-Install `0.7.00-rc.2` manually: **Settings → Application → Check for updates**
+Install `0.7.00-rc.3` manually: **Settings → Application → Check for updates**
 only offers newer stable releases, not release candidates. When a newer
 stable release is available, the updater downloads the folder ZIP or
 `.ffpfsc` image matching your installation under `homebrew` on internal,
@@ -510,7 +511,7 @@ and attribution are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 ### Corresponding source
 
-The [0.7.00-rc.2 source tag](https://github.com/cjmcs/Stremio-Plus-VPN/tree/v0.7.00-rc.2)
+The [0.7.00-rc.3 source tag](https://github.com/cjmcs/Stremio-Plus-VPN/tree/v0.7.00-rc.3)
 contains the corresponding application source, including modified playback
 components, retained VLC patches, dependency recipes, assets and build scripts.
 [BUILDING.md](BUILDING.md) explains how to reproduce the native packages.

@@ -13,6 +13,8 @@
 #include "http.h"
 #include "torrent/engine.h"
 #include "torrent/torrent_stream.h"
+#include "net_transport.h"
+#include "vpn.h"
 
 static const double kInfoSeconds = 5;
 static const double kSaveEvery = 30;
@@ -424,9 +426,21 @@ void App::watch_update() {
 				snprintf(d, sizeof(d), " (%+.2fs)", w_sub_delay_);
 				w_tracks += d;
 			}
+		}
+		if (info_visible || ui_show_stats) {
 			w_stats = player_.stats();
 			if (!w_stream_.name.empty()) w_stats = replace_all(w_stream_.name, "\n", " ") + " · " + w_stats;
 			if (hdr_out::wanted()) w_stats += std::string(" · HDR: ") + hdr_out::status();
+		}
+		if (ui_show_stats && w_started_ && !offline_ && !w_offline_ && !menu_visible && net::current_route().valid()) {
+			check_vpn_public_ip(false);
+			if (w_torrent_slot_) {
+				check_torrent_udp_ip();
+				const auto peers = bt::Engine::get().peer_reported_ip();
+				torrent_peer_ip_ = peers.address;
+				torrent_peer_agreeing_ = peers.agreeing;
+				torrent_peer_reports_ = peers.peers;
+			}
 		}
 		dirty("w_progress");
 		dirty("w_time");
@@ -450,6 +464,44 @@ void App::watch_update() {
 		show_toast("This video is too heavy to decode smoothly. Pick a lower-resolution stream.",
 		           10);
 	}
+}
+
+std::vector<std::string> App::playback_public_ip_lines() const {
+	std::vector<std::string> lines;
+	if (!w_started_ || offline_ || w_offline_) return lines;
+	const bool italian = settings_.ui_language != "en";
+	const bool vpn_mode = vpn::enabled();
+	const bool route_ok = !vpn_mode || vpn::healthy();
+	const uint64_t generation = vpn::routing_generation();
+	const std::string checking = italian ? "Verifica in corso..." : "Checking...";
+	const std::string unavailable = italian ? "Non disponibile" : "Unavailable";
+	const bool http_known = route_ok && !vpn_ip_checking_ && vpn_ip_checked_generation_ == generation && !vpn_public_ip_.empty();
+	const auto compare = [&](const std::string& address) -> std::string {
+		if (!http_known || address.empty()) return {};
+		return address == vpn_public_ip_ ? (italian ? " (= HTTP)" : " (matches HTTP)")
+		                                 : (italian ? " - DIVERSO DA HTTP!" : " - DIFFERS FROM HTTP!");
+	};
+	std::string label = vpn_mode ? (italian ? "IP pubblico VPN (HTTP): " : "VPN public IP (HTTP): ")
+	                             : (italian ? "IP pubblico (HTTP): " : "Public IP (HTTP): ");
+	if (!route_ok) {
+		lines.push_back(label + (italian ? "VPN non connessa" : "VPN not connected"));
+		return lines;
+	}
+	if (vpn_ip_checking_ || vpn_ip_checked_generation_ != generation) lines.push_back(label + checking);
+	else lines.push_back(label + (vpn_public_ip_.empty() ? unavailable : vpn_public_ip_));
+	if (!w_torrent_slot_) return lines;
+	label = italian ? "Torrent UDP (STUN): " : "Torrent UDP (STUN): ";
+	if (torrent_udp_checking_ || torrent_udp_checked_generation_ != generation) lines.push_back(label + checking);
+	else lines.push_back(label + (torrent_udp_ip_.empty() ? unavailable : torrent_udp_ip_ + compare(torrent_udp_ip_)));
+	label = italian ? "Torrent TCP (visto dai peer): " : "Torrent TCP (seen by peers): ";
+	if (torrent_peer_reports_ == 0) {
+		lines.push_back(label + (italian ? "in attesa di segnalazioni dai peer" : "waiting for peer reports"));
+	} else {
+		char count[64];
+		snprintf(count, sizeof(count), italian ? " [%d/%d peer]" : " [%d/%d peers]", torrent_peer_agreeing_, torrent_peer_reports_);
+		lines.push_back(label + torrent_peer_ip_ + count + compare(torrent_peer_ip_));
+	}
+	return lines;
 }
 
 void App::watch_stop(bool ended) {

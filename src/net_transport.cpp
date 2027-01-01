@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstring>
+#include <random>
 
 #include "vpn.h"
 
@@ -606,6 +607,82 @@ bool configure_curl(void* handle) {
 	                curl_easy_setopt(curl, CURLOPT_NOPROXY, "") == CURLE_OK;
 	std::fill(password.begin(), password.end(), '\0');
 	return ok && route.valid();
+}
+
+namespace {
+constexpr uint32_t kStunMagic = 0x2112A442;
+}
+
+std::string stun_binding_request(const unsigned char transaction[12]) {
+	std::string request(20, '\0');
+	request[1] = 1;  // Binding request, no attributes
+	const uint32_t magic = htonl(kStunMagic);
+	memcpy(&request[4], &magic, 4);
+	memcpy(&request[8], transaction, 12);
+	return request;
+}
+
+bool parse_stun_binding_response(const char* data, size_t size, const unsigned char transaction[12], in_addr& mapped) {
+	const auto* bytes = reinterpret_cast<const unsigned char*>(data);
+	if (size < 20 || bytes[0] != 0x01 || bytes[1] != 0x01) return false;
+	uint32_t magic = 0;
+	memcpy(&magic, bytes + 4, 4);
+	if (ntohl(magic) != kStunMagic || memcmp(bytes + 8, transaction, 12) != 0) return false;
+	const size_t length = size_t(bytes[2]) << 8 | bytes[3];
+	if (length % 4 || 20 + length > size) return false;
+	bool found_plain = false;
+	in_addr plain{};
+	for (size_t at = 20; at + 4 <= 20 + length;) {
+		const unsigned type = unsigned(bytes[at]) << 8 | bytes[at + 1];
+		const size_t value = size_t(bytes[at + 2]) << 8 | bytes[at + 3];
+		const size_t next = at + 4 + ((value + 3) & ~size_t(3));
+		if (next > 20 + length) return false;
+		if ((type == 0x0020 || type == 0x0001) && value >= 8 && bytes[at + 5] == 0x01) {
+			uint32_t address = 0;
+			memcpy(&address, bytes + at + 8, 4);
+			if (type == 0x0020) {
+				mapped.s_addr = address ^ htonl(kStunMagic);
+				return true;
+			}
+			plain.s_addr = address;
+			found_plain = true;
+		}
+		at = next;
+	}
+	if (found_plain) mapped = plain;
+	return found_plain;
+}
+
+std::string stun_public_ipv4(const sockaddr_in& server, int timeout_ms, const std::atomic<bool>* cancel) {
+	UdpSocket udp;
+	if (!udp.open(0, timeout_ms, cancel)) return {};
+	unsigned char transaction[12];
+	std::random_device random;
+	for (auto& byte : transaction) byte = static_cast<unsigned char>(random());
+	const std::string request = stun_binding_request(transaction);
+	const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeout_ms);
+	auto resend = std::chrono::steady_clock::now();
+	while (!(cancel && cancel->load()) && udp.alive()) {
+		const auto now = std::chrono::steady_clock::now();
+		if (now >= deadline) break;
+		if (now >= resend) {
+			if (!udp.send_to(server, request.data(), request.size())) return {};
+			resend = now + std::chrono::milliseconds(std::max(250, timeout_ms / 4));
+		}
+		const auto wait = std::chrono::duration_cast<std::chrono::milliseconds>(std::min(deadline, resend) - now);
+		pollfd ready{udp.fd(), POLLIN, 0};
+		if (poll(&ready, 1, int(std::max<int64_t>(1, std::min<int64_t>(wait.count(), 100)))) <= 0) continue;
+		char buffer[1500];
+		char* payload = nullptr;
+		sockaddr_in from{};
+		const ssize_t n = udp.receive(buffer, sizeof(buffer), from, &payload);
+		if (n <= 0 || from.sin_addr.s_addr != server.sin_addr.s_addr || from.sin_port != server.sin_port) continue;
+		in_addr mapped{};
+		if (!parse_stun_binding_response(payload, size_t(n), transaction, mapped)) continue;
+		char text[INET_ADDRSTRLEN] = {};
+		return inet_ntop(AF_INET, &mapped, text, sizeof(text)) && udp.alive() ? std::string(text) : std::string();
+	}
+	return {};
 }
 
 }  // namespace net

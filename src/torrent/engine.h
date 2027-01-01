@@ -62,6 +62,15 @@ struct Stats {
 	double file_progress = 0;     // 0..1 of the selected file downloaded so far
 };
 
+// The public IPv4 address remote peers report seeing (BEP 10 "yourip") for
+// the current route: the most reported address, how many distinct peer
+// endpoints (address and port) reported it and how many reported anything.
+struct PeerReportedIp {
+	std::string address;
+	int agreeing = 0;
+	int peers = 0;
+};
+
 struct Torrent;
 
 class Engine {
@@ -88,6 +97,7 @@ public:
 	void select_file(const std::string& info_hash_hex, int file_idx);
 
 	Stats stats(const std::string& info_hash_hex);
+	PeerReportedIp peer_reported_ip();
 
 	// A reader holds the torrent; while any reader is open the engine
 	// downloads ahead of its position, even without a selected playback file.

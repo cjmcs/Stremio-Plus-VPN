@@ -3236,10 +3236,15 @@ struct HomeUi::Impl {
             text(c, c.fonts.regular, status, 960, 566, 27,
                  theme.text, 1020, gfx::Align::center);
         }
-        if (app.ui_show_stats && !app.w_stats.empty() && !app.launch_visible && !app.menu_visible) {
-            c.list.rounded_rect({96, 68, 1190, 122}, 16, Color::rgb(0x000000, .78f));
+        if (app.ui_show_stats && !app.launch_visible && !app.menu_visible) {
+            const auto ip_lines = app.playback_public_ip_lines();
+            if (app.w_stats.empty() && ip_lines.empty()) return;
+            c.list.rounded_rect({96, 68, 1190, 122.f + 30.f * float(ip_lines.size())}, 16, Color::rgb(0x000000, .78f));
             ui::paragraph(c.list, c.fonts.mono, plain_text(app.w_stats), 120, 112,
                           22, 1142, 30, Color::rgb(0xf6f3fc), 3);
+            for (size_t i = 0; i < ip_lines.size(); ++i)
+                ui::paragraph(c.list, c.fonts.mono, ip_lines[i], 120, 202 + 30.f * float(i), 22, 1142, 30,
+                              Color::rgb(ip_lines[i].find('!') == std::string::npos ? 0xf6f3fc : 0xff6b6b), 1);
         }
     }
     void paint_next_episode(Canvas& c, const App& app) const {

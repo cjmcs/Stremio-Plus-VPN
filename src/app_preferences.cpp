@@ -7,6 +7,7 @@
 #include "download_directory.h"
 #include "ui_language.h"
 #include "http.h"
+#include "net_transport.h"
 #include "tasks.h"
 #include "vpn.h"
 #include "vpn_config.h"
@@ -266,7 +267,9 @@ void App::settings_refresh() {
     toggle(ControllerLight, settings_.controller_ambient_light);
     row(Sounds, "ui_sounds", t("Suoni dell'interfaccia", "Interface sounds"), t("Conferme sonore durante la navigazione.", "Audio feedback for navigation and actions.")); toggle(Sounds, settings_.ui_sounds);
     row(Volume, "sound_volume", t("Volume dell'interfaccia", "Interface volume"), t("Regola i suoni dei menu.", "Adjust menu sound volume.")); slider(Volume, float(settings_.sound_volume), 0, 100, 5, "%");
-    row(Statistics, "show_stats", t("Statistiche di riproduzione", "Playback statistics"), t("Decoder, frame, buffer e fotogrammi scartati.", "Decoder, frame rate, buffer and dropped frames.")); toggle(Statistics, settings_.show_stats);
+    row(Statistics, "show_stats", t("Statistiche di riproduzione", "Playback statistics"),
+        t("Decoder, frame, buffer e fotogrammi scartati. Durante lo streaming verifica anche l'IP pubblico tramite servizi esterni (HTTP, STUN per i torrent UDP e segnalazioni dei peer per i torrent TCP).",
+          "Decoder, frame rate, buffer and dropped frames. During streaming, also checks your public IP using external services (HTTP, STUN for torrent UDP and peer reports for torrent TCP).")); toggle(Statistics, settings_.show_stats);
     row(Addons, "addons", t("Add-on", "Add-ons"),
         t("Gli add-on sincronizzati con il tuo account Stremio.", "Add-ons synchronized with your Stremio account."));
     row(Reload, "reload", t("Aggiorna add-on e cataloghi", "Refresh add-ons and catalogs"), "");
@@ -333,7 +336,7 @@ void App::settings_refresh() {
                     byte_count(traffic.bytes_up) + "  · " + std::to_string(traffic.connections) + t(" connessioni", " connections");
             details += "\n" + t("TCP in ingresso: ", "Incoming TCP: ") + reachability_label(vpn::incoming_tcp(), italian);
             details += "\n" + t("UDP in ingresso: ", "Incoming UDP: ") + reachability_label(vpn::incoming_udp(), italian);
-            if (!vpn_public_ip_.empty())
+            if (!vpn_public_ip_.empty() && vpn::healthy() && vpn_ip_checked_generation_ == vpn::routing_generation())
                 details += "\n" + t("IP pubblico VPN (verificato nel tunnel): ", "VPN public IP (checked through the tunnel): ") + vpn_public_ip_;
         }
         details += "\n" + t("Premi per riprovare la connessione o verificare l'IP pubblico attraverso la VPN.",
@@ -646,35 +649,63 @@ void App::open_vpn_connection_menu() {
                 vpn::retry();
                 show_toast(t("Nuovo tentativo di connessione…", "Retrying the VPN connection…"), 4);
             } else if (choice == 1) {
-                check_vpn_public_ip();
+                check_vpn_public_ip(true);
             }
         });
 }
 
-// Asks public echo services which address they see. The request uses the
-// normal HTTP routing, so in VPN mode it travels only through the tunnel and
-// is refused when the tunnel is not verified. It runs only on user request.
-void App::check_vpn_public_ip() {
+void App::check_torrent_udp_ip() {
+    const auto route = net::current_route();
+    if (!route.valid() || torrent_udp_checking_ || torrent_udp_checked_generation_ == route.generation) return;
+    torrent_udp_checking_ = true;
+    torrent_udp_checked_generation_ = route.generation;
+    torrent_udp_ip_.clear();
+    g_tasks.run<std::string>([route] {
+        static const std::pair<const char*, uint16_t> servers[] = {
+            {"stun.cloudflare.com", 3478}, {"stun.l.google.com", 19302}};
+        for (const auto& server : servers) {
+            if (!route.valid()) break;
+            std::vector<sockaddr_in> addresses;
+            if (!net::resolve_ipv4(server.first, server.second, addresses) || addresses.empty()) continue;
+            const auto address = net::stun_public_ipv4(addresses.front(), 5000, nullptr);
+            if (!address.empty()) return address;
+        }
+        return std::string();
+    }, [this, route](std::string& address) {
+        torrent_udp_checking_ = false;
+        if (route.valid()) torrent_udp_ip_ = address;
+        dirty_all();
+    });
+}
+
+void App::check_vpn_public_ip(bool manual) {
     const bool italian = settings_.ui_language != "en";
-    if (!vpn::healthy()) {
+    const auto route = net::current_route();
+    if (manual && (!route.vpn || !route.valid())) {
         show_toast(italian ? "La VPN non è connessa." : "The VPN is not connected.", 5);
         return;
     }
+    if (!route.valid()) return;
     if (vpn_ip_checking_) return;
+    if (!manual && vpn_ip_checked_generation_ == route.generation) return;
     vpn_ip_checking_ = true;
-    show_toast(italian ? "Verifica dell'IP pubblico attraverso la VPN…" : "Checking the public IP through the VPN…", 4);
-    g_tasks.run<std::string>([] {
+    vpn_ip_checked_generation_ = route.generation;
+    vpn_public_ip_.clear();
+    if (manual) show_toast(italian ? "Verifica dell'IP pubblico attraverso la VPN…" : "Checking the public IP through the VPN…", 4);
+    g_tasks.run<std::string>([route] {
         const auto valid = [](std::string text) {
             while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.pop_back();
             unsigned char bytes[16];
             return text.size() < 64 && (inet_pton(AF_INET, text.c_str(), bytes) == 1 ||
                                         inet_pton(AF_INET6, text.c_str(), bytes) == 1) ? text : std::string();
         };
+        if (!route.valid()) return std::string();
         auto response = http_get("https://api.ipify.org/", 10);
         if (response.ok()) {
             const auto address = valid(response.body);
             if (!address.empty()) return address;
         }
+        if (!route.valid()) return std::string();
         response = http_get("https://one.one.one.one/cdn-cgi/trace", 10);
         if (response.ok()) {
             const auto at = response.body.find("\nip=");
@@ -684,13 +715,17 @@ void App::check_vpn_public_ip() {
             }
         }
         return std::string();
-    }, [this, italian](std::string& address) {
+    }, [this, italian, manual, route](std::string& address) {
         vpn_ip_checking_ = false;
-        vpn_public_ip_ = address;
-        show_toast(address.empty()
-            ? (italian ? "Impossibile verificare l'IP pubblico attraverso la VPN." : "Could not verify the public IP through the VPN.")
-            : (italian ? "IP pubblico VPN: " : "VPN public IP: ") + address, 8);
-        settings_refresh();
+        if (route.valid()) vpn_public_ip_ = address;
+        if (manual) {
+            show_toast(vpn_public_ip_.empty()
+                ? (italian ? "Impossibile verificare l'IP pubblico attraverso la VPN." : "Could not verify the public IP through the VPN.")
+                : (italian ? "IP pubblico VPN: " : "VPN public IP: ") + vpn_public_ip_, 8);
+            settings_refresh();
+        } else {
+            dirty_all();
+        }
     });
 }
 

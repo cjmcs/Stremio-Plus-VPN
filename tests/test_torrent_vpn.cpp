@@ -275,6 +275,45 @@ void test_upload_verified_cache() {
 	require(peer.dead && peer.uploads.empty(), "uncached piece cannot be uploaded");
 }
 
+void test_peer_reported_ip() {
+	bt::Torrent torrent;
+	auto report = [&](uint32_t peer_ip, const std::string& yourip, uint16_t peer_port = 6881) {
+		bt::Peer peer;
+		peer.addr.sin_family = AF_INET;
+		peer.addr.sin_port = htons(peer_port);
+		peer.addr.sin_addr.s_addr = htonl(peer_ip);
+		peer.proxied = enabled.load();
+		peer.route_generation = generation.load();
+		const std::string handshake = "d6:yourip" + std::to_string(yourip.size()) + ":" + yourip + "e";
+		bt::on_ext_handshake(&torrent, &peer, handshake.data(), handshake.size(), now_seconds());
+	};
+	const std::string vpn_ip("\xcb\x00\x71\x07", 4), other_ip("\xc6\x33\x64\x01", 4);
+	++generation;
+	report(0x08080801, vpn_ip);
+	report(0x08080801, vpn_ip);  // one peer counts once
+	report(0x08080802, vpn_ip);
+	report(0x08080802, vpn_ip, 51413);  // another peer behind the same address counts separately
+	report(0x08080803, other_ip);
+	report(0x08080804, std::string("\x7f\x00\x00\x01", 4));  // loopback ignored
+	report(0x08080805, std::string(16, '\x01'));               // IPv6 ignored
+	auto result = bt::Engine::get().peer_reported_ip();
+	require(result.address == "203.0.113.7" && result.agreeing == 3 && result.peers == 4,
+	        "peer yourip reports are deduplicated by peer endpoint and return the majority address");
+	++generation;
+	result = bt::Engine::get().peer_reported_ip();
+	require(result.address.empty() && result.peers == 0, "route change discards old peer reports");
+	bt::Peer stale;
+	stale.addr.sin_family = AF_INET;
+	stale.addr.sin_port = htons(6881);
+	stale.addr.sin_addr.s_addr = htonl(0x08080806);
+	stale.proxied = enabled.load();
+	stale.route_generation = generation.load() - 1;
+	const std::string handshake = "d6:yourip4:" + other_ip + "e";
+	bt::on_ext_handshake(&torrent, &stale, handshake.data(), handshake.size(), now_seconds());
+	result = bt::Engine::get().peer_reported_ip();
+	require(result.peers == 0, "a peer from an earlier route cannot report into the current route");
+}
+
 void test_udp_frames() {
 	sockaddr_in from{};
 	size_t header = 0;
@@ -491,6 +530,7 @@ int main() {
 		int sockets[2];
 		bt::impl().peer_id = std::string(20, 'P');
 		test_vpn_bootstrap_resolution();
+		test_peer_reported_ip();
 		healthy = false;
 		bt::Torrent blocked;
 		sockaddr_in target{}; target.sin_family = AF_INET; target.sin_port = htons(6881);
