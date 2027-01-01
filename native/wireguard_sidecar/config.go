@@ -5,8 +5,8 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/hex"
+	"errors"
 	"fmt"
-	"net"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -97,6 +97,7 @@ func parseConfig(input []byte) (result tunnelConfig, err error) {
 					settingErr = fmt.Errorf("MTU outside supported range")
 				}
 			case "listenport", "table", "saveconfig":
+				// Host routing settings have no effect on a userspace stack.
 			default:
 				return tunnelConfig{}, fmt.Errorf("line %d: unsupported Interface setting", lineNumber)
 			}
@@ -109,17 +110,19 @@ func parseConfig(input []byte) (result tunnelConfig, err error) {
 				config.peer.presharedKey, settingErr = encodeKey(value)
 				config.pskSet = settingErr == nil
 			case "endpoint":
-				var host, port string
-				host, port, settingErr = net.SplitHostPort(value)
-				if settingErr == nil {
-					portNumber, portErr := strconv.Atoi(port)
-					if host == "" || strings.ContainsAny(host, " \t\r\n") ||
-						portErr != nil || portNumber < 1 || portNumber > 65535 {
-						settingErr = fmt.Errorf("invalid endpoint")
-					}
+				// A hostname would be resolved by the system resolver outside
+				// the tunnel before it exists; only numeric endpoints are safe.
+				var endpoint netip.AddrPort
+				endpoint, settingErr = netip.ParseAddrPort(value)
+				if settingErr != nil && strings.Contains(value, ":") && !strings.HasPrefix(value, "[") &&
+					strings.Count(value, ":") == 1 {
+					return tunnelConfig{}, fmt.Errorf("line %d: Endpoint must be a numeric IP address; resolve the hostname first", lineNumber)
+				}
+				if settingErr == nil && (endpoint.Port() == 0 || !(endpoint.Addr().IsGlobalUnicast() || endpoint.Addr().IsLoopback())) {
+					settingErr = fmt.Errorf("invalid endpoint")
 				}
 				if settingErr == nil {
-					config.peer.endpoint = value
+					config.peer.endpoint = endpoint.String()
 				}
 			case "allowedips":
 				config.peer.allowedIPs, settingErr = parsePrefixes(value)
@@ -229,4 +232,54 @@ func writeKey(out *bytes.Buffer, key [32]byte) {
 func (config *tunnelConfig) clearSecrets() {
 	clear(config.private[:])
 	clear(config.peer.presharedKey[:])
+}
+
+// validateRouting requires every enabled address family to send all of its
+// internet traffic through the peer. Split tunnels are rejected rather than
+// letting part of Stremio's traffic fall outside the VPN.
+func validateRouting(config tunnelConfig) error {
+	var v4Default, v6Default, v4Address, v6Address bool
+	for _, prefix := range config.peer.allowedIPs {
+		if prefix.Bits() == 0 {
+			v4Default = v4Default || prefix.Addr().Is4()
+			v6Default = v6Default || prefix.Addr().Is6()
+		}
+	}
+	for _, prefix := range config.addresses {
+		v4Address = v4Address || prefix.Addr().Is4()
+		v6Address = v6Address || prefix.Addr().Is6()
+	}
+	if !v4Default {
+		return errors.New("split-tunnel configs unsupported")
+	}
+	if !v4Address || !hasIPv4DNS(config) {
+		return errors.New("IPv4 address and DNS required")
+	}
+	if v6Address && !v6Default {
+		return errors.New("IPv6 address requires AllowedIPs ::/0")
+	}
+	for _, server := range config.dns {
+		if server.Is6() && !v6Default {
+			return errors.New("IPv6 DNS requires AllowedIPs ::/0")
+		}
+	}
+	return nil
+}
+
+func hasIPv4DNS(config tunnelConfig) bool {
+	for _, address := range config.dns {
+		if address.Is4() {
+			return true
+		}
+	}
+	return false
+}
+
+func routesProxyTraffic(config tunnelConfig) bool {
+	for _, prefix := range config.peer.allowedIPs {
+		if prefix.Addr().Is4() && prefix.Bits() == 0 {
+			return true
+		}
+	}
+	return false
 }

@@ -62,7 +62,7 @@ func TestInboundNetstackListener(t *testing.T) {
 	tunnel, _, address := inboundTestTunnel(t)
 	port := inboundTestPort(t)
 	handled := make(chan struct{})
-	inbound, err := tunnel.startInbound(context.Background(), port, func(_ context.Context, conn net.Conn) {
+	inbound, err := tunnel.startInbound(context.Background(), port, 32, func(_ context.Context, conn net.Conn) {
 		defer close(handled)
 		_, _ = io.Copy(conn, conn)
 	})
@@ -87,22 +87,22 @@ func TestInboundNetstackListener(t *testing.T) {
 func TestInboundValidation(t *testing.T) {
 	activeTunnel, cancelTunnel, _ := inboundTestTunnel(t)
 	handler := func(context.Context, net.Conn) {}
-	if _, err := activeTunnel.startInbound(context.Background(), 0, handler); err == nil {
+	if _, err := activeTunnel.startInbound(context.Background(), 0, 32, handler); err == nil {
 		t.Fatal("zero port must not activate a listener")
 	}
-	if _, err := activeTunnel.startInbound(context.Background(), 1234, nil); err == nil {
+	if _, err := activeTunnel.startInbound(context.Background(), 1234, 32, nil); err == nil {
 		t.Fatal("missing handler accepted")
 	}
-	if _, err := (&tunnel{}).startInbound(context.Background(), 1234, handler); err == nil {
+	if _, err := (&tunnel{}).startInbound(context.Background(), 1234, 32, handler); err == nil {
 		t.Fatal("missing tunnel accepted")
 	}
 	canceled, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := activeTunnel.startInbound(canceled, 1234, handler); !errors.Is(err, context.Canceled) {
+	if _, err := activeTunnel.startInbound(canceled, 1234, 32, handler); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled context: %v", err)
 	}
 	cancelTunnel()
-	if _, err := activeTunnel.startInbound(context.Background(), 1234, handler); !errors.Is(err, context.Canceled) {
+	if _, err := activeTunnel.startInbound(context.Background(), 1234, 32, handler); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled tunnel: %v", err)
 	}
 }
@@ -111,19 +111,19 @@ func TestInboundPortCannotBeSharedAndIsReleased(t *testing.T) {
 	activeTunnel, _, _ := inboundTestTunnel(t)
 	port := inboundTestPort(t)
 	handler := func(context.Context, net.Conn) {}
-	first, err := activeTunnel.startInbound(context.Background(), port, handler)
+	first, err := activeTunnel.startInbound(context.Background(), port, 32, handler)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { first.close(); awaitInbound(t, first.done) })
-	if duplicate, err := activeTunnel.startInbound(context.Background(), port, handler); err == nil {
+	if duplicate, err := activeTunnel.startInbound(context.Background(), port, 32, handler); err == nil {
 		duplicate.close()
 		awaitInbound(t, duplicate.done)
 		t.Fatal("duplicate tunnel listener accepted")
 	}
 	first.close()
 	awaitInbound(t, first.done)
-	second, err := activeTunnel.startInbound(context.Background(), port, handler)
+	second, err := activeTunnel.startInbound(context.Background(), port, 32, handler)
 	if err != nil {
 		t.Fatalf("closed listener retained port: %v", err)
 	}
@@ -139,7 +139,7 @@ func TestInboundCancellationClosesListenerAndSessions(t *testing.T) {
 			defer cancel()
 			started, stopped := make(chan struct{}), make(chan struct{})
 			port := inboundTestPort(t)
-			inbound, err := tunnel.startInbound(ctx, port, func(_ context.Context, conn net.Conn) {
+			inbound, err := tunnel.startInbound(ctx, port, 32, func(_ context.Context, conn net.Conn) {
 				close(started)
 				var b [1]byte
 				_, _ = conn.Read(b[:])
@@ -175,9 +175,9 @@ func TestInboundCancellationClosesListenerAndSessions(t *testing.T) {
 func TestInboundConnectionLimit(t *testing.T) {
 	tunnel, _, address := inboundTestTunnel(t)
 	port := inboundTestPort(t)
-	started := make(chan struct{}, maxInboundConnections+1)
-	stopped := make(chan struct{}, maxInboundConnections+1)
-	inbound, err := tunnel.startInbound(context.Background(), port, func(_ context.Context, conn net.Conn) {
+	started := make(chan struct{}, testInboundLimit+1)
+	stopped := make(chan struct{}, testInboundLimit+1)
+	inbound, err := tunnel.startInbound(context.Background(), port, testInboundLimit, func(_ context.Context, conn net.Conn) {
 		started <- struct{}{}
 		var b [1]byte
 		_, _ = conn.Read(b[:])
@@ -187,8 +187,8 @@ func TestInboundConnectionLimit(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { inbound.close(); awaitInbound(t, inbound.done) })
-	clients := make([]net.Conn, 0, maxInboundConnections)
-	for i := 0; i < maxInboundConnections; i++ {
+	clients := make([]net.Conn, 0, testInboundLimit)
+	for i := 0; i < testInboundLimit; i++ {
 		clients = append(clients, inboundTestDial(t, tunnel, address, port))
 		awaitInbound(t, started)
 	}
@@ -213,7 +213,7 @@ func TestInboundConnectionLimit(t *testing.T) {
 		inbound.mu.Lock()
 		count := len(inbound.sessions)
 		inbound.mu.Unlock()
-		if count < maxInboundConnections {
+		if count < testInboundLimit {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -225,7 +225,9 @@ func TestInboundConnectionLimit(t *testing.T) {
 	awaitInbound(t, started)
 	inbound.close()
 	awaitInbound(t, inbound.done)
-	for i := 0; i < maxInboundConnections; i++ {
+	for i := 0; i < testInboundLimit; i++ {
 		awaitInbound(t, stopped)
 	}
 }
+
+const testInboundLimit = 32

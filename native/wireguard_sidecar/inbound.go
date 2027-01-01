@@ -8,10 +8,8 @@ import (
 	"sync"
 )
 
-const maxInboundConnections = 32
-
-// inboundListener is dormant unless explicitly constructed by a future caller.
-// The handler is not an authenticated app handoff or a forwarding capability.
+// inboundListener accepts connections inside the tunnel's netstack only; the
+// SOCKS BIND handler (socks.go) hands them to the authenticated app.
 type inboundListener struct {
 	listener net.Listener
 	cancel   context.CancelFunc
@@ -20,14 +18,15 @@ type inboundListener struct {
 
 	mu       sync.Mutex
 	closed   bool
+	limit    int
 	sessions map[net.Conn]struct{}
 }
 
 // startInbound listens only inside the current tunnel's IPv4 netstack. Port zero
 // is rejected: a caller must explicitly supply the provider-forwarded port.
 // Handlers must return when their connection is closed or their context ends.
-func (t *tunnel) startInbound(ctx context.Context, port uint16, handler func(context.Context, net.Conn)) (*inboundListener, error) {
-	if ctx == nil || port == 0 || handler == nil {
+func (t *tunnel) startInbound(ctx context.Context, port uint16, limit int, handler func(context.Context, net.Conn)) (*inboundListener, error) {
+	if ctx == nil || port == 0 || handler == nil || limit < 1 {
 		return nil, errors.New("inbound listener requires a context, nonzero port, and handler")
 	}
 	t.mu.RLock()
@@ -51,6 +50,7 @@ func (t *tunnel) startInbound(ctx context.Context, port uint16, handler func(con
 		cancel:   cancel,
 		stop:     context.AfterFunc(t.ctx, cancel),
 		done:     make(chan struct{}),
+		limit:    limit,
 		sessions: make(map[net.Conn]struct{}),
 	}
 	go func() {
@@ -76,6 +76,12 @@ func (inbound *inboundListener) close() {
 	}
 }
 
+func (inbound *inboundListener) isClosed() bool {
+	inbound.mu.Lock()
+	defer inbound.mu.Unlock()
+	return inbound.closed
+}
+
 func (inbound *inboundListener) serve(ctx context.Context, handler func(context.Context, net.Conn)) {
 	defer close(inbound.done)
 	defer inbound.close()
@@ -85,7 +91,7 @@ func (inbound *inboundListener) serve(ctx context.Context, handler func(context.
 			return
 		}
 		inbound.mu.Lock()
-		if inbound.closed || ctx.Err() != nil || len(inbound.sessions) >= maxInboundConnections {
+		if inbound.closed || ctx.Err() != nil || len(inbound.sessions) >= inbound.limit {
 			inbound.mu.Unlock()
 			_ = session.Close()
 			continue

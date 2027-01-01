@@ -8,16 +8,17 @@ import subprocess
 
 root = Path(__file__).resolve().parents[1]
 source = (root / 'src/player_vlc.cpp').read_text()
-types = source[source.index('struct InputOwner {'):source.index('int open_input(InputOwner*')]
+types = source[source.index('#ifdef STREMIO_VLC_VPN_RESTRICTED'):source.index('int open_input(InputOwner*')]
 opener = source[source.index('int open_input(InputOwner*'):source.index('void vlc_log(')]
 http_open = source[source.index('extern "C" int stremio_vlc_http_open('):
                    source.index('extern "C" ssize_t stremio_vlc_input_read(')]
 callback = source[source.index('extern "C" ssize_t stremio_vlc_input_read('):
-                  source.index('extern "C" void stremio_vlc_input_close(')]
+                  source.index('struct Player::Vlc {')]
 start = source.index('    bool start_media(double start) {')
 start_end = source.index('    void clear_output()', start)
 start_media = source[start:start_end]
 start_guard = start_media[:start_media.index('#ifdef PLATFORM_PS5')]
+assert 'if (vpn::enabled() && !kVlcVpnRestricted)' in start_guard
 run = source[source.index('    void run() {'):]
 assert run.index('if (!input.routing_allowed())') < run.index('instance = libvlc_new')
 assert start_media.index('if (!input.routing_allowed())') < min(
@@ -127,7 +128,11 @@ static int read_packet(void* opaque, unsigned char*, int size) {
  if (enable_during_read) vpn::active = true;
  return result;
 }
+int restricted_main();
 int main() {
+#ifdef STREMIO_VLC_VPN_RESTRICTED
+ return restricted_main();
+#endif
  unsigned char data[4]{};
  InputOwner owner;
  AVIOContext context{&owner, read_packet};
@@ -256,6 +261,29 @@ int main() {
  MediaSelection normal;
  check(normal.start_media(0) && normal.selected == 1, "VPN-off media selection remains available");
  printf("{\"result\":\"PASS\",\"checks\":%u}\n", checks);
+ return 0;
+}
+int restricted_main() {
+ vpn::active = true; vpn::ready = true; allow_open = true;
+ InputOwner owner;
+ void* opened = nullptr; int64_t size = -1;
+ check(stremio_vlc_http_open(&owner, "https://media.example/movie", &opened, &size) == 0 && opened,
+       "restricted build routes nested HTTP opens through the shared transport under VPN");
+ stremio_vlc_input_close(opened);
+ MediaSelection healthy;
+ check(healthy.start_media(0) && healthy.selected == 1, "restricted build allows VPN media selection");
+ vpn::ready = false;
+ MediaSelection down;
+ check(!down.start_media(0) && down.selected == 0 &&
+       down.input.failure().find("disconnected") != std::string::npos,
+       "restricted build still fails closed when the VPN is down");
+ vpn::ready = true;
+ InputOwner stale;
+ ++vpn::generation;
+ opened = nullptr;
+ check(stremio_vlc_http_open(&stale, "https://media.example/movie", &opened, &size) == -1 && !opened,
+       "restricted build rejects stale routing generations");
+ return 0;
 }
 '''
 folder = root / 'build/tests/vlc-input-diagnostics'
@@ -275,9 +303,15 @@ struct MediaSelection {
 '''
 harness.write_text(prefix + types + opener + http_open + callback + selection + suffix)
 binary = folder / 'test'
-subprocess.run([os.environ.get('HOST_CXX', 'clang++-18'), '-std=c++20', '-O1', '-g',
-                '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-pthread',
-                str(harness), '-o', str(binary)], check=True)
+restricted = folder / 'test-restricted'
+for output, defines in ((binary, []), (restricted, ['-DSTREMIO_VLC_VPN_RESTRICTED=1'])):
+    subprocess.run([os.environ.get('HOST_CXX', 'clang++-18'), '-std=c++20', '-O1', '-g',
+                    '-fsanitize=address,undefined', '-fno-omit-frame-pointer', '-pthread', *defines,
+                    str(harness), '-o', str(output)], check=True)
+restricted_run = subprocess.run([str(restricted)], capture_output=True, text=True, timeout=10,
+                                env=dict(os.environ, ASAN_OPTIONS='detect_leaks=0', UBSAN_OPTIONS='halt_on_error=1'))
+if restricted_run.returncode: print(restricted_run.stdout, restricted_run.stderr)
+restricted_run.check_returncode()
 run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=10,
                      env=dict(os.environ, ASAN_OPTIONS='detect_leaks=0', UBSAN_OPTIONS='halt_on_error=1'))
 print(run.stdout, end='')
@@ -285,6 +319,6 @@ if run.returncode: print(run.stderr)
 run.check_returncode()
 report = json.loads(run.stdout)
 report.update(scope='Production InputOwner/Input/open/read/seek callbacks and pre-media startup gate, with mocked source I/O',
-              limits='VLC VPN playback is deliberately unavailable; no real VLC plugins or PS5 network stack exercised.',
+              limits='VLC VPN playback is available only in the restricted VLC build; no real VLC plugins or PS5 network stack exercised.',
               sourceSha256=hashlib.sha256((root / 'src/player_vlc.cpp').read_bytes()).hexdigest())
 (folder / 'result.json').write_text(json.dumps(report, indent=2) + '\n')

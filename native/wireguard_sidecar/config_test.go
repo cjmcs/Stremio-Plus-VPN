@@ -11,7 +11,7 @@ import (
 func syntheticConfig(allowedIPs string) []byte {
 	key := base64.StdEncoding.EncodeToString(make([]byte, 32))
 	return []byte(fmt.Sprintf(
-		"[Interface]\nPrivateKey = %s\nAddress = 10.0.0.2/32\nDNS = 10.0.0.1\n[Peer]\nPublicKey = %s\nEndpoint = vpn.example.invalid:51820\nAllowedIPs = %s\n",
+		"[Interface]\nPrivateKey = %s\nAddress = 10.0.0.2/32\nDNS = 10.0.0.1\n[Peer]\nPublicKey = %s\nEndpoint = 198.51.100.7:51820\nAllowedIPs = %s\n",
 		key, key, allowedIPs,
 	))
 }
@@ -67,6 +67,56 @@ func TestSplitTunnelHasExactError(t *testing.T) {
 	err := (&tunnel{}).replace(syntheticConfig("10.0.0.0/8"))
 	if err == nil || err.Error() != "split-tunnel configs unsupported" {
 		t.Fatalf("replace error = %v, want exact split-tunnel rejection", err)
+	}
+}
+
+func TestHostnameEndpointIsRejected(t *testing.T) {
+	input := strings.Replace(string(syntheticConfig("0.0.0.0/0")), "198.51.100.7:51820", "vpn.example.com:51820", 1)
+	_, err := parseConfig([]byte(input))
+	if err == nil || !strings.Contains(err.Error(), "numeric IP") {
+		t.Fatalf("hostname endpoint error = %v", err)
+	}
+	for _, endpoint := range []string{"0.0.0.0:51820", "198.51.100.7:0", "224.0.0.1:51820"} {
+		input = strings.Replace(string(syntheticConfig("0.0.0.0/0")), "198.51.100.7:51820", endpoint, 1)
+		if _, err := parseConfig([]byte(input)); err == nil {
+			t.Fatalf("endpoint %s accepted", endpoint)
+		}
+	}
+}
+
+func TestHostScriptsAreRejected(t *testing.T) {
+	for _, setting := range []string{"PostUp = iptables -F", "PreDown = x", "FwMark = 1"} {
+		input := strings.Replace(string(syntheticConfig("0.0.0.0/0")), "[Peer]", setting+"\n[Peer]", 1)
+		if _, err := parseConfig([]byte(input)); err == nil {
+			t.Fatalf("%s accepted", setting)
+		}
+	}
+}
+
+func TestIPv6RoutingMustBeComplete(t *testing.T) {
+	dual := strings.Replace(string(syntheticConfig("0.0.0.0/0")), "Address = 10.0.0.2/32", "Address = 10.0.0.2/32, fd00::2/128", 1)
+	config, err := parseConfig([]byte(dual))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRouting(config); err == nil || !strings.Contains(err.Error(), "::/0") {
+		t.Fatalf("IPv6 address without IPv6 default route: %v", err)
+	}
+	config.clearSecrets()
+	full := strings.Replace(dual, "AllowedIPs = 0.0.0.0/0", "AllowedIPs = 0.0.0.0/0, ::/0", 1)
+	if config, err = parseConfig([]byte(full)); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRouting(config); err != nil {
+		t.Fatalf("full dual-stack routing rejected: %v", err)
+	}
+	config.clearSecrets()
+	dns6 := strings.Replace(string(syntheticConfig("0.0.0.0/0")), "DNS = 10.0.0.1", "DNS = 10.0.0.1, fd00::1", 1)
+	if config, err = parseConfig([]byte(dns6)); err != nil {
+		t.Fatal(err)
+	}
+	if err := validateRouting(config); err == nil {
+		t.Fatal("IPv6 DNS without IPv6 routing accepted")
 	}
 }
 
