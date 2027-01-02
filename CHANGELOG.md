@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add a manual VPN speed test using Cloudflare's public endpoints for latency,
+  jitter, and estimated download and upload speeds through WireGuard.
+- Keep a nonresponding WireGuard DNS server from using up the entire lookup
+  window before a configured backup resolver can answer. DNS stays inside the
+  tunnel.
+
 ## 0.7.01 - 2027-01-01
 
 - Fix a WireGuard timeout that could prevent the library, catalogs, and add-ons

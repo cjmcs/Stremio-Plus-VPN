@@ -672,10 +672,13 @@ func (tnet *Net) exchange(ctx context.Context, server netip.Addr, q dnsmessage.Q
 		return dnsmessage.Parser{}, dnsmessage.Header{}, errCannotMarshalDNSMessage
 	}
 
-	for _, useUDP := range []bool{true, false} {
-		ctx, cancel := context.WithDeadline(ctx, time.Now().Add(timeout))
-		defer cancel()
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
 
+	for _, useUDP := range []bool{true, false} {
+		if err := ctx.Err(); err != nil {
+			return dnsmessage.Parser{}, dnsmessage.Header{}, err
+		}
 		var c net.Conn
 		var err error
 		if useUDP {
@@ -690,6 +693,7 @@ func (tnet *Net) exchange(ctx context.Context, server netip.Addr, q dnsmessage.Q
 		if d, ok := ctx.Deadline(); ok && !d.IsZero() {
 			err := c.SetDeadline(d)
 			if err != nil {
+				c.Close()
 				return dnsmessage.Parser{}, dnsmessage.Header{}, err
 			}
 		}
@@ -772,8 +776,13 @@ func (tnet *Net) tryOneName(ctx context.Context, name string, qtype dnsmessage.T
 	}
 
 	for i := 0; i < 2; i++ {
-		for _, server := range tnet.dnsServers {
-			p, h, err := tnet.exchange(ctx, server, q, time.Second*5)
+		for j, server := range tnet.dnsServers {
+			timeout := 5 * time.Second
+			if deadline, ok := ctx.Deadline(); ok {
+				// Leave time to ask the remaining configured resolvers.
+				timeout = min(timeout, time.Until(deadline)/time.Duration(len(tnet.dnsServers)-j))
+			}
+			p, h, err := tnet.exchange(ctx, server, q, timeout)
 			if err != nil {
 				dnsErr := &net.DNSError{
 					Err:    err.Error(),

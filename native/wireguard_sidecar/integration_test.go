@@ -108,6 +108,43 @@ func TestIPv4TunnelTrafficWithSilentAAAADNS(t *testing.T) {
 	}
 }
 
+func TestTunnelDNSFallsBackWithinDeadline(t *testing.T) {
+	_, config := startTestPeer(t)
+	defer clear(config)
+	originalDNS := []byte("DNS = 10.99.0.1")
+	if !bytes.Contains(config, originalDNS) {
+		t.Fatal("unexpected test peer DNS configuration")
+	}
+	withBackup := bytes.Replace(config, originalDNS, []byte("DNS = 10.99.0.98, 10.99.0.99, 10.99.0.1"), 1)
+	defer clear(withBackup)
+
+	active := &tunnel{}
+	if err := active.replace(withBackup); err != nil {
+		t.Fatal(err)
+	}
+	defer active.clear()
+
+	ctx, cancel := context.WithTimeout(context.Background(), dnsLookupTimeout)
+	defer cancel()
+	if err := defaultProbe(ctx, active.network()); err != nil {
+		t.Fatalf("tunnel health probe did not reach the backup DNS server within its deadline: %v", err)
+	}
+
+	instance, err := startSidecar(active, testSettings(t), freeLoopbackAddress(t), freeLoopbackAddress(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer instance.shutdown()
+	client := socksClient{proxy: instance.api.proxyListen, token: testToken}
+	dialCtx, cancelDial := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancelDial()
+	upstream, err := client.connectHost(dialCtx, "catalog.example", wgtest.PortEcho)
+	if err != nil {
+		t.Fatalf("SOCKS connect did not reach the catalog host through backup DNS: %v", err)
+	}
+	upstream.Close()
+}
+
 func TestUDPAssociationRejectsUnforwardedBindPort(t *testing.T) {
 	if testing.Short() {
 		t.Skip("integration test")

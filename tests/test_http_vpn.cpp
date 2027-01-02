@@ -1,6 +1,7 @@
 #include "http.h"
 #include "netstream.h"
 #include "vpn.h"
+#include "vpn_speed_test.h"
 
 extern "C" {
 #include <libavformat/avformat.h>
@@ -19,6 +20,7 @@ namespace {
 std::atomic<bool> active{true}, ready{true};
 std::atomic<uint64_t> generation{1};
 std::string proxy;
+std::string proxy_fixture = "fixture";
 }
 namespace vpn {
 bool enabled() { return active.load(); }
@@ -26,7 +28,7 @@ bool healthy() { return ready.load(); }
 std::string proxy_url() { return proxy; }
 bool proxy_credentials(std::string& user, std::string& password) {
 	user = "stremio";
-	password = "fixture";
+	password = proxy_fixture;
 	return healthy();
 }
 uint16_t forwarded_port() { return 0; }
@@ -124,6 +126,42 @@ int main(int argc, char** argv) {
 	assert(!http_get("https://tls.invalid/range", 3).ok());
 	http_init(argv[3]);
 	assert(!http_get("https://wrong-tls.invalid/range", 3).ok());
+	std::atomic<bool> cancel_speed{false};
+	auto speed = vpn_speed_test::run(HttpRouting{}, cancel_speed);
+	assert(speed.error.empty() && speed.latency_ms > 0 && speed.jitter_ms >= 0 &&
+	       speed.download_mbps > 0 && speed.upload_mbps > 0);
+	proxy_fixture = "speed-short";
+	speed = vpn_speed_test::run(HttpRouting{}, cancel_speed);
+	assert(speed.error == "Incomplete speed test download." && speed.download_mbps == 0);
+	proxy_fixture = "speed-large";
+	speed = vpn_speed_test::run(HttpRouting{}, cancel_speed);
+	assert(speed.error.rfind("Download: ", 0) == 0 && speed.download_mbps == 0);
+	proxy_fixture = "speed-redirect";
+	speed = vpn_speed_test::run(HttpRouting{}, cancel_speed);
+	assert(speed.error == "Latency: HTTP 302");
+	proxy_fixture = "speed-no-request";
+	cancel_speed = true;
+	speed = vpn_speed_test::run(HttpRouting{}, cancel_speed);
+	assert(speed.error == "Latency: Test cancelled.");
+	cancel_speed = false;
+	active = false;
+	speed = vpn_speed_test::run(HttpRouting{}, cancel_speed);
+	assert(speed.error == "VPN connection unavailable.");
+	active = true;
+	for (const bool user_cancel : {false, true}) {
+		proxy_fixture = user_cancel ? "speed-cancel" : "speed-abort";
+		const HttpRouting speed_route;
+		std::thread interrupt_speed([&] {
+			std::this_thread::sleep_for(std::chrono::milliseconds(300));
+			if (user_cancel) cancel_speed = true;
+			else ++generation;
+		});
+		speed = vpn_speed_test::run(speed_route, cancel_speed);
+		interrupt_speed.join();
+		assert(speed.error == (user_cancel ? "Latency: Test cancelled." : "Latency: VPN connection changed."));
+		cancel_speed = false;
+	}
+	proxy_fixture = "fixture";
 	auto response = http_get("http://nonexistent.invalid/test", 5);
 	assert(response.ok() && response.body == "ok");
 	response = http_get("http://evil.127.0.0.1/test", 5);

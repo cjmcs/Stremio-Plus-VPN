@@ -22,6 +22,7 @@ const (
 	handshakeCheckRate = 10 * time.Second
 	dataplaneFreshness = 90 * time.Second
 	dataplaneProbeRate = 30 * time.Second
+	dnsLookupTimeout   = 5 * time.Second
 	bootstrapDNSName   = "example.com"
 )
 
@@ -276,7 +277,10 @@ func (t *tunnel) dial(ctx context.Context, address string) (net.Conn, error) {
 		if !validDomainName(host) {
 			return nil, errors.New("invalid domain")
 		}
-		addresses, lookupErr := tunnelNet.LookupContextIPv4(dialCtx, host)
+		// Leave part of the client's connect window for TCP and TLS.
+		dnsCtx, cancelDNS := context.WithTimeout(dialCtx, dnsLookupTimeout)
+		addresses, lookupErr := tunnelNet.LookupContextIPv4(dnsCtx, host)
+		cancelDNS()
 		if lookupErr != nil {
 			return nil, errTunnelDNS
 		}
@@ -401,7 +405,7 @@ func (t *tunnel) maintain(ctx context.Context, wg *device.Device, tunnelNet *net
 		if (dataplaneStale && now.Sub(lastProbe) >= handshakeCheckRate) ||
 			needsHandshakeProbe(readLastHandshake(wg), now) {
 			lastProbe = now
-			probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+			probeCtx, cancel := context.WithTimeout(ctx, dnsLookupTimeout)
 			err := probe(probeCtx, tunnelNet)
 			cancel()
 			if err == nil && ctx.Err() == nil {

@@ -76,6 +76,36 @@ While the VPN is enabled and not connected:
 - remote playback stops with an error; reopen it when connected;
 - completed downloads and other local files still play offline.
 
+### Test VPN speed
+
+When the VPN is connected, select **Settings → VPN → Test VPN speed** to
+measure HTTP latency, jitter, and estimated download and upload speeds. It uses
+[Cloudflare's public measurement endpoints](https://speed.cloudflare.com/);
+there is no server or account to configure. Cloudflare sees the VPN exit IP,
+but the app calculates the results locally and does not send them.
+
+Each run transfers up to 12 MiB of test payload plus protocol overhead. Select
+**Cancel VPN speed test** to stop it. A VPN reconnect also stops the test, and
+it never retries over the direct connection. Results describe the connection
+to Cloudflare, not to every add-on or streaming host. Pause other large
+transfers for a more useful comparison between VPN servers.
+
+### If add-ons, catalogs, or the library time out
+
+Check **VPN connection** first. If it stays on **Connecting**, **Reconnecting**,
+or **Blocked**, try **Retry connection**. If it still doesn't connect, import a
+fresh profile from another server at your provider. The profile needs a
+numeric IPv4 DNS server reachable through the tunnel. If it lists multiple
+resolvers, put the working provider DNS server first.
+
+If the VPN says **Connected**, run **Verify public IP**. Connected only confirms
+a recent handshake and a DNS answer; the IP check also exercises HTTPS through
+the tunnel. If it fails, try another VPN server before changing app or add-on
+settings. If it succeeds, use **Refresh add-ons and catalogs**. If only specific
+services still fail, try another VPN exit: those destinations may be unreachable
+from the current exit even though the IP check works. Never share the WireGuard
+profile or add-on URLs that contain tokens.
+
 ## Torrent ports
 
 Outgoing torrent connections, trackers and DHT work with any provider. For

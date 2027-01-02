@@ -115,6 +115,11 @@ void App::start_network() {
 
 void App::vpn_tick() {
 	const auto state = vpn::state();
+	if (vpn_speed_generation_ && *vpn_speed_generation_ != vpn::routing_generation()) {
+		vpn_speed_generation_.reset();
+		vpn_speed_result_.clear();
+		if (view == "settings") settings_refresh();
+	}
 	if (network_start_pending_ && (!vpn::enabled() || vpn::healthy())) {
 		network_start_pending_ = false;
 		start_network();
@@ -152,7 +157,8 @@ void App::shutdown() {
 	cancel_update_install();
 	watch_cancel_next_episode();
 	for (auto* cancel : {&home_cancel_, &search_cancel_, &disc_cancel_, &d_stream_cancel_,
-	                     &d_meta_cancel_, &w_sub_cancel_, &launch_cancel_, &preview_metadata_cancel_, &download_art_cancel_})
+	                     &d_meta_cancel_, &w_sub_cancel_, &launch_cancel_, &preview_metadata_cancel_, &download_art_cancel_,
+	                     &vpn_speed_cancel_})
 		if (*cancel) (*cancel)->store(true);
 	++addons_gen_;
 	++account_generation_;
