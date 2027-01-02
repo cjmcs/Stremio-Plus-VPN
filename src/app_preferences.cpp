@@ -11,7 +11,6 @@
 #include "tasks.h"
 #include "vpn.h"
 #include "vpn_config.h"
-#include "vpn_speed_test.h"
 #include "torrent/engine.h"
 #include "torbox.h"
 #include <arpa/inet.h>
@@ -28,7 +27,7 @@ enum Row {
     SubBackground, SubColor, SubEffect, SubFont, SubDelay,
     AudioLangs, Autoplay, NextEpisodeDelay, SeekStep, ShoulderSeekStep, Resolution, ReducedMotion, Contrast,
     ControllerLight, Sounds, Volume, Statistics, Addons, Reload, DiagServer, Exit,
-    AudioPassthrough, DisplayRefresh, HdrOutput, Vpn, VpnConfig, VpnConnection, VpnSpeedTest,
+    AudioPassthrough, DisplayRefresh, HdrOutput, Vpn, VpnConfig, VpnConnection,
     VpnForwardedPort, VpnTunnelTcpPort, VpnTunnelUdpPort,
     CheckUpdates, TorBox, PlayerEngine, Count
 };
@@ -345,16 +344,6 @@ void App::settings_refresh() {
                             "Press to retry the connection or verify the public IP through the VPN.");
         row(VpnConnection, "vpn_connection", t("Connessione VPN", "VPN connection"), details, value);
     }
-    {
-        const bool has_result = vpn::healthy() && vpn_speed_generation_ == vpn::routing_generation();
-        std::string hint = t("Stima latenza, jitter e velocità verso Cloudflare attraverso la VPN. Cloudflare vede l'IP di uscita della VPN. Usa fino a 12 MiB di dati di test.",
-                             "Estimate latency, jitter and speeds to Cloudflare through the VPN. Cloudflare sees the VPN exit IP. Uses up to 12 MiB of test data.");
-        if (has_result) hint += "\n" + vpn_speed_result_;
-        row(VpnSpeedTest, "vpn_speed_test",
-            vpn_speed_cancel_ ? t("Annulla test VPN", "Cancel VPN speed test") : t("Test velocità VPN", "Test VPN speed"), hint,
-            vpn_speed_cancel_ ? (vpn_speed_cancel_->load() ? t("Annullamento…", "Cancelling…") : t("In corso…", "Running…"))
-                              : has_result ? vpn_speed_result_ : "Cloudflare");
-    }
     row(VpnForwardedPort, "vpn_forwarded_port", t("Porta TCP pubblica VPN", "VPN public TCP port"),
         t("Porta TCP pubblica inoltrata dal provider. Zero disattiva i peer in ingresso via TCP. Richiede il riavvio.",
           "Public TCP port forwarded by your provider. Zero disables incoming TCP peers. Requires restart."),
@@ -453,7 +442,6 @@ void App::settings_button(Btn button) {
         case DownloadDirectory: open_download_directory_picker(); break;
         case VpnConfig: open_vpn_config_menu(); break;
         case VpnConnection: open_vpn_connection_menu(); break;
-        case VpnSpeedTest: run_vpn_speed_test(); break;
         case VpnForwardedPort:
         case VpnTunnelTcpPort:
         case VpnTunnelUdpPort: {
@@ -665,47 +653,6 @@ void App::open_vpn_connection_menu() {
                 check_vpn_public_ip(true);
             }
         });
-}
-
-void App::run_vpn_speed_test() {
-    const bool italian = settings_.ui_language != "en";
-    if (vpn_speed_cancel_) {
-        vpn_speed_cancel_->store(true);
-        settings_refresh();
-        return;
-    }
-    const HttpRouting routing;
-    if (!routing.vpn || !routing.valid()) {
-        show_toast(italian ? "Connetti la VPN prima di avviare il test." : "Connect the VPN before starting the speed test.", 6);
-        return;
-    }
-    const auto cancel = std::make_shared<std::atomic<bool>>(false);
-    vpn_speed_cancel_ = cancel;
-    vpn_speed_generation_.reset();
-    vpn_speed_result_.clear();
-    settings_refresh();
-    g_tasks.run<vpn_speed_test::Result>([routing, cancel] {
-        return vpn_speed_test::run(routing, *cancel);
-    }, [this, routing, cancel, italian](const vpn_speed_test::Result& result) {
-        vpn_speed_cancel_.reset();
-        if (cancel->load()) {
-            show_toast(italian ? "Test VPN annullato." : "VPN speed test cancelled.");
-        } else if (!routing.valid()) {
-            show_toast(italian ? "Test interrotto: connessione VPN cambiata." : "Test stopped: the VPN connection changed.", 6);
-        } else if (!result.error.empty()) {
-            show_toast((italian ? "Test VPN non riuscito: " : "VPN speed test failed: ") + result.error, 8);
-        } else {
-            char text[160];
-            std::snprintf(text, sizeof(text), italian
-                ? "%.1f ms (jitter %.1f ms) · %.1f Mbps giù / %.1f Mbps su"
-                : "%.1f ms (jitter %.1f ms) · %.1f Mbps down / %.1f Mbps up",
-                result.latency_ms, result.jitter_ms, result.download_mbps, result.upload_mbps);
-            vpn_speed_result_ = text;
-            vpn_speed_generation_ = routing.generation;
-            show_toast(vpn_speed_result_, 8);
-        }
-        settings_refresh();
-    });
 }
 
 void App::check_torrent_udp_ip() {

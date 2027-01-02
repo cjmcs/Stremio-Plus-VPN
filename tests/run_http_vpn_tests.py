@@ -15,8 +15,6 @@ targets = []
 requests = []
 local_requests = []
 reused_requests = []
-speed_attempts = []
-speed_requests = []
 
 
 def receive(sock, size):
@@ -49,7 +47,7 @@ class Proxy(socketserver.BaseRequestHandler):
             version, length = receive(self.request, 2)
             assert version == 1 and receive(self.request, length) == b"stremio"
             fixture = receive(self.request, receive(self.request, 1)[0])
-            assert fixture == b"fixture" or fixture.startswith(b"speed-")
+            assert fixture == b"fixture"
             self.request.sendall(b"\x01\x00")
             version, command, _, kind = receive(self.request, 4)
             assert (version, command, kind) == (5, 1, 3)
@@ -57,41 +55,6 @@ class Proxy(socketserver.BaseRequestHandler):
             port = int.from_bytes(receive(self.request, 2), "big")
             targets.append(host)
             self.request.sendall(b"\x05\x00\x00\x01\x7f\x00\x00\x01\x00\x00")
-            if host == b"speed.cloudflare.com":
-                assert port == 443
-                speed_attempts.append(fixture)
-                with self.server.tls.wrap_socket(self.request, server_side=True) as self.request:
-                    request = self.read_request()
-                    head, _, payload = request.partition(b"\r\n\r\n")
-                    method, path, _ = head.split(b"\r\n", 1)[0].split(b" ")
-                    speed_requests.append((fixture, method, path))
-                    assert b"authorization:" not in head.lower()
-                    # Cloudflare responses can end with a short token; the client must tolerate it.
-                    token = b'{"token":"fixture"}'
-                    body = token
-                    if method == b"POST":
-                        assert fixture == b"fixture" and path == b"/__up"
-                        assert len(payload) == 4 * 1024 * 1024
-                    else:
-                        assert method == b"GET" and path in (b"/__down?bytes=0", b"/__down?bytes=8388608")
-                        if fixture == b"speed-redirect":
-                            self.request.sendall(b"HTTP/1.1 302 Found\r\nLocation: https://other-speed.invalid/\r\n"
-                                                 b"Content-Length: 0\r\nConnection: close\r\n\r\n")
-                            return
-                        if fixture in (b"speed-abort", b"speed-cancel"):
-                            threading.Event().wait(2)
-                        if path.endswith(b"=8388608"):
-                            if fixture == b"speed-large":
-                                oversized = 8 * 1024 * 1024 + 64 * 1024 + 1
-                                self.request.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {oversized}\r\n".encode()
-                                                     + b"Connection: close\r\n\r\n")
-                                return
-                            body = b"x" if fixture == b"speed-short" else b"\xa5" * (8 * 1024 * 1024) + token
-                    self.request.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
-                                         + f"Content-Length: {len(body)}\r\n\r\n".encode())
-                    if body:
-                        self.request.sendall(body)
-                return
             if host in (b"tls.invalid", b"wrong-tls.invalid"):
                 with self.server.tls.wrap_socket(self.request, server_side=True) as self.request:
                     request = self.read_request()
@@ -221,13 +184,13 @@ with tempfile.TemporaryDirectory(prefix="http-vpn-test-", dir=root) as folder:
     binary = Path(folder) / "test"
     cert, key = Path(folder) / "test-cert.pem", Path(folder) / "test-key.pem"
     subprocess.run(["openssl", "req", "-x509", "-nodes", "-days", "1", "-newkey", "rsa:2048",
-                    "-subj", "/CN=tls.invalid", "-addext", "subjectAltName=DNS:tls.invalid,DNS:speed.cloudflare.com",
+                    "-subj", "/CN=tls.invalid", "-addext", "subjectAltName=DNS:tls.invalid",
                     "-out", str(cert), "-keyout", str(key)], check=True, capture_output=True)
     flags = subprocess.check_output(["pkg-config", "--cflags", "--libs", "libcurl", "libavformat", "libavutil"], text=True).split()
     avformat_version = subprocess.check_output(["pkg-config", "--modversion", "libavformat"], text=True).strip()
     subprocess.run([os.environ.get("HOST_CXX", "c++"), "-std=c++17", "-pthread", "-I", str(root / "src"), "-I", str(root / "third_party"),
                     str(root / "tests/test_http_vpn.cpp"), str(root / "src/http.cpp"), str(root / "src/net_transport.cpp"), str(root / "src/netstream.cpp"),
-                    str(root / "src/util.cpp"), str(root / "src/vpn_speed_test.cpp"), "-o", str(binary), *flags], check=True)
+                    str(root / "src/util.cpp"), "-o", str(binary), *flags], check=True)
     with Server(("127.0.0.1", 0), Proxy) as server, http.server.ThreadingHTTPServer(("127.0.0.1", 0), Local) as local:
         server.local_port = local.server_port
         server.tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -261,14 +224,6 @@ with tempfile.TemporaryDirectory(prefix="http-vpn-test-", dir=root) as folder:
     assert len(reused_requests) == 1 and b"GET /pool-two " in reused_requests[0]
     assert any(host == b"tls.invalid" and b"Range: bytes=25165824-" in req for host, req in requests)
     assert not any(host == b"wrong-tls.invalid" for host, _ in requests)
-    speed_normal = [(method, path) for fixture, method, path in speed_requests if fixture == b"fixture"]
-    assert speed_normal == [(b"GET", b"/__down?bytes=0")] * 6 + [
-        (b"GET", b"/__down?bytes=8388608"), (b"POST", b"/__up"),
-    ]
-    assert speed_attempts.count(b"speed-abort") <= 1
-    assert speed_attempts.count(b"speed-cancel") <= 1
-    assert b"speed-no-request" not in speed_attempts
-    assert b"other-speed.invalid" not in targets
     assert any(b"GET /test " in req and b"Range: bytes=0-" in req for _, req in requests)
     authenticated_same = [req for _, req in requests if b"GET /test " in req and b"Authorization: Basic" in req]
     assert authenticated_same, "URL credentials should survive a same-origin redirect"

@@ -29,5 +29,5 @@ with tempfile.TemporaryDirectory() as temporary:
             else:
                 assert valid and result == (version, 'PPSA74126', native)
             checks += 1
-assert receipt.release_identity(root, root / 'app') == ('0.7.03', 'PPSA74126', '00.703.000')
+assert receipt.release_identity(root, root / 'app') == ('0.7.04', 'PPSA74126', '00.704.000')
 print(f'Release identity tests passed: {checks + 1} checks.')

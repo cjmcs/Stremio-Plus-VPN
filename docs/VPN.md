@@ -76,20 +76,6 @@ While the VPN is enabled and not connected:
 - remote playback stops with an error; reopen it when connected;
 - completed downloads and other local files still play offline.
 
-### Test VPN speed
-
-When the VPN is connected, select **Settings → VPN → Test VPN speed** to
-measure HTTP latency, jitter, and estimated download and upload speeds. It uses
-[Cloudflare's public measurement endpoints](https://speed.cloudflare.com/);
-there is no server or account to configure. Cloudflare sees the VPN exit IP,
-but the app calculates the results locally and does not send them.
-
-Each run transfers up to 12 MiB of test payload plus protocol overhead. Select
-**Cancel VPN speed test** to stop it. A VPN reconnect also stops the test, and
-it never retries over the direct connection. Results describe the connection
-to Cloudflare, not to every add-on or streaming host. Pause other large
-transfers for a more useful comparison between VPN servers.
-
 ### If add-ons, catalogs, or the library time out
 
 Check **VPN connection** first. If it stays on **Connecting**, **Reconnecting**,

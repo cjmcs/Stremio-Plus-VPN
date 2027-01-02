@@ -589,9 +589,6 @@ private:
 	std::string vpn_public_ip_;      // last tunnel public-IP check result (display only)
 	std::optional<uint64_t> vpn_ip_checked_generation_;
 	bool vpn_ip_checking_ = false;
-	std::shared_ptr<std::atomic<bool>> vpn_speed_cancel_;
-	std::optional<uint64_t> vpn_speed_generation_;
-	std::string vpn_speed_result_;
 	// Built-in torrent route checks shown in playback statistics: a STUN
 	// answer over the torrent UDP transport and the peers' BEP 10 reports.
 	std::string torrent_udp_ip_, torrent_peer_ip_;
@@ -604,7 +601,6 @@ private:
 	void open_vpn_config_menu();
 	void open_vpn_connection_menu();
 	void check_vpn_public_ip(bool manual);
-	void run_vpn_speed_test();
 	int generation_ = 0;  // bumped to invalidate in-flight work for a page
 
 	Settings settings_;

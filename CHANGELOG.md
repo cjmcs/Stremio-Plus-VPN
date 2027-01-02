@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.7.04 - 2027-01-02
+
+- Remove the optional VPN connection measurement utility and its Settings
+  controls.
 
 ## 0.7.03 - 2027-01-02
 
@@ -17,8 +20,6 @@
   the image from before an update, show a system notification asking to
   restart the PS5 instead of stopping with an error. The update dialog now
   mentions this.
-- Fix the VPN speed test failing with "Maximum file size exceeded" when
-  Cloudflare sends slightly more data than requested.
 - Log background watch-progress sync failures without interrupting playback
   with a library warning. Local resume progress is still saved, and manual
   library changes still report failures.
@@ -28,8 +29,6 @@
 
 ## 0.7.02 - 2027-01-02
 
-- Add a manual VPN speed test using Cloudflare's public endpoints for latency,
-  jitter, and estimated download and upload speeds through WireGuard.
 - Keep a nonresponding WireGuard DNS server from using up the entire lookup
   window before a configured backup resolver can answer. DNS stays inside the
   tunnel.

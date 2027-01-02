@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(stremio-ps5 VERSION 0.7.03 LANGUAGES C CXX)
+project(stremio-ps5 VERSION 0.7.04 LANGUAGES C CXX)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 if(NOT CMAKE_BUILD_TYPE)
@@ -44,7 +44,7 @@ set(STREMIO_SOURCES
     src/app_downloads.cpp src/download_manager.cpp src/download_transfer.cpp src/download_text.cpp
     src/growing_file_stream.cpp
     src/artcache.cpp src/bidi.cpp src/http.cpp src/hwdec_ps5.cpp src/player.cpp src/player_select.cpp src/player_yuv.cpp
-    src/net_transport.cpp src/netstream.cpp src/stremio.cpp src/stream_presentation.cpp src/subtitles.cpp src/tasks.cpp src/util.cpp src/vpn.cpp src/vpn_config.cpp src/vpn_speed_test.cpp
+    src/net_transport.cpp src/netstream.cpp src/stremio.cpp src/stream_presentation.cpp src/subtitles.cpp src/tasks.cpp src/util.cpp src/vpn.cpp src/vpn_config.cpp
     src/yuv_convert.cpp src/video_gl.cpp src/video_dovi.cpp src/hdr_out.cpp src/diag_server.cpp
     src/texture_cache.cpp src/diagnostics.cpp src/display_output.cpp
     src/torrent/bencode.cpp src/torrent/engine.cpp src/torrent/torrent_stream.cpp
