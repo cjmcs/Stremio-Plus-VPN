@@ -1,11 +1,11 @@
 # Building Stremio Plus
 
-## Release 0.7.01
+## Release 0.7.02
 
 Build this source tree using the native commands below. The application version is
-0.7.01, native contentVersion is 00.701.000, and the title remains PPSA74126.
+0.7.02, native contentVersion is 00.702.000, and the title remains PPSA74126.
 The release identity check preserves historical receipts while keeping this update
-above 0.7.00's 00.700.000. The OpenGL fallback uses an independently pinned repack
+above 0.7.01's 00.701.000. The OpenGL fallback uses an independently pinned repack
 and verifies the original SDK manifest and every listed file.
 
 Focused checks for this release:

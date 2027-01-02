@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.7.02 - 2027-01-02
+
 - Add a manual VPN speed test using Cloudflare's public endpoints for latency,
   jitter, and estimated download and upload speeds through WireGuard.
 - Keep a nonresponding WireGuard DNS server from using up the entire lookup

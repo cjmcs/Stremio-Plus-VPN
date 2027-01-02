@@ -1,6 +1,6 @@
 # Stremio Plus
 
-> **Current release: 0.7.01.** [Installation and upgrades](#getting-started) · [Release notes](CHANGELOG.md#0701---2027-01-01) · [Build instructions](BUILDING.md)
+> **Current release: 0.7.02.** [Installation and upgrades](#getting-started) · [Release notes](CHANGELOG.md#0702---2027-01-02) · [Build instructions](BUILDING.md)
 
 A native Stremio app for PlayStation 5, built around the way you watch on a TV.
 Browse your catalogs, pick a stream, save something for later, and keep your
@@ -162,7 +162,7 @@ Downloads and Discover have changed since these screenshots were taken.
 You need a PS5 with a working native homebrew loader, a Stremio account, and
 the add-ons you want to use configured on that account. Download the native
 `PPSA74126.ffpfsc` image or `PPSA74126.zip` folder archive from the
-[0.7.01 release](https://github.com/cjmcs/Stremio-Plus-VPN/releases/tag/v0.7.01),
+[0.7.02 release](https://github.com/cjmcs/Stremio-Plus-VPN/releases/tag/v0.7.02),
 then install the format supported by your loader. Firmware 13.60 VPN
 validation is still pending. Build instructions are in [BUILDING.md](BUILDING.md).
 The application's title ID is `PPSA74126`.
@@ -201,8 +201,8 @@ either in Settings. Signing out returns to the sign-in screen.
 
 ### Updating an existing installation
 
-From `0.7.00` release candidates, use **Settings → Application → Check for updates**
-to get `0.7.01`. The updater only offers newer stable releases; it downloads the folder ZIP or
+Use **Settings → Application → Check for updates** to get the latest release.
+The updater only offers newer stable releases; it downloads the folder ZIP or
 `.ffpfsc` image matching your installation under `homebrew` on internal,
 extended or USB storage. It uses the VPN when enabled, checks the download
 size and GitHub SHA-256, and replaces the installed copy. Reopen the app from
@@ -510,7 +510,7 @@ and attribution are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 ### Corresponding source
 
-The [0.7.01 source tag](https://github.com/cjmcs/Stremio-Plus-VPN/tree/v0.7.01)
+The [0.7.02 source tag](https://github.com/cjmcs/Stremio-Plus-VPN/tree/v0.7.02)
 contains the corresponding application source, including modified playback
 components, retained VLC patches, dependency recipes, assets and build scripts.
 [BUILDING.md](BUILDING.md) explains how to reproduce the native packages.
