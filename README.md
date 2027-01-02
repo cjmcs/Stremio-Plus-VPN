@@ -1,6 +1,6 @@
 # Stremio Plus
 
-> **Current release: 0.7.02.** [Installation and upgrades](#getting-started) · [Release notes](CHANGELOG.md#0702---2027-01-02) · [Build instructions](BUILDING.md)
+> **Current release: 0.7.03.** [Installation and upgrades](#getting-started) · [Release notes](CHANGELOG.md#0703---2027-01-02) · [Build instructions](BUILDING.md)
 
 A native Stremio app for PlayStation 5, built around the way you watch on a TV.
 Browse your catalogs, pick a stream, save something for later, and keep your
@@ -162,7 +162,7 @@ Downloads and Discover have changed since these screenshots were taken.
 You need a PS5 with a working native homebrew loader, a Stremio account, and
 the add-ons you want to use configured on that account. Download the native
 `PPSA74126.ffpfsc` image or `PPSA74126.zip` folder archive from the
-[0.7.02 release](https://github.com/cjmcs/Stremio-Plus-VPN/releases/tag/v0.7.02),
+[0.7.03 release](https://github.com/cjmcs/Stremio-Plus-VPN/releases/tag/v0.7.03),
 then install the format supported by your loader. Firmware 13.60 VPN
 validation is still pending. Build instructions are in [BUILDING.md](BUILDING.md).
 The application's title ID is `PPSA74126`.
@@ -510,7 +510,7 @@ and attribution are listed in [THIRD_PARTY.md](THIRD_PARTY.md).
 
 ### Corresponding source
 
-The [0.7.02 source tag](https://github.com/cjmcs/Stremio-Plus-VPN/tree/v0.7.02)
+The [0.7.03 source tag](https://github.com/cjmcs/Stremio-Plus-VPN/tree/v0.7.03)
 contains the corresponding application source, including modified playback
 components, retained VLC patches, dependency recipes, assets and build scripts.
 [BUILDING.md](BUILDING.md) explains how to reproduce the native packages.

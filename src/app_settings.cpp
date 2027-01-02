@@ -157,6 +157,7 @@ void App::login_done(const std::string& auth_key) {
 	}
 	login_close();
 	++account_generation_;
+	account_retry_addons_ = account_retry_library_ = false; account_retry_at_ = 0; account_retry_count_ = 0;
 	if (download_art_cancel_) download_art_cancel_->store(true);
 	if (preview_metadata_cancel_) preview_metadata_cancel_->store(true);
 	++preview_metadata_generation_;
@@ -165,7 +166,6 @@ void App::login_done(const std::string& auth_key) {
 	preview_metadata_loading_ = false;
 	++library_revision_;
 	library_pending_changes_.clear();
-	library_original_changes_.clear();
 	library_write_inflight_ = false;
 	library_refresh_pending_ = false;
 	settings_.auth_key = auth_key;
@@ -201,6 +201,7 @@ void App::sign_out() {
 	else watch_cancel_next_episode();
 	login_close(); // Invalidate every pending code/poll before removing this session.
 	++account_generation_;
+	account_retry_addons_ = account_retry_library_ = false; account_retry_at_ = 0; account_retry_count_ = 0;
 	if (download_art_cancel_) download_art_cancel_->store(true);
 	d_meta_pending_ = false;
 	d_pending_video_id_.clear();
@@ -216,11 +217,11 @@ void App::sign_out() {
 	preview_metadata_loading_ = false;
 	++library_revision_;
 	library_pending_changes_.clear();
-	library_original_changes_.clear();
 	library_write_inflight_ = false;
 	library_refresh_pending_ = false;
 	std::string key = settings_.auth_key;
 	if (!key.empty()) g_tasks.run([key]() { api_logout(key); });
+	remove_account_caches();
 	settings_.auth_key.clear();
 	pause_account_downloads();
 	settings_.user_email.clear();
@@ -353,6 +354,7 @@ void App::delete_account_profile(const std::string& id) {
 void App::reload_account_profile() {
 	login_close();
 	++account_generation_;
+	account_retry_addons_ = account_retry_library_ = false; account_retry_at_ = 0; account_retry_count_ = 0;
 	++addons_gen_; ++home_gen_; ++search_gen_; ++disc_gen_; ++d_gen_; ++d_meta_gen_;
 	++preview_metadata_generation_;
 	for (auto* cancel : {&home_cancel_, &search_cancel_, &disc_cancel_, &d_stream_cancel_, &d_meta_cancel_,
@@ -364,7 +366,7 @@ void App::reload_account_profile() {
 	progress_.clear(); video_progress_.clear(); watched_.clear();
 	library_.clear(); library_loaded_ = false; library_initial_settled_ = false;
 	++library_revision_;
-	library_pending_changes_.clear(); library_original_changes_.clear();
+	library_pending_changes_.clear();
 	library_write_inflight_ = false; library_refresh_pending_ = false;
 	lib_type_.clear(); lib_chip = lib_sel = 0;
 	addons_.clear(); addon_rows.clear(); addon_sel = 0; addons_loading_ = false;

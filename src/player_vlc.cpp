@@ -308,8 +308,12 @@ struct VlcPlayer::Vlc {
             if (serial != generation) { previous = 0; serial = generation; }
             if (previous > 0 && now > previous) intervals.add(double(now - previous) / 1000.0);
             previous = now;
-            if (std::isfinite(due) && due > 0)
-                lateness.add(std::max(0.0, double(now) / 1000.0 - due * 1000.0));
+            // A due time from another clock base (after VLC loses its
+            // reference clock) is not lateness; it once reported 1.8e12 ms.
+            constexpr double kMaxLatenessMs = 10000;
+            const double late = double(now) / 1000.0 - due * 1000.0;
+            if (std::isfinite(due) && due > 0 && late <= kMaxLatenessMs)
+                lateness.add(std::max(0.0, late));
         }
         void clear_window() { intervals.reset(); lateness.reset(); }
     };
@@ -1014,6 +1018,13 @@ struct VlcPlayer::Vlc {
         return start_media(resume);
     }
 
+    void request_builtin_handoff(const char* reason) {
+        const double resume = frame_presented ? presented.load() : media_start;
+        dlog("player/vlc: %s; handing playback to the built-in engine at %.3fs", reason, resume);
+        parent.state_ = State::Opening;
+        parent.handoff_at_ = std::max(0.0, resume);
+    }
+
     bool recover_decoder(int code) {
         if (decoder_recoveries >= 1) {
             dlog("player/vlc: video decoder failed again after recovery (error=%d)", code);
@@ -1160,7 +1171,15 @@ struct VlcPlayer::Vlc {
                     }
 #endif
                     if (hardware_failed.exchange(false) && !software_fallback) {
+#ifdef PLATFORM_PS5_NATIVE
+                        // Software decoding of the 4K/10-bit streams the PS5
+                        // path rejects runs far below real time; the built-in
+                        // engine decodes them on hardware.
+                        request_builtin_handoff("PS5 decoder rejected the stream");
+                        break;
+#else
                         if (!recover_video_output("PS5 decoder rejected the stream")) break;
+#endif
                     }
                     if (input.fatal || native_error) { fail(input.failure()); break; }
                     if (metadata_ready && expects_video && !opened_video &&
@@ -1288,13 +1307,24 @@ void VlcPlayer::open(const Options& options) {
     if (progressive_download()) opts_.start = std::min(opts_.start, opts_.progressive_resume_limit);
     duration_ = 0; paused_ = false; too_heavy_ = false; audio_stream_ = -1;
     hardware_failed = false;
+    handoff_at_ = -1;
     dolby_vision_profile = 0;
     vlc_ = std::make_unique<Vlc>(*this);
     state_ = State::Opening;
     vlc_->worker = std::thread([this] { vlc_->run(); });
 }
 
+bool VlcPlayer::take_builtin_handoff(double& resume, Options& options) {
+    const double at = handoff_at_.load();
+    if (at < 0) return false;
+    handoff_at_ = -1;
+    resume = at;
+    options = opts_;
+    return true;
+}
+
 void VlcPlayer::close() {
+    handoff_at_ = -1;
     if (vlc_) { vlc_->stop(); vlc_.reset(); }
     state_ = State::Idle;
     opts_.growing_download.reset();

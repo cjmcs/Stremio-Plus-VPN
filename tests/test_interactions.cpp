@@ -235,6 +235,41 @@ struct AppProtocolTest {
                "Continue Watching removal preserves watch history and episode identity");
         expect(app.toast == "Rimosso da Continua a guardare", "Continue Watching notification is distinct from library removal");
     }
+    static void playback_sync_failures(App& app) {
+        const Item item = media("progress:sync");
+        app.w_item_ = item;
+        app.w_video_id_ = item.id;
+        app.w_observed_position_ = 30;
+        app.w_observed_duration_ = 900;
+        app.w_last_saved_pos_ = -1;
+        app.toast.clear();
+
+        write_reply(false, true);
+        app.watch_save_progress(false);
+        idle(app);
+        expect(app.toast.empty(), "failed background progress sync does not show a library error during playback");
+        json saved;
+        expect(load_json(AccountProfiles::progress_path(app.data_dir_, app.account_profiles_.active()), saved) &&
+               jnum(saved["items"][item.id], "time") == 30, "failed remote sync keeps the local resume point on disk");
+
+        auto synced = write_reply();
+        app.w_observed_position_ = 60;
+        app.watch_save_progress(false);
+        until([&] { return synced->entered.load(); }, "next playback checkpoint");
+        expect(jnum(synced->payload[0]["state"], "timeOffset") == 60000,
+               "next playback checkpoint sends the latest resume point");
+
+        auto failed_edit = write_reply(false, true);
+        app.toggle_library(item);
+        app.w_observed_position_ = 90;
+        app.watch_save_progress(false);
+        synced->release();
+        idle(app);
+        expect(jnum(failed_edit->payload[0]["state"], "timeOffset") == 90000 &&
+               app.toast == "Impossibile aggiornare la libreria. Riprova." && !app.in_library(item.id),
+               "coalescing a playback checkpoint into a manual edit preserves its error and rollback");
+        app.w_observed_position_ = -1;
+    }
     static void failures_and_accounts(App& app) {
         const Item failed = media("failure:new");
         auto failure = write_reply(false); app.toggle_library(failed);
@@ -262,7 +297,7 @@ struct AppProtocolTest {
         auto old_account = write_reply(false); app.toggle_library(media("old:account"));
         until([&] { return old_account->entered.load(); }, "old account write in flight");
         ++app.account_generation_; app.settings_.auth_key = "ACCOUNT_B";
-        app.library_.clear(); app.library_pending_changes_.clear(); app.library_original_changes_.clear();
+        app.library_.clear(); app.library_pending_changes_.clear();
         app.library_write_inflight_ = false; app.library_refresh_pending_ = false; ++app.library_revision_;
         auto new_account = write_reply(true); app.toggle_library(media("new:account"));
         until([&] { return new_account->entered.load(); }, "new account write in flight");
@@ -290,6 +325,34 @@ struct AppProtocolTest {
         older->release(); idle(app);
         expect(app.in_library("newer:snapshot") && !app.library_.count("older:snapshot"),
                "overlapping GET responses keep the latest requested snapshot even when the old request finishes last");
+
+        json saved_library;
+        // A transient failure keeps the saved library and schedules a reload;
+        // the saved copy belongs to the session that wrote it.
+        expect(app.load_account_cache("library", saved_library) && saved_library.is_array() &&
+               saved_library.size() == 1 && jstr(saved_library[0], "_id") == "newer:snapshot",
+               "a successful library load is saved for the current profile");
+        app.library_.clear(); app.library_loaded_ = false;
+        app.account_retry_at_ = 0; app.account_retry_count_ = 0;
+        auto offline = reply({false, {}, "Operation timed out", true});
+        { std::lock_guard<std::mutex> lock(boundary_mutex); reads.push_back(offline); }
+        app.load_library();
+        expect(app.in_library("newer:snapshot"), "saved library is shown immediately while Stremio is refreshed");
+        offline->release(); idle(app);
+        expect(app.in_library("newer:snapshot") && app.account_retry_library_ && app.account_retry_at_ > 0,
+               "a transient library failure keeps the saved items and schedules an automatic reload");
+        app.account_retry_at_ = 1;
+        auto recovered = reply({true, json::array({library_item(media("after:retry"))}), {}}, true);
+        { std::lock_guard<std::mutex> lock(boundary_mutex); reads.push_back(recovered); }
+        app.account_retry_tick(); idle(app);
+        expect(app.in_library("after:retry") && !app.account_retry_library_ && app.account_retry_count_ == 0,
+               "the scheduled reload applies fresh data and resets the retry budget");
+        const std::string previous_key = app.settings_.auth_key;
+        app.settings_.auth_key = "ACCOUNT_OTHER";
+        expect(!app.load_account_cache("library", saved_library), "another session cannot read the saved library");
+        app.settings_.auth_key = previous_key;
+        app.remove_account_caches();
+        expect(!app.load_account_cache("library", saved_library), "sign-out removes the saved library");
     }
     static void series(App& app) {
         app.addons_.clear();
@@ -564,7 +627,8 @@ struct AppProtocolTest {
     static void run(const std::string& directory) {
         App app; prepare(app, directory);
         try {
-            initial_library_load(app); cover_routes(app); progress_separation(app); failures_and_accounts(app);
+            initial_library_load(app); cover_routes(app); progress_separation(app); playback_sync_failures(app);
+            failures_and_accounts(app);
             series(app); complete_series_metadata(app); provider_sources(app); usable_sources_only(app); player(app); idle(app);
             expect(unexpected_http == 0, "all interaction regressions performed zero real HTTP requests");
         } catch (...) {

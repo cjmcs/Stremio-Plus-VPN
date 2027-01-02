@@ -108,14 +108,17 @@ void App::refresh_library_membership() {
 	dirty_all();
 }
 
-void App::queue_library_change(const json& item) {
+void App::queue_library_change(const json& item, LibraryChangeOrigin origin) {
 	const std::string id = jstr(item, "_id");
 	if (!signed_in() || id.empty()) return;
-	if (!library_pending_changes_.count(id)) {
+	auto [pending, inserted] = library_pending_changes_.try_emplace(id);
+	auto& change = pending->second;
+	if (inserted) {
 		auto old = library_.find(id);
-		library_original_changes_[id] = old == library_.end() ? json() : old->second;
+		if (old != library_.end()) change.previous = old->second;
 	}
-	library_pending_changes_[id] = item;
+	change.item = item;
+	change.user_initiated |= origin == LibraryChangeOrigin::User;
 	library_[id] = item;
 	library_loaded_ = true;
 	++library_revision_;
@@ -125,37 +128,40 @@ void App::queue_library_change(const json& item) {
 void App::flush_library_changes() {
 	if (library_write_inflight_ || library_pending_changes_.empty() || !signed_in()) return;
 	auto changed = std::move(library_pending_changes_);
-	auto original = std::move(library_original_changes_);
 	library_pending_changes_.clear();
-	library_original_changes_.clear();
 	json changes = json::array();
-	for (const auto& entry : changed) changes.push_back(entry.second);
+	bool user_initiated = false;
+	for (const auto& [id, change] : changed) {
+		changes.push_back(change.item);
+		user_initiated |= change.user_initiated;
+	}
 	const std::string key = settings_.auth_key;
 	const int account_gen = account_generation_;
 	library_write_inflight_ = true;
 	bg<ApiResult>([key, changes] { return api_library_put(key, changes); },
-	              [this, key, account_gen, changed, original](ApiResult& result) {
+	              [this, key, account_gen, changed = std::move(changed), user_initiated](ApiResult& result) {
 		              if (account_gen != account_generation_ || key != settings_.auth_key) return;
 		              library_write_inflight_ = false;
 		              bool restored = false;
-		              for (const auto& entry : changed) {
-			              const std::string& id = entry.first;
-			              const json previous = original.count(id) ? original.at(id) : json();
-			              if (library_pending_changes_.count(id)) {
+		              for (const auto& [id, change] : changed) {
+			              auto pending = library_pending_changes_.find(id);
+			              if (pending != library_pending_changes_.end()) {
 				              // A newer local edit wins, but a failed future write must
 				              // roll back to the last state actually accepted by Stremio.
-				              library_original_changes_[id] = result.ok ? entry.second : previous;
+				              pending->second.previous = result.ok ? change.item : change.previous;
 			              } else if (!result.ok) {
-				              if (previous.is_null()) library_.erase(id);
-				              else library_[id] = previous;
+				              if (change.previous.is_null()) library_.erase(id);
+				              else library_[id] = change.previous;
 				              restored = true;
 			              }
 		              }
 		              if (!result.ok) {
-			              dlog("library update failed: %s", result.error.c_str());
-			              show_toast(settings_.ui_language == "it"
-			                  ? "Impossibile aggiornare la libreria. Riprova."
-			                  : "Could not update your library. Try again.", 5);
+			              dlog("%s failed: %s", user_initiated ? "library update" : "playback progress sync",
+			                   result.error.c_str());
+			              if (user_initiated)
+				              show_toast(settings_.ui_language == "it"
+				                  ? "Impossibile aggiornare la libreria. Riprova."
+				                  : "Could not update your library. Try again.", 5);
 		              }
 		              if (restored) {
 			              ++library_revision_;
@@ -211,7 +217,7 @@ void App::toggle_library(const Item& selected) {
 	// Removing a favourite leaves its ongoing episode in Continue Watching.
 	// That row has its own Square action and never changes membership.
 	entry["temp"] = remove && jnum(state, "timeOffset") > 0;
-	queue_library_change(entry);
+	queue_library_change(entry, LibraryChangeOrigin::User);
 	refresh_library_membership();
 	show_toast(settings_.ui_language == "it"
 		? (remove ? "Rimosso dalla libreria" : "Aggiunto alla libreria")
@@ -275,7 +281,7 @@ void App::remove_from_continue_watching(const Item& it) {
 		json item = li->second;
 		item["state"]["timeOffset"] = 0;
 		item["_mtime"] = iso8601_now();
-		queue_library_change(item);
+		queue_library_change(item, LibraryChangeOrigin::User);
 	}
 	show_toast(settings_.ui_language == "it" ? "Rimosso da Continua a guardare" : "Removed from Continue Watching", 2.5);
 	refresh_home_cards();

@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+## 0.7.03 - 2027-01-02
+
+- Retry Stremio account requests (add-ons, library, profile) after a timeout,
+  VPN DNS failure or server error, then reload automatically in the background
+  once the tunnel is healthy. The last loaded library and add-on collection are
+  saved per profile and shown while Stremio is unreachable, and a failed reload
+  no longer replaces your add-ons with only Cinemeta and OpenSubtitles. Signing
+  out deletes the saved copies.
+- With the VLC engine, continue in the built-in engine at the same position
+  when the PS5 hardware decoder rejects a stream (such as 4K 10-bit HEVC),
+  instead of decoding it in software far below real time.
+- If the app's files are missing at startup, as when the console still uses
+  the image from before an update, show a system notification asking to
+  restart the PS5 instead of stopping with an error. The update dialog now
+  mentions this.
+- Fix the VPN speed test failing with "Maximum file size exceeded" when
+  Cloudflare sends slightly more data than requested.
+- Log background watch-progress sync failures without interrupting playback
+  with a library warning. Local resume progress is still saved, and manual
+  library changes still report failures.
+- Diagnostics: drop fewer of the periodic timing lines, and ignore VLC
+  lateness samples from a different clock base (previously logged as
+  trillions of milliseconds).
+
 ## 0.7.02 - 2027-01-02
 
 - Add a manual VPN speed test using Cloudflare's public endpoints for latency,

@@ -3,7 +3,10 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <chrono>
+#include <iterator>
 #include <set>
+#include <thread>
 
 #include "http.h"
 
@@ -730,11 +733,13 @@ ApiResult api_call(const std::string& method, json body) {
 	HttpResponse h = http_post_json(kApiBase + method, body.dump(), 25);
 	if (!h.error.empty()) {
 		r.error = h.error;
+		r.transient = true;
 		return r;
 	}
 	json j = json::parse(h.body, nullptr, false);
 	if (j.is_discarded()) {
 		r.error = h.status ? "HTTP " + std::to_string(h.status) : "invalid response";
+		r.transient = h.status == 0 || h.status == 429 || h.status >= 500;
 		return r;
 	}
 	const json& err = jobj(j, "error");
@@ -751,20 +756,36 @@ ApiResult api_call(const std::string& method, json body) {
 	return r;
 }
 
+ApiResult api_call_retrying(const std::string& method, const json& body, int attempts) {
+	static constexpr int kBackoffMs[] = {2000, 5000};
+	ApiResult r;
+	for (int attempt = 0; attempt < std::max(attempts, 1); ++attempt) {
+		if (attempt > 0) {
+			const int wait = kBackoffMs[std::min<size_t>(attempt - 1, std::size(kBackoffMs) - 1)];
+			dlog("account: %s retry %d/%d in %d ms after: %s", method.c_str(), attempt, attempts - 1, wait,
+			     r.error.c_str());
+			std::this_thread::sleep_for(std::chrono::milliseconds(wait));
+		}
+		r = api_call(method, body);
+		if (r.ok || !r.transient) break;
+	}
+	return r;
+}
+
 ApiResult api_login(const std::string& email, const std::string& password) {
 	return api_call("login", json{{"type", "Login"}, {"email", email}, {"password", password}, {"facebook", false}});
 }
 
 ApiResult api_get_user(const std::string& auth_key) {
-	return api_call("getUser", json{{"type", "GetUser"}, {"authKey", auth_key}});
+	return api_call_retrying("getUser", json{{"type", "GetUser"}, {"authKey", auth_key}});
 }
 
 ApiResult api_addon_collection(const std::string& auth_key) {
-	return api_call("addonCollectionGet", json{{"type", "AddonCollectionGet"}, {"authKey", auth_key}, {"update", true}});
+	return api_call_retrying("addonCollectionGet", json{{"type", "AddonCollectionGet"}, {"authKey", auth_key}, {"update", true}});
 }
 
 ApiResult api_library_get(const std::string& auth_key) {
-	return api_call("datastoreGet",
+	return api_call_retrying("datastoreGet",
 	                json{{"authKey", auth_key}, {"collection", "libraryItem"}, {"ids", json::array()}, {"all", true}});
 }
 

@@ -227,8 +227,10 @@ void App::install_update() {
 			open_dropdown(italian ? "Aggiornamento installato" : "Update installed",
 			              {italian ? "Chiudi Stremio Plus" : "Close Stremio Plus"}, 0,
 			              [this](int) { exit_ = true; },
-			              italian ? result.tag + " è installato. L'app si chiude tra pochi secondi: riaprila dalla schermata Home."
-			                      : result.tag + " is installed. The app closes in a few seconds: start it again from the home screen.");
+			              italian ? result.tag + " è installato. L'app si chiude tra pochi secondi: riaprila dalla schermata Home. "
+			                                     "Se non si apre, riavvia la PS5."
+			                      : result.tag + " is installed. The app closes in a few seconds: start it again from the home screen. "
+			                                     "If it does not open, restart the PS5.");
 		} else if (result.error == "cancelled") {
 			show_toast(italian ? "Aggiornamento annullato" : "Update cancelled");
 		} else {

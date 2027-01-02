@@ -163,9 +163,14 @@ struct ApiResult {
 	bool ok = false;
 	json result;
 	std::string error;
+	// No answer from the service (DNS, timeout, VPN) or a 5xx reply: a later
+	// attempt may succeed and cached account data is still valid.
+	bool transient = false;
 };
 
 ApiResult api_call(const std::string& method, json body);
+// Retries transient failures with a short backoff. Only for idempotent calls.
+ApiResult api_call_retrying(const std::string& method, const json& body, int attempts = 3);
 ApiResult api_login(const std::string& email, const std::string& password);
 ApiResult api_get_user(const std::string& auth_key);
 ApiResult api_addon_collection(const std::string& auth_key);

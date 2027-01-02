@@ -16,6 +16,8 @@ constexpr char upload_endpoint[] = "https://speed.cloudflare.com/__up";
 constexpr size_t mib = 1024 * 1024;
 constexpr size_t download_bytes = 8 * mib;
 constexpr size_t upload_bytes = 4 * mib;
+// Cloudflare may add a short trailer to responses; allow it without unbounded reads.
+constexpr size_t response_overhead = 64 * 1024;
 constexpr int latency_samples = 5;
 
 struct Sample {
@@ -59,6 +61,7 @@ std::string transfer(CURL* curl, const HttpRouting& routing, const std::string& 
 	const int code = http_curl_perform(curl, routing, url, headers.get(), callbacks, seconds, seconds, body != nullptr);
 	if (cancelled.load()) return "Test cancelled.";
 	if (!routing.valid()) return "VPN connection changed.";
+	if (code == CURLE_FILESIZE_EXCEEDED || code == CURLE_WRITE_ERROR) return "Response was larger than expected.";
 	if (code != CURLE_OK) return http_error_text(curl, code);
 	long status = 0;
 	if (curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status) != CURLE_OK || status == 0)
@@ -91,10 +94,10 @@ Result run(const HttpRouting& routing, const std::atomic<bool>& cancelled) {
 	Result result;
 	double previous = 0;
 	for (int i = 0; i <= latency_samples; ++i) {
-		Sample ping{0, 1024};
+		Sample ping{0, response_overhead};
 		auto error = transfer(curl, routing, latency_url, i == 0 ? 10 : 4, cancelled, ping);
 		if (!error.empty()) return fail("Latency: " + error);
-		if (ping.received != 0 || ping.first_byte <= ping.ready) return fail("Invalid latency response.");
+		if (ping.first_byte <= ping.ready) return fail("Invalid latency response.");
 		if (i == 0) continue;  // Warm the connection without counting its setup time.
 		const double ms = double(ping.first_byte - ping.ready) / 1000.0;
 		result.latency_ms += ms;
@@ -104,14 +107,14 @@ Result run(const HttpRouting& routing, const std::atomic<bool>& cancelled) {
 	result.latency_ms /= latency_samples;
 	result.jitter_ms /= latency_samples - 1;
 
-	Sample download{0, download_bytes};
+	Sample download{0, download_bytes + response_overhead};
 	auto error = transfer(curl, routing, download_endpoint + std::to_string(download_bytes), 12, cancelled, download);
 	if (!error.empty()) return fail("Download: " + error);
-	if (download.received != download_bytes || download.elapsed <= download.first_byte)
+	if (download.received < download_bytes || download.elapsed <= download.first_byte)
 		return fail("Incomplete speed test download.");
 	result.download_mbps = 8.0 * download.received / double(download.elapsed - download.first_byte);
 
-	Sample upload{0, 1024};
+	Sample upload{0, response_overhead};
 	std::string payload(upload_bytes, '\0');
 	std::mt19937 data(0x4c696272);
 	for (char& byte : payload) byte = static_cast<char>(data() & 0xff);

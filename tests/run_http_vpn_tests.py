@@ -66,7 +66,9 @@ class Proxy(socketserver.BaseRequestHandler):
                     method, path, _ = head.split(b"\r\n", 1)[0].split(b" ")
                     speed_requests.append((fixture, method, path))
                     assert b"authorization:" not in head.lower()
-                    body = b""
+                    # Cloudflare responses can end with a short token; the client must tolerate it.
+                    token = b'{"token":"fixture"}'
+                    body = token
                     if method == b"POST":
                         assert fixture == b"fixture" and path == b"/__up"
                         assert len(payload) == 4 * 1024 * 1024
@@ -80,10 +82,11 @@ class Proxy(socketserver.BaseRequestHandler):
                             threading.Event().wait(2)
                         if path.endswith(b"=8388608"):
                             if fixture == b"speed-large":
-                                self.request.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 8388609\r\n"
-                                                     b"Connection: close\r\n\r\n")
+                                oversized = 8 * 1024 * 1024 + 64 * 1024 + 1
+                                self.request.sendall(f"HTTP/1.1 200 OK\r\nContent-Length: {oversized}\r\n".encode()
+                                                     + b"Connection: close\r\n\r\n")
                                 return
-                            body = b"x" if fixture == b"speed-short" else b"\xa5" * (8 * 1024 * 1024)
+                            body = b"x" if fixture == b"speed-short" else b"\xa5" * (8 * 1024 * 1024) + token
                     self.request.sendall(b"HTTP/1.1 200 OK\r\nConnection: close\r\n"
                                          + f"Content-Length: {len(body)}\r\n\r\n".encode())
                     if body:

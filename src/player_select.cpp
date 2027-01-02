@@ -4,6 +4,8 @@
 // the two never hold the audio output or a decoder at the same time.
 #include "player.h"
 
+#include <algorithm>
+
 #include "hwdec_ps5.h"
 #include "util.h"
 
@@ -68,6 +70,22 @@ void Player::open(const Options& opts) {
 	}
 #endif
 	builtin_->open(opts);
+}
+
+void Player::poll() {
+#ifdef STREMIO_USE_LIBVLC
+	if (engine_ != Engine::Vlc || !vlc_) return;
+	double resume = 0;
+	Options options;
+	if (!vlc_->take_builtin_handoff(resume, options)) return;
+	dlog("player: continuing in the built-in engine at %.3fs after the VLC hardware path was rejected", resume);
+	options.engine = Engine::Builtin;
+	options.start = resume;
+	options.volume_percent = volume_percent_;
+	// The position was already played, so it lies inside a growing download.
+	options.progressive_resume_limit = std::max(options.progressive_resume_limit, resume);
+	open(options);
+#endif
 }
 
 void Player::close() {

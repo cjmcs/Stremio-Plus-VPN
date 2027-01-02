@@ -302,6 +302,7 @@ void App::watch_update() {
 	// reached Ended. Only an actually opened player owns an end-of-file event.
 	if (!watching_ || w_ended_handled_) return;
 	double now = now_seconds();
+	player_.poll();
 	Player::State st = player_.state();
 	watch_volume_update(now);
 	player_.log_stats();
@@ -630,7 +631,7 @@ void App::watch_save_progress(bool final) {
 		if (w_item_.type == "movie") s["flaggedWatched"] = 1;
 	}
 	item["_mtime"] = now;
-	queue_library_change(item);
+	queue_library_change(item, LibraryChangeOrigin::Playback);
 }
 
 // ---------------------------------------------------------------------------

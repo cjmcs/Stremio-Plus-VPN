@@ -5,6 +5,9 @@
 #include <cstdlib>
 #include <cstdio>
 #include <ctime>
+#include <iterator>
+
+#include <unistd.h>
 
 #include "artcache.h"
 #include "calendar_date.h"
@@ -124,6 +127,7 @@ void App::vpn_tick() {
 		network_start_pending_ = false;
 		start_network();
 	}
+	account_retry_tick();
 	if (int(state) == vpn_last_state_) return;
 	const bool first = vpn_last_state_ < 0;
 	vpn_last_state_ = int(state);
@@ -522,36 +526,53 @@ void App::load_addons() {
 		std::vector<std::shared_ptr<Addon>> addons;
 		std::vector<std::string> errors;
 		bool auth_failed = false;
+		bool transient = false;   // the account collection could not be reached
+		bool from_cache = false;  // account add-ons came from the saved collection
+		json collection;          // fresh account collection to save
 	};
 	std::string key = settings_.auth_key;
 	std::vector<std::string> extra = settings_.extra_addons;
+	json cached;
+	if (!key.empty() && !load_account_cache("addons", cached)) cached = json();
 	int gen = ++addons_gen_;
+	const int account_gen = account_generation_;
 	addons_loading_ = true;
 	if (home_rows.empty()) dirty_all();
 
 	bg<Result>(
-	    [key, extra]() {
+	    [key, extra, cached]() {
 		    Result r;
 		    std::set<std::string> seen;
+		    auto add_collection = [&](const json& list) {
+			    if (!list.is_array()) return;
+			    for (auto& e : list) {
+				    auto a = std::make_shared<Addon>();
+				    std::string url = jstr(e, "transportUrl");
+				    if (parse_addon(jobj(e, "manifest"), url, *a)) {
+					    a->from_account = true;
+					    if (seen.insert(url).second) r.addons.push_back(a);
+				    }
+			    }
+		    };
 		    if (!key.empty()) {
 			    ApiResult ar = api_addon_collection(key);
 			    if (ar.ok) {
 				    const json& list = jobj(ar.result, "addons");
-				    if (list.is_array()) {
-					    for (auto& e : list) {
-						    auto a = std::make_shared<Addon>();
-						    std::string url = jstr(e, "transportUrl");
-						    if (parse_addon(jobj(e, "manifest"), url, *a)) {
-							    a->from_account = true;
-							    if (seen.insert(url).second) r.addons.push_back(a);
-						    }
-					    }
-				    }
+				    add_collection(list);
+				    if (list.is_array()) r.collection = list;
 			    } else {
-				    r.errors.push_back("Could not load your addons (" + ar.error + ")");
+				    r.transient = ar.transient;
 				    std::string l = lower(ar.error);
-				    if (l.find("session") != std::string::npos || l.find("auth") != std::string::npos)
+				    if (!ar.transient && (l.find("session") != std::string::npos || l.find("auth") != std::string::npos))
 					    r.auth_failed = true;
+				    if (ar.transient && cached.is_array() && !cached.empty()) {
+					    add_collection(cached);
+					    r.from_cache = !r.addons.empty();
+				    }
+				    if (r.from_cache)
+					    r.errors.push_back("Stremio is not responding; showing your saved add-ons. Retrying shortly.");
+				    else
+					    r.errors.push_back("Could not load your addons (" + ar.error + ")");
 			    }
 		    }
 		    std::vector<std::string> urls;
@@ -570,14 +591,27 @@ void App::load_addons() {
 		    }
 		    return r;
 	    },
-	    [this, gen](Result& r) {
+	    [this, gen, account_gen](Result& r) {
 		    if (gen != addons_gen_) return;
 		    addons_loading_ = false;
+		    if (account_gen == account_generation_ && r.collection.is_array())
+			    save_account_cache("addons", r.collection);
+		    const bool had_account_addons = std::any_of(addons_.begin(), addons_.end(),
+		        [](const auto& a) { return a->from_account; });
+		    if (r.transient) schedule_account_retry(true, false);
+		    else if (account_gen == account_generation_ && r.collection.is_array()) account_retry_count_ = 0;
+		    // Never replace a working account list with only the built-in
+		    // fallbacks because of one failed request.
+		    if (r.transient && !r.from_cache && had_account_addons) {
+			    dlog("addons: keeping %zu loaded after transient failure", addons_.size());
+			    show_toast("Stremio is not responding; keeping your add-ons. Retrying shortly.", 6);
+			    return;
+		    }
 		    addons_.clear();
 		    for (auto& a : r.addons) addons_.push_back(std::make_unique<Addon>(*a));
 		    if (!r.errors.empty()) show_toast(r.errors.front(), 6);
 		    if (r.auth_failed) show_toast("Your Stremio session expired. Sign in again in Settings.", 8);
-		    dlog("addons: %zu loaded", addons_.size());
+		    dlog("addons: %zu loaded%s", addons_.size(), r.from_cache ? " (saved collection)" : "");
 		    on_addons_loaded();
 	    });
 }
@@ -589,6 +623,57 @@ void App::on_addons_loaded() {
 	if (view == "addons") enter_addons();
 	if (view == "settings") settings_refresh();
 	dirty_all();
+}
+
+std::string App::account_cache_path(const char* name) const {
+	return path_dir(AccountProfiles::progress_path(data_dir_, account_profiles_.active())) + "/" + name + "-cache.json";
+}
+
+// The file records a hash of the session token so a different sign-in on the
+// same profile never sees another account's saved data.
+bool App::load_account_cache(const char* name, json& out) const {
+	if (settings_.auth_key.empty()) return false;
+	json j;
+	if (!load_json(account_cache_path(name), j) || !j.is_object()) return false;
+	if (jstr(j, "session") != std::to_string(fnv1a(settings_.auth_key))) return false;
+	if (!j.contains("data")) return false;
+	out = j["data"];
+	return true;
+}
+
+void App::save_account_cache(const char* name, const json& data) const {
+	if (settings_.auth_key.empty()) return;
+	if (!save_json(account_cache_path(name), json{{"session", std::to_string(fnv1a(settings_.auth_key))}, {"data", data}}))
+		dlog("account cache: could not save %s", name);
+}
+
+void App::remove_account_caches() const {
+	for (const char* name : {"addons", "library"}) ::unlink(account_cache_path(name).c_str());
+}
+
+void App::schedule_account_retry(bool addons, bool library) {
+	static constexpr double kDelays[] = {15, 30, 60, 120};
+	if (account_retry_count_ >= int(std::size(kDelays))) {
+		dlog("account: automatic reload stopped after %d attempts; press Square on Add-ons to retry", account_retry_count_);
+		return;
+	}
+	account_retry_addons_ |= addons;
+	account_retry_library_ |= library;
+	const double at = now_seconds() + kDelays[account_retry_count_];
+	if (!account_retry_at_ || at < account_retry_at_) account_retry_at_ = at;
+}
+
+void App::account_retry_tick() {
+	if (!account_retry_at_ || offline_) return;
+	if (now_seconds() < account_retry_at_) return;
+	if (vpn::enabled() && !vpn::healthy()) return;  // retried once the tunnel is back
+	const bool addons = account_retry_addons_, library = account_retry_library_;
+	account_retry_addons_ = account_retry_library_ = false;
+	account_retry_at_ = 0;
+	++account_retry_count_;
+	dlog("account: automatic reload %d (addons=%d library=%d)", account_retry_count_, int(addons), int(library));
+	if (addons) load_addons();
+	if (library && signed_in()) load_library();
 }
 
 void App::load_library() {
@@ -605,6 +690,21 @@ void App::load_library() {
 	const auto load_generation = ++library_load_generation_;
 	std::string key = settings_.auth_key;
 	if (key.empty()) return;
+	if (!library_loaded_ && library_.empty()) {
+		json cached;
+		if (load_account_cache("library", cached) && cached.is_array() && !cached.empty()) {
+			for (auto& it : cached) {
+				std::string id = jstr(it, "_id");
+				if (!id.empty()) library_[id] = it;
+			}
+			library_loaded_ = !library_.empty();
+			if (library_loaded_) {
+				dlog("library: %zu saved items shown while refreshing", library_.size());
+				refresh_library_membership();
+				dirty_all();
+			}
+		}
+	}
 	bg<ApiResult>([key]() { return api_library_get(key); },
 	              [this, account_gen, revision, load_generation](ApiResult& r) {
 		              if (account_gen != account_generation_ || load_generation != library_load_generation_) return;
@@ -615,7 +715,11 @@ void App::load_library() {
 		              }
 		              if (!r.ok) {
 		                  library_initial_settled_ = true;
-			              show_toast("Could not load your library: " + r.error);
+			              if (r.transient) schedule_account_retry(false, true);
+			              if (r.transient && library_loaded_)
+				              show_toast("Stremio is not responding; showing your saved library. Retrying shortly.", 6);
+			              else
+				              show_toast("Could not load your library: " + r.error);
 			              return;
 		              }
 		              library_.clear();
@@ -626,6 +730,8 @@ void App::load_library() {
 			              }
 		              library_loaded_ = true;
 		              library_initial_settled_ = true;
+		              save_account_cache("library", r.result.is_array() ? r.result : json::array());
+		              account_retry_count_ = 0;
 		              dlog("library: %zu items", library_.size());
 		              refresh_library_membership();
 		              dirty_all();

@@ -572,6 +572,7 @@ void App::addons_button(Btn b) {
 	case Btn::Circle: set_view("settings"); zone = "content"; break;
 	case Btn::Square:
 		show_toast("Reloading addons...");
+		account_retry_count_ = 0;
 		load_addons();
 		if (signed_in()) load_library();
 		break;

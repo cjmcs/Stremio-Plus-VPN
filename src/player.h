@@ -345,11 +345,16 @@ public:
 	// Every 30 s while playing: frame rate shown, drops, buffer, decoder (to the log).
 	void log_stats();
 	bool too_heavy() const { return too_heavy_; }
+	// After the PS5 decoder rejects a stream, VLC stops and asks the app to
+	// continue in the built-in engine at the returned position instead of
+	// decoding 4K/10-bit video in software.
+	bool take_builtin_handoff(double& resume, Options& options);
 
 private:
 	struct Vlc;
 	std::unique_ptr<Vlc> vlc_;
 	Options opts_;
+	std::atomic<double> handoff_at_{-1};
 	std::atomic<State> state_{State::Idle};
 	std::atomic<bool> paused_{false}, too_heavy_{false};
 	std::atomic<int> audio_stream_{-1};
@@ -373,6 +378,8 @@ public:
 
 	void open(const Options& opts);
 	void close();
+	// UI thread, every frame while watching: completes an engine handoff.
+	void poll();
 
 	State state() const;
 	std::string error() const;

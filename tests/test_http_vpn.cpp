@@ -135,7 +135,7 @@ int main(int argc, char** argv) {
 	assert(speed.error == "Incomplete speed test download." && speed.download_mbps == 0);
 	proxy_fixture = "speed-large";
 	speed = vpn_speed_test::run(HttpRouting{}, cancel_speed);
-	assert(speed.error.rfind("Download: ", 0) == 0 && speed.download_mbps == 0);
+	assert(speed.error == "Download: Response was larger than expected." && speed.download_mbps == 0);
 	proxy_fixture = "speed-redirect";
 	speed = vpn_speed_test::run(HttpRouting{}, cancel_speed);
 	assert(speed.error == "Latency: HTTP 302");

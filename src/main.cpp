@@ -251,6 +251,31 @@ struct Surface {
 #endif
 };
 
+#ifdef PLATFORM_PS5
+struct SystemNotification {
+    char unused[45];
+    char message[3075];
+};
+extern "C" int sceKernelSendNotificationRequest(int, SystemNotification*, size_t, int);
+
+// Usable before the interface exists.
+void ps5_system_notify(const char* message) {
+    SystemNotification request{};
+    std::snprintf(request.message, sizeof(request.message), "%s", message);
+    (void)sceKernelSendNotificationRequest(0, &request, sizeof(request), 0);
+}
+#endif
+
+const char* missing_app_asset(const std::string& base) {
+    static constexpr const char* kRequired[] = {
+        "ca-bundle.crt", "hui/fonts/inter-regular.huifont", "hui/fonts/inter-semibold.huifont",
+        "hui/fonts/dejavu-sans-mono.huifont",
+    };
+    for (const char* name : kRequired)
+        if (!file_exists(base + "/" + name)) return name;
+    return nullptr;
+}
+
 bool load_font(hui::gfx::Renderer& renderer, const std::string& path,
                hui::gfx::Font& font, hui::ui::FontRef& ref) {
     {
@@ -1025,8 +1050,20 @@ int main(int argc, char** argv) {
     boot_step("system modules ready");
 #endif
     int result = 1;
+    const char* missing_asset = missing_app_asset(o.base);
+    if (missing_asset) {
+        // Seen right after a self-update: the console kept the old mounted
+        // image while its backing file was replaced, so every asset read fails.
+        dlog("Installed app files are missing (%s); restart the console to finish the update", missing_asset);
+#ifdef PLATFORM_PS5
+        ps5_system_notify("Stremio Plus could not open its files.\n"
+                          "If you just updated, restart the PS5 to finish the update, then open Stremio Plus again.");
+#endif
+    }
     boot_step("initializing SDL audio and events");
-    if (SDL_Init(SDL_INIT_AUDIO | SDL_INIT_TIMER | SDL_INIT_EVENTS) != 0) {
+    if (missing_asset) {
+        // Skip the interface: without fonts and the CA bundle it cannot run.
+    } else if (SDL_Init(SDL_INIT_AUDIO | SDL_INIT_TIMER | SDL_INIT_EVENTS) != 0) {
         dlog("SDL initialization failed: %s", SDL_GetError());
     } else {
 #ifdef PLATFORM_PS5

@@ -343,6 +343,14 @@ private:
 	void load_addons();
 	void on_addons_loaded();
 	void load_library();
+	// Last account add-on collection and library, kept per profile so a
+	// transient Stremio/VPN failure shows saved data instead of empty pages.
+	std::string account_cache_path(const char* name) const;
+	bool load_account_cache(const char* name, json& out) const;
+	void save_account_cache(const char* name, const json& data) const;
+	void remove_account_caches() const;
+	void schedule_account_retry(bool addons, bool library);
+	void account_retry_tick();
 	const Addon* find_addon(const std::string& url) const;
 	std::map<std::string, int> strip_first_;  // first fully shown card, by strip id
 	// Local artwork path, "" until downloaded (then the page's images are
@@ -395,7 +403,8 @@ private:
 	bool in_library(const std::string& id) const;
 	void toggle_library(const Item& it);
 	void refresh_library_membership();
-	void queue_library_change(const json& item);
+	enum class LibraryChangeOrigin { User, Playback };
+	void queue_library_change(const json& item, LibraryChangeOrigin origin);
 	void flush_library_changes();
 
 	// app_browse.cpp
@@ -610,13 +619,21 @@ private:
 	std::vector<std::unique_ptr<Addon>> addons_;
 	bool addons_loading_ = false;
 	int addons_gen_ = 0;
+	// Automatic reloads after a transient account failure.
+	bool account_retry_addons_ = false, account_retry_library_ = false;
+	double account_retry_at_ = 0;
+	int account_retry_count_ = 0;
 
 	// Library (account)
 	std::map<std::string, json> library_;  // libraryItem by _id
 	bool library_loaded_ = false;
 	bool library_initial_settled_ = false;
-	std::map<std::string, json> library_pending_changes_;
-	std::map<std::string, json> library_original_changes_;
+	struct LibraryChange {
+		json item;
+		json previous;
+		bool user_initiated = false;
+	};
+	std::map<std::string, LibraryChange> library_pending_changes_;
 	bool library_write_inflight_ = false;
 	bool library_refresh_pending_ = false;
 	uint64_t library_revision_ = 0;

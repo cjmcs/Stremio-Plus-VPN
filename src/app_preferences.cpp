@@ -482,7 +482,7 @@ void App::settings_button(Btn button) {
         }
         case TorBox: if (setting.enabled) open_torbox_settings(); break;
         case Addons: set_view("addons"); break;
-        case Reload: load_addons(); if (signed_in()) load_library(); break;
+        case Reload: account_retry_count_ = 0; load_addons(); if (signed_in()) load_library(); break;
         case CheckUpdates: activate_update_check(); break;
         case Exit: exit_ = true; break;
         default: break;

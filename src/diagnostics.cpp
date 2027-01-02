@@ -876,7 +876,12 @@ void enqueue_note(const std::string& category, const std::string& message, bool 
     // FFmpeg message is followed by abort(), so retain it even if the writer
     // happens to be swapping its queue at this instant.
     if (critical) lock.lock();
-    else (void)lock.try_lock();
+    else {
+        // The lock is held only to push or swap the queue. A few yields ride
+        // out that instant without blocking, instead of dropping the burst
+        // of periodic timing lines logged together every 30 seconds.
+        for (int attempt = 0; attempt < 8 && !lock.try_lock(); ++attempt) std::this_thread::yield();
+    }
     if (critical) {
         while (!s.queue.empty() && (s.queue.size() >= kQueueEntries || s.queued_bytes + bytes > kQueueBytes)) {
             s.queued_bytes -= s.queue.back().message.size();
